@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -114,18 +114,100 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
+    // Depth of field left out of this program ([`postfx_strips`], local port of the depth of
+    // field part of larpcity/larp#591): set around the translation itself, so every way to it
+    // translates the same, and part of the key of this program's entry alone ([`postfx_key`]).
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    let out = match CACHE.get() {
         Some(cache) => cached(
             cache,
             id,
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            &postfx_key(larp_shader::emit::rules_for(container), strips),
             container,
             translate,
         ),
         None => translate(container),
+    };
+    if strips.any() {
+        stripped(container, id, strips, &out);
+    }
+    out
+}
+
+/// The screen effects left out, read once at the first translation from
+/// `LARP_DEPTH_OF_FIELD` (`0`, `off`, `false`, `no`: depth of field left out). Only depth of
+/// field: the vignette and dark-edge strips of larpcity/larp#591 are not ported and stay off.
+fn postfx_asked() -> Strips {
+    static ASKED: OnceLock<Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let off = std::env::var("LARP_DEPTH_OF_FIELD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let asked = Strips { dof: off, ..Strips::default() };
+        if asked.any() {
+            tracing::info!(
+                "screen effects: depth of field left out (LARP_DEPTH_OF_FIELD=0): the programs that                  work out a circle of confusion are translated with it 0"
+            );
+        }
+        asked
+    })
+}
+
+/// Which of the effects asked to be left out ([`postfx_asked`]) change the program of
+/// `container` (only a program of exactly the shape looked for); none when none is asked,
+/// without a look at the container.
+pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return Strips::default();
+    }
+    larp_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// The key part of a program's rules by hash, with the effects left out of it: `rules`
+/// unchanged when none is, so every other program keeps its entry; else a digest of its own.
+fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"postfx strips");
+    hasher.update(&[u8::from(strips.vignette), u8::from(strips.gradient), u8::from(strips.dof)]);
+    *hasher.finalize().as_bytes()
+}
+
+/// Says that a program was given out with effects left out: a warning when it does not
+/// translate without them.
+fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<HostShader, String>) {
+    let hash = blake3::hash(container).to_hex();
+    let hash = &hash[..16];
+    match out {
+        Err(e) => tracing::warn!(
+            hash,
+            entry = id,
+            ?strips,
+            error = %e,
+            "screen effects left out: the program does not translate without them"
+        ),
+        Ok(_) => tracing::info!(hash, entry = id, ?strips, "screen effects: depth of field left out of this program"),
+    }
+}
+
+#[cfg(test)]
+mod postfx_key_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        let none = Strips::default();
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        let dof = postfx_key([7; 32], Strips { dof: true, ..none });
+        assert_ne!(dof, [7; 32]);
+        assert_ne!(postfx_key([8; 32], Strips { dof: true, ..none }), dof);
     }
 }
 
