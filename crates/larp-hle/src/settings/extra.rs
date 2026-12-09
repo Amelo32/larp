@@ -402,7 +402,7 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "ultra performance"),
+    ("upscaler_mode", "33%"),
     ("texture_detail", "2 levels down"),
 ];
 const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";
