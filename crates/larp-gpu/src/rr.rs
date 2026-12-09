@@ -70,8 +70,19 @@ pub fn status() -> String {
 }
 
 pub(crate) fn preset() -> u32 {
-    // Preset F
-    6
+    // `LARP_RR_PRESET` (local change): D (4, transformer), E (5, latest transformer) or F (6,
+    // RR2, NVIDIA's default), as `nvsdk_ngx_defs_dlssd.h` lists them; anything else is F.
+    static PRESET: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PRESET.get_or_init(|| parse_preset(std::env::var("LARP_RR_PRESET").ok().as_deref()))
+}
+
+/// The Ray Reconstruction preset `value` names (D, E or F, any case); F when it names none.
+fn parse_preset(value: Option<&str>) -> u32 {
+    match value.map(|v| v.trim().to_ascii_uppercase()).as_deref() {
+        Some("D") => 4,
+        Some("E") => 5,
+        _ => 6,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -535,6 +546,15 @@ mod tests {
         assert!(!switching(true));
         assert!(switching(false));
         LAST_TAKEN.store(0, Relaxed);
+    }
+
+    #[test]
+    fn rr_preset_names_d_e_f() {
+        assert_eq!(super::parse_preset(Some("d")), 4);
+        assert_eq!(super::parse_preset(Some(" E ")), 5);
+        assert_eq!(super::parse_preset(Some("F")), 6);
+        assert_eq!(super::parse_preset(Some("K")), 6);
+        assert_eq!(super::parse_preset(None), 6);
     }
 
     #[test]
