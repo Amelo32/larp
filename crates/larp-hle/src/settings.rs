@@ -252,6 +252,8 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     }
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
         output_size_alias(value)
+    } else if s.target == Target::UpscalerScale {
+        larp_game::settings::upscaler_mode_alias(value)
     } else {
         value
     };
@@ -283,7 +285,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text (as `settings.ini`
         // takes it), or a part of the output's size.
         Target::UpscalerScale => {
-            let t = text.trim();
+            let t = larp_game::settings::upscaler_mode_alias(text.trim());
+            let t = t.trim();
             s.choices
                 .iter()
                 .find(|c| c.text.eq_ignore_ascii_case(t))
@@ -1817,13 +1820,14 @@ mod tests {
     fn upscaler_scale_env_takes_the_choice_names() {
         assert_eq!(
             scale_from_env("quality"),
-            Some(("quality".to_owned(), 2.0 / 3.0))
+            Some(("quality".to_owned(), 0.67))
         );
         assert_eq!(
             scale_from_env(" Ultra Performance "),
-            Some(("Ultra Performance".to_owned(), 1.0 / 3.0))
+            Some(("Ultra Performance".to_owned(), 0.33))
         );
         assert_eq!(scale_from_env("NATIVE"), Some(("NATIVE".to_owned(), 1.0)));
+        assert_eq!(scale_from_env("91%"), Some(("91%".to_owned(), 0.91)));
         // A number still works, in range only.
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
