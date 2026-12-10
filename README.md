@@ -7,7 +7,13 @@
 > 1. **DLSS Override - Model Presets** > **Custom** > **Frame Generation: Preset B** (leave Super Resolution and Ray Reconstruction on "Use 3D app setting"). larp cannot pick the frame generation preset itself; it has to be forced here.
 > 2. **Vertical Sync: On** (not Fast). Frame generation goes through **NVIDIA Streamline**, and without V-Sync its generated frames tear (lines across the picture that look out of sync).
 >
-> **NVIDIA's files are not included and must be downloaded.** Run **`0-Setup-Required-Files.bat`** (in the zip) once: it downloads, from NVIDIA's official GitHub only, **DLSS** (`nvngx_dlss.dll`), **DLSS Ray Reconstruction** (`nvngx_dlssd.dll`), **DLSS Frame Generation** (`nvngx_dlssg.dll`) and **Streamline** (`sl.interposer`, `sl.common`, `sl.dlss_g`, `sl.reflex`, `sl.pcl`), plus Microsoft's DirectX 12 Agility SDK, checks their signatures and puts them in `bin\`. Without them there is no DLSS, no Ray Reconstruction and no frame generation.
+> **NVIDIA's files are not included and must be downloaded.** The easy way: run **`0-Setup-Required-Files.bat`** (in the `Larp` folder of the zip) once. It downloads them from NVIDIA's official GitHub, checks their signatures and puts each file in the right folder. Without them there is no DLSS, no Ray Reconstruction and no frame generation. To place them by hand, put them here, inside the `Larp` folder:
+>
+> | Folder | Files | From |
+> |---|---|---|
+> | `Larp\bin\dlss\` | `nvngx_dlss.dll` (DLSS), `nvngx_dlssd.dll` (Ray Reconstruction), `nvngx_dlssg.dll` (Frame Generation) | [NVIDIA DLSS](https://github.com/NVIDIA/DLSS/releases), folder `lib\Windows_x86_64\rel\` |
+> | `Larp\bin\streamline\` | `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` | [NVIDIA Streamline](https://github.com/NVIDIA-RTX/Streamline/releases) zip, folder `bin\x64\` |
+> | `Larp\bin\D3D12\` | `D3D12Core.dll`, `d3d12SDKLayers.dll` | [DirectX 12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12) package, folder `build\native\bin\x64\` |
 >
 > The rest of the NVIDIA settings are in [the setup below](#this-fork-tuned-for-high-end-pcs-branch-local-131).
 
