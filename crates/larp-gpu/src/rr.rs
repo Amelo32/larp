@@ -53,6 +53,19 @@ pub fn asked() -> bool {
     ASKED_OVERRIDE.load(Relaxed) != 1
 }
 
+/// Which guides ray reconstruction gets (local change): the bandaid /
+/// larp-rr fork's (`crate::dlssrr`, DropItLikeItsHot's: GPU camera, colour
+/// before transparency, its hit distance and reflection motion), the
+/// default; `LARP_RR_IMPL=ours` for this module's.
+pub fn fork_impl() -> bool {
+    static FORK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORK.get_or_init(|| {
+        let fork = !std::env::var("LARP_RR_IMPL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("ours"));
+        tracing::info!(guides = if fork { "the larp-rr fork's (dlssrr)" } else { "larpcity's (rr)" }, "Ray Reconstruction: guides");
+        fork
+    })
+}
+
 pub(crate) fn ready() -> bool {
     asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
 }

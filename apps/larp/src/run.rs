@@ -559,7 +559,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
         // Apply title spatial denoiser patches when DLSS Ray Reconstruction is ready and enabled.
-        apply_denoiser_patches(hash, image.base(), dlss::rr_available() && larp_hle::rr::asked());
+        // The larp-rr fork's guides keep the title's reflection denoisers (its default).
+        apply_denoiser_patches(
+            hash,
+            image.base(),
+            dlss::rr_available() && larp_hle::rr::asked() && !larp_hle::rr::fork_impl(),
+        );
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it

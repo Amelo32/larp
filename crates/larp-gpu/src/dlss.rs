@@ -145,6 +145,11 @@ fn name(upscaler: u32) -> &'static str {
     }
 }
 
+/// Whether the upscaler taken is DLSS (ray reconstruction rides on it).
+pub(crate) fn upscaler_allows_dlss() -> bool {
+    upscaler_of(taken()) == DLSS
+}
+
 /// The upscaler of what is asked or taken.
 fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
@@ -1874,7 +1879,81 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         let mut rr_converted = false;
         let mut evaluated_rr = false;
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        // The larp-rr fork's guides (`crate::dlssrr`, local default): G-buffer
+        // decoded by its pass, its hit distance, reflection motion, colour
+        // before transparency, and the camera read on this thread.
+        if crate::dlssrr::wanted() && crate::rr::ready() {
+            let got = crate::dlssfg::current_view_frame(planes, fov, depth_inverted, render).and_then(|mut vf| {
+                crate::dlssrr::unpack(list, state, title_color, title_vectors, title_depth, render, scale, reset, &mut vf)
+                    .map(|u| (u, vf.world_to_view, vf.view_to_clip))
+            });
+            if let Some((u, w2v, v2c)) = got {
+                rr_converted = true;
+                let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure, true);
+                if let Some(rr_feature) = rr_feature {
+                    crate::cardzones::own(list, CARD_UPSCALING);
+                    let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
+                    let rr_reset = reset || crate::rr::switching(true);
+                    let (w2v, v2c) = if crate::dlssrr::transpose_matrices() {
+                        (crate::dlssrr::transpose(w2v), crate::dlssrr::transpose(v2c))
+                    } else {
+                        (w2v, v2c)
+                    };
+                    let (result, rr_reset) = {
+                        let _held = lock();
+                        let rr_reset = rr_feature.history.needs_reset(dispatch, rr_reset);
+                        set_eval_common(&map, color, out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, rr_reset);
+                        let or_null = |r: Option<*mut c_void>| r.unwrap_or(std::ptr::null_mut());
+                        map.set_resource(c"DLSS.Input.DiffuseAlbedo", u.diffuse);
+                        map.set_resource(c"DLSS.Input.SpecularAlbedo", u.specular);
+                        map.set_resource(c"GBuffer.Normals", u.normal_roughness);
+                        map.set_resource(c"GBuffer.Roughness", std::ptr::null_mut());
+                        map.set_resource(c"DLSSD.SpecularHitDistance", or_null(u.hit_distance));
+                        map.set_resource(c"MotionVectorsReflection", or_null(u.spec_mvec));
+                        map.set_resource(c"GBuffer.SpecularMvec", or_null(u.spec_mvec));
+                        map.set_resource(c"DLSSD.ColorBeforeTransparency", or_null(u.before_transparency));
+                        map.set_resource(
+                            c"DLSSD.ColorAfterTransparency",
+                            if u.before_transparency.is_some() { color } else { std::ptr::null_mut() },
+                        );
+                        map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", or_null(u.reactive_mask));
+                        map.set_pointer(c"WorldToViewMatrix", w2v.as_ptr().cast());
+                        map.set_pointer(c"ViewToClipMatrix", v2c.as_ptr().cast());
+                        // SAFETY: open host list, live RR feature and parameter map; the matrices live until it returns.
+                        let result = unsafe { (ngx.evaluate)(raw, rr_feature.handle as *const c_void, map.params, std::ptr::null()) };
+                        rr_feature.history.evaluated(dispatch, result);
+                        (result, rr_reset)
+                    };
+                    state.after_foreign(list);
+                    let has_hit = u.hit_distance.is_some();
+                    // Its textures stay in the fork's pool (as in the fork).
+                    drop(u);
+                    list.hold(Box::new(rr_feature));
+                    if succeeded(result) {
+                        let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        drop(idle_sr);
+                        crate::rr::took(true);
+                        crate::rr::eval_succeeded();
+                        crate::dlssrr::note_eval(true, has_hit);
+                        EVALUATED.fetch_add(1, Relaxed);
+                        RESETS.fetch_add(u64::from(rr_reset), Relaxed);
+                        code = FFX_OK;
+                        evaluated_rr = true;
+                    } else {
+                        crate::dlssrr::note_eval(false, false);
+                        crate::rr::eval_failed(result);
+                    }
+                } else if made_rr {
+                    state.after_foreign(list);
+                    crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+                }
+            } else {
+                state.after_foreign(list);
+            }
+        }
+        if crate::dlssrr::wanted() {
+            // The fork's guides only: no second gathering.
+        } else if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
             rr_converted = guides.converted;
             let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure, guides.packed);
             if let Some(rr_feature) = rr_feature {

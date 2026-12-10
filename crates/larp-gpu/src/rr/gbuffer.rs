@@ -122,7 +122,7 @@ pub(crate) fn pass_key(formats: &[u32]) -> String {
 }
 
 pub(crate) fn active() -> bool {
-    super::asked()
+    super::asked() && !super::fork_impl()
 }
 
 fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
