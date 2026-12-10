@@ -41,6 +41,8 @@ pub enum Target {
     Sharpening,
     /// DLSS Ray Reconstruction (`larp_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    /// The Ray Reconstruction model (`larp_gpu::rr::preset`): 4 D, 5 E, 6 F (local).
+    RrPreset,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on.
@@ -102,6 +104,7 @@ impl Target {
             Target::UpscalerScale => Some("50%"),
             Target::Sharpening => Some("off"),
             Target::RayReconstruction => Some("on"),
+            Target::RrPreset => Some("F (or LARP_RR_PRESET)"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
@@ -133,6 +136,7 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::RayReconstruction
+            | Target::RrPreset
             | Target::Exposure
             | Target::HdrOutput
             | Target::HdrPaperWhite
@@ -552,6 +556,16 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::RayReconstruction,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("title denoiser patches are applied once at startup"),
+        env: None,
+    },
+    Setting {
+        key: "rr_preset",
+        page: Page::Picture,
+        label: "Ray Reconstruction model",
+        about: "Which DLSS Ray Reconstruction model denoises: F (NVIDIA's default), E (latest transformer) or D (transformer). Read when the DLSS feature is made, so a change shows from the next start.",
+        target: Target::RrPreset,
+        choices: &[c("F", 6.0), c("E", 5.0), c("D", 4.0)],
+        when: When::Start("the DLSS feature reads its model when it is made"),
         env: None,
     },
     Setting {
