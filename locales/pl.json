@@ -51,6 +51,7 @@
         "look.heap.label": "Sterta shaderów NVIDIA",
         "look.heap.refused": "Nie zmieniono: nie przyznano uprawnień administratora.",
         "look.heap.unknown": "Nie odczytano: żaden sterownik NVIDIA nie odpowiedział.",
+        "look.held_apply": "Press Enter / A to apply: the picture is rebuilt. Back keeps the current value.",
         "look.intensity.medium": "Średnia",
         "look.intensity.strong": "Silna",
         "look.intensity.weak": "Słaba",

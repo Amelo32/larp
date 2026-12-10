@@ -54,6 +54,7 @@
         "look.heap.label": "NVIDIA 著色器堆積",
         "look.heap.refused": "未變更：未授予系統管理員權限。",
         "look.heap.unknown": "未讀取：沒有 NVIDIA 驅動程式回應。",
+        "look.held_apply": "Press Enter / A to apply: the picture is rebuilt. Back keeps the current value.",
         "look.intensity.medium": "中",
         "look.intensity.strong": "強",
         "look.intensity.weak": "弱",
