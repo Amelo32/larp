@@ -431,6 +431,71 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// `LARP_TRIGGER_LIFT`: how far down (0 to 0.5) the lightest trigger touch
+/// reads, so the title's own trigger dead zone does not swallow small presses
+/// while driving or flying. Off (0) unless set.
+fn trigger_lift_amount() -> f32 {
+    static LIFT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *LIFT.get_or_init(|| {
+        let lift = std::env::var("LARP_TRIGGER_LIFT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 0.5));
+        if lift > 0.0 {
+            tracing::info!("triggers: in vehicles, the lightest touch reads as {lift} (LARP_TRIGGER_LIFT)");
+        }
+        lift
+    })
+}
+
+/// Whether `LARP_TRIGGER_LIFT` is on (the seat is then read).
+pub fn trigger_lift_wanted() -> bool {
+    trigger_lift_amount() > 0.0
+}
+
+/// A trigger touch below this reads as released (pad noise).
+const TRIGGER_TOUCH: f32 = 0.02;
+
+/// `t` with the lightest touch lifted to `lift`, the rest scaled to full.
+fn lifted(t: f32, lift: f32) -> f32 {
+    if t < TRIGGER_TOUCH {
+        0.0
+    } else {
+        (lift + (1.0 - lift) * (t - TRIGGER_TOUCH) / (1.0 - TRIGGER_TOUCH)).clamp(0.0, 1.0)
+    }
+}
+
+/// Lifts the pads' triggers in a driver's or pilot's seat.
+fn trigger_lift(pads: &mut [Option<PadState>; PADS]) {
+    let lift = trigger_lift_amount();
+    if lift <= 0.0 {
+        return;
+    }
+    if !matches!(crate::vehicle::seat(), crate::vehicle::Seat::Driver | crate::vehicle::Seat::AircraftPilot) {
+        return;
+    }
+    for pad in pads.iter_mut().flatten() {
+        pad.left_trigger = lifted(pad.left_trigger, lift);
+        pad.right_trigger = lifted(pad.right_trigger, lift);
+    }
+}
+
+#[cfg(test)]
+mod trigger_lift_tests {
+    use super::lifted;
+
+    #[test]
+    fn light_touch_is_lifted_and_full_stays_full() {
+        assert_eq!(lifted(0.0, 0.2), 0.0);
+        assert_eq!(lifted(0.01, 0.2), 0.0);
+        assert!((lifted(0.02, 0.2) - 0.2).abs() < 1e-6);
+        assert!((lifted(1.0, 0.2) - 1.0).abs() < 1e-6);
+        let mid = lifted(0.5, 0.2);
+        assert!(mid > 0.5 && mid < 0.7, "{mid}");
+    }
+}
+
 /// Whether flight sticks may fly aircraft (`flight.ini`'s `enabled`).
 pub fn flight_sticks_wanted() -> bool {
     flightstick::wanted()
@@ -1064,6 +1129,8 @@ impl Hub {
                     pad.buttons &= !held_by_trainer;
                 }
             }
+            // Light trigger presses past the title's dead zone in vehicles.
+            trigger_lift(&mut pads);
             // Flight sticks in the pilot's seat (`flight.ini`).
             flightstick::apply(&mut pads);
             let typed = Instant::now();

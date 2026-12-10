@@ -208,7 +208,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
-    let flight_keys = mouse::flight_keys_wanted() || crate::modules::gameinput::flight_sticks_wanted();
+    let flight_keys = mouse::flight_keys_wanted()
+        || crate::modules::gameinput::flight_sticks_wanted()
+        || crate::modules::gameinput::trigger_lift_wanted();
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
         if driving || hook_auto_center || weapon_read || flight_keys {
             tracing::warn!(
