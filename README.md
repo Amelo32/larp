@@ -12,6 +12,17 @@ files the user supplies. LarpCity is its own project: it is not CNF's original `
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
 
+> **Required NVIDIA files (not included).** This build's DLSS upscaling, Ray Reconstruction and Streamline frame generation need NVIDIA's own DLLs, which larp cannot ship (their licences do not allow it). Get them from NVIDIA and put them here:
+>
+> | Folder | Files | What needs them | Where to get them |
+> |---|---|---|---|
+> | `Larp\bin\dlss\` | `nvngx_dlss.dll` | DLSS Super Resolution (upscaling) | [NVIDIA DLSS SDK releases](https://github.com/NVIDIA/DLSS/releases) (`lib\Windows_x86_64\rel\`) |
+> | `Larp\bin\dlss\` | `nvngx_dlssd.dll` | DLSS **Ray Reconstruction** (without it, RR stays off and DLSS SR is used) | same |
+> | `Larp\bin\dlss\` | `nvngx_dlssg.dll` | DLSS Frame Generation | same |
+> | `Larp\bin\streamline\` | `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` | Streamline frame generation and Reflex (`LARP_FG_BACKEND=streamline`) | [NVIDIA Streamline 2.14+ releases](https://github.com/NVIDIA-RTX/Streamline/releases) (`bin\x64\`) |
+>
+> The launchers point larp at these folders (`LARP_DLSS_PATH=bin\dlss`); see [Frame Generation](docs/frame-generation.md) for the Streamline setup.
+
 > **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/larpcity/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
 >
 > **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/larpcity/larp/discussions/909)**.
