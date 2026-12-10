@@ -1,3 +1,34 @@
+# LarpCity fork: tuned for high-end PCs
+
+> [!IMPORTANT]
+> **Turn V-Sync ON in the NVIDIA App** (Graphics > Program settings > `larp.exe` > Vertical Sync: **On**, not Fast). This build's frame generation goes through **NVIDIA Streamline**, and without V-Sync its generated frames tear (lines across the picture that look out of sync). Also set **Max Frame Rate 90** and **DLSS Override - Frame Generation: preset B**. All settings: [setup below](#this-fork-tuned-for-high-end-pcs-branch-local-131).
+
+**Download:** [latest release](https://github.com/Amelo32/larp/releases/latest) (FULL zip for a first install, then `START-HERE.txt`).
+
+## The tuned settings (F10 menu)
+
+These are the exact settings the tuned launcher starts with (`docs/launchers/profile/settings.ini`). Lock the game at 30 fps and change only the upscaler percentage, so the graphics card stays about 90% busy (F9 overlay).
+
+<p><b>Display</b><br><img src="docs/screenshots/01-display-in-game.webp" width="900" alt="Display"></p>
+<p><b>Display</b><br><img src="docs/screenshots/02-display.webp" width="900" alt="Display"></p>
+<p><b>Upscaling: DLSS, Ray Reconstruction model F</b><br><img src="docs/screenshots/03-upscaling.webp" width="900" alt="Upscaling: DLSS, Ray Reconstruction model F"></p>
+<p><b>Upscaling: temporal anti-aliasing</b><br><img src="docs/screenshots/04-upscaling-taa.webp" width="900" alt="Upscaling: temporal anti-aliasing"></p>
+<p><b>Upscaling: detail</b><br><img src="docs/screenshots/05-upscaling-detail.png" width="900" alt="Upscaling: detail"></p>
+<p><b>Frames: 3x frame generation through Streamline, Reflex on</b><br><img src="docs/screenshots/06-frames.webp" width="900" alt="Frames: 3x frame generation through Streamline, Reflex on"></p>
+<p><b>Frames: motion blur off</b><br><img src="docs/screenshots/07-frames-motion-blur.webp" width="900" alt="Frames: motion blur off"></p>
+<p><b>Quality</b><br><img src="docs/screenshots/08-quality-in-game.webp" width="900" alt="Quality"></p>
+<p><b>Quality</b><br><img src="docs/screenshots/09-quality.webp" width="900" alt="Quality"></p>
+<p><b>Quality</b><br><img src="docs/screenshots/10-quality-2.webp" width="900" alt="Quality"></p>
+<p><b>Quality</b><br><img src="docs/screenshots/11-quality-3.webp" width="900" alt="Quality"></p>
+<p><b>Quality</b><br><img src="docs/screenshots/12-quality-4.webp" width="900" alt="Quality"></p>
+<p><b>Shadows</b><br><img src="docs/screenshots/13-shadows.webp" width="900" alt="Shadows"></p>
+<p><b>Shadows</b><br><img src="docs/screenshots/14-shadows-2.webp" width="900" alt="Shadows"></p>
+<p><b>Textures</b><br><img src="docs/screenshots/15-textures.webp" width="900" alt="Textures"></p>
+<p><b>Textures</b><br><img src="docs/screenshots/16-textures-2.webp" width="900" alt="Textures"></p>
+<p><b>Textures</b><br><img src="docs/screenshots/17-textures-3.webp" width="900" alt="Textures"></p>
+
+---
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
@@ -44,7 +75,7 @@ developer or publisher.
    - Microsoft **DirectX 12 Agility SDK 1.621.0** (`D3D12Core.dll`, `d3d12SDKLayers.dll`) from nuget.org, so buffer views past 4 GB cannot remove the device. LarpCity tests against 1.620.2: if 1.621.0 gives you new crashes, delete `bin\D3D12` and run the script with `-AgilityVersion 1.620.2`.
 4. **`1-Select-Game-Folder.bat`**: pick the folder with `game_scarlett_master.exe`.
 5. **`2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat`**, once, as Administrator: sets NVIDIA's shader heap to 2048 MiB (prevents Device Lost crashes).
-6. **NVIDIA App** > Graphics > Program settings > add `Larp\bin\larp.exe`, and set:
+6. **NVIDIA App** > Graphics > Program settings > add `Larp\bin\larp.exe`, and set (**V-Sync On is required**):
 
 | NVIDIA App setting | Value | Why |
 |---|---|---|
@@ -73,33 +104,6 @@ Both use the same saves. Delete `settings-tuned.ini` to start from the profile a
 ### The only setting to change: the upscaler percentage
 
 In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30, Max Frame Rate 90) and **change only Upscaler mode** (F10 > Picture; left/right picks, Enter / A applies). Press **F9** for the overlay and find the percentage where the **graphics card is about 90% busy** in normal play. That 10% headroom keeps busy streets, bars and forests (the most complex scenes) at a steady 30. Above 95%, lower the percentage; well under 85%, raise it. Avoid changing it many times in one session (the game can crash on a rebuild).
-
-### Settings screenshots
-
-The tuned profile in the F10 menu, tab by tab (`profile\settings.ini` holds the exact values; your upscaler percentage and resolution will differ).
-
-<details>
-<summary>Show the 17 screenshots</summary>
-
-<p><b>Display</b><br><img src="docs/screenshots/01-display-in-game.webp" width="900" alt="Display"></p>
-<p><b>Display</b><br><img src="docs/screenshots/02-display.webp" width="900" alt="Display"></p>
-<p><b>Upscaling: DLSS, Ray Reconstruction model F</b><br><img src="docs/screenshots/03-upscaling.webp" width="900" alt="Upscaling: DLSS, Ray Reconstruction model F"></p>
-<p><b>Upscaling: temporal anti-aliasing</b><br><img src="docs/screenshots/04-upscaling-taa.webp" width="900" alt="Upscaling: temporal anti-aliasing"></p>
-<p><b>Upscaling: detail</b><br><img src="docs/screenshots/05-upscaling-detail.png" width="900" alt="Upscaling: detail"></p>
-<p><b>Frames: 3x frame generation through Streamline, Reflex on</b><br><img src="docs/screenshots/06-frames.webp" width="900" alt="Frames: 3x frame generation through Streamline, Reflex on"></p>
-<p><b>Frames: motion blur off</b><br><img src="docs/screenshots/07-frames-motion-blur.webp" width="900" alt="Frames: motion blur off"></p>
-<p><b>Quality</b><br><img src="docs/screenshots/08-quality-in-game.webp" width="900" alt="Quality"></p>
-<p><b>Quality</b><br><img src="docs/screenshots/09-quality.webp" width="900" alt="Quality"></p>
-<p><b>Quality</b><br><img src="docs/screenshots/10-quality-2.webp" width="900" alt="Quality"></p>
-<p><b>Quality</b><br><img src="docs/screenshots/11-quality-3.webp" width="900" alt="Quality"></p>
-<p><b>Quality</b><br><img src="docs/screenshots/12-quality-4.webp" width="900" alt="Quality"></p>
-<p><b>Shadows</b><br><img src="docs/screenshots/13-shadows.webp" width="900" alt="Shadows"></p>
-<p><b>Shadows</b><br><img src="docs/screenshots/14-shadows-2.webp" width="900" alt="Shadows"></p>
-<p><b>Textures</b><br><img src="docs/screenshots/15-textures.webp" width="900" alt="Textures"></p>
-<p><b>Textures</b><br><img src="docs/screenshots/16-textures-2.webp" width="900" alt="Textures"></p>
-<p><b>Textures</b><br><img src="docs/screenshots/17-textures-3.webp" width="900" alt="Textures"></p>
-
-</details>
 
 ### What else is in it
 
