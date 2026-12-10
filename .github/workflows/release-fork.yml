@@ -1,0 +1,81 @@
+name: Fork release zip
+
+# Builds larp.exe from the source and packs the fork's FULL and UPDATE zips (tools/package-fork.ps1).
+# A pushed tag fork-v* (git tag fork-v1.0.0 && git push origin fork-v1.0.0) also publishes them as a GitHub release;
+# a manual run (Actions > Fork release zip > Run workflow) only keeps them as a downloadable artifact.
+on:
+  push:
+    tags: ['fork-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-fork-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Build and pack (Windows, NVIDIA)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        shell: pwsh
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Unit tests
+        run: cargo test -p larp-hle -p larp-game --lib
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}'.Substring(5) } else { "$(Get-Date -Format 'yyyyMMdd')-$((git rev-parse --short HEAD).Trim())" }
+          "value=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build and pack
+        shell: pwsh
+        env:
+          LARP_COMMIT: ${{ github.sha }}
+        run: ./tools/package-fork.ps1 -Version '${{ steps.version.outputs.value }}'
+
+      - name: Keep the zips as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-fork-${{ steps.version.outputs.value }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish the release (tags only)
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = '${{ steps.version.outputs.value }}'
+          $sums = Get-Content dist/SHA256SUMS.txt -Raw
+          $notes = @"
+          LarpCity fork (branch local-131) $v, built from ${{ github.sha }} by this repository's workflow.
+
+          Made for higher-end NVIDIA PCs. First install: the FULL zip, then START-HERE.txt (it downloads NVIDIA DLSS, Streamline and the DirectX 12 Agility SDK from their official sources). Update: extract the UPDATE zip over your Larp folder.
+          Setup and NVIDIA App settings: see the README.
+
+          SHA-256:
+          ``````
+          $sums
+          ``````
+          "@
+          gh release create '${{ github.ref_name }}' dist/*.zip dist/SHA256SUMS.txt --title "Fork $v (Windows, NVIDIA)" --notes $notes
