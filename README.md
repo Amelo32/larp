@@ -1,5 +1,7 @@
 # LarpCity fork: tuned for high-end PCs
 
+**LarpCity v1.3.1 with the rickster fork's DLSS Ray Reconstruction.** Settings optimized for **NVIDIA RTX 40 / 50 series or higher with at least 12 GB of VRAM**, focused on image clarity for a cleaner DLSS experience.
+
 > [!IMPORTANT]
 > **Turn V-Sync ON in the NVIDIA App** (Graphics > Program settings > `larp.exe` > Vertical Sync: **On**, not Fast). This build's frame generation goes through **NVIDIA Streamline**, and without V-Sync its generated frames tear (lines across the picture that look out of sync). Also set **Max Frame Rate 90** and **DLSS Override - Frame Generation: preset B**. All settings: [setup below](#this-fork-tuned-for-high-end-pcs-branch-local-131).
 
