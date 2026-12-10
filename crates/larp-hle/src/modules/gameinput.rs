@@ -31,6 +31,7 @@ mod playstation;
 mod ps5_trigger;
 mod script;
 mod sdl;
+mod flightstick;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
@@ -374,6 +375,11 @@ struct KeyState {
 }
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
+
+/// Whether flight sticks may fly aircraft (`flight.ini`'s `enabled`).
+pub fn flight_sticks_wanted() -> bool {
+    flightstick::wanted()
+}
 
 /// The host's input.
 trait Source: Send {
@@ -941,6 +947,8 @@ impl Hub {
                     pad.buttons &= !held_by_trainer;
                 }
             }
+            // Flight sticks in the pilot's seat (`flight.ini`).
+            flightstick::apply(&mut pads);
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());

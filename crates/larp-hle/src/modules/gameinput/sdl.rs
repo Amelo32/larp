@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, flightstick, host, lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -96,6 +96,9 @@ const HINTS: [(&CStr, &CStr); 3] = [
 ];
 
 type Gamepad = *mut c_void;
+type Joystick = *mut c_void;
+/// How often the joysticks SDL lists are looked at for flight sticks.
+const STICK_SCAN: Duration = Duration::from_millis(500);
 type Export = unsafe extern "system" fn() -> isize;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
@@ -138,6 +141,19 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_name_for_id: c"SDL_GetGamepadNameForID" => unsafe extern "C" fn(u32) -> *const c_char,
+    update_joysticks: c"SDL_UpdateJoysticks" => unsafe extern "C" fn(),
+    get_joysticks: c"SDL_GetJoysticks" => unsafe extern "C" fn(*mut c_int) -> *mut u32,
+    get_joystick_name_for_id: c"SDL_GetJoystickNameForID" => unsafe extern "C" fn(u32) -> *const c_char,
+    open_joystick: c"SDL_OpenJoystick" => unsafe extern "C" fn(u32) -> Joystick,
+    close_joystick: c"SDL_CloseJoystick" => unsafe extern "C" fn(Joystick),
+    joystick_connected: c"SDL_JoystickConnected" => unsafe extern "C" fn(Joystick) -> bool,
+    get_num_joystick_axes: c"SDL_GetNumJoystickAxes" => unsafe extern "C" fn(Joystick) -> c_int,
+    get_num_joystick_buttons: c"SDL_GetNumJoystickButtons" => unsafe extern "C" fn(Joystick) -> c_int,
+    get_num_joystick_hats: c"SDL_GetNumJoystickHats" => unsafe extern "C" fn(Joystick) -> c_int,
+    get_joystick_axis: c"SDL_GetJoystickAxis" => unsafe extern "C" fn(Joystick, c_int) -> i16,
+    get_joystick_button: c"SDL_GetJoystickButton" => unsafe extern "C" fn(Joystick, c_int) -> bool,
+    get_joystick_hat: c"SDL_GetJoystickHat" => unsafe extern "C" fn(Joystick, c_int) -> u8,
 }
 
 impl Api {
@@ -191,6 +207,21 @@ impl Api {
         // SAFETY: as above.
         unsafe { (self.free)(list.cast()) };
         Some(ids)
+    }
+
+    /// The joysticks SDL lists now (pads among them).
+    fn joysticks(&self) -> Vec<u32> {
+        let mut count = 0;
+        // SAFETY: room for the count.
+        let list = unsafe { (self.get_joysticks)(&mut count) };
+        if list.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: SDL's array of `count` ids, freed with SDL_free.
+        let ids = unsafe { std::slice::from_raw_parts(list, count.max(0) as usize) }.to_vec();
+        // SAFETY: as above.
+        unsafe { (self.free)(list.cast()) };
+        ids
     }
 }
 
@@ -396,6 +427,20 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// Flight sticks open (`super::flightstick`).
+    sticks: Vec<Stick>,
+    /// Joysticks already looked at (named in the log once).
+    sticks_seen: Vec<u32>,
+    sticks_scanned: Option<Instant>,
+}
+
+/// A joystick opened as a flight stick.
+struct Stick {
+    id: u32,
+    joystick: Joystick,
+    device: flightstick::Device,
+    /// Per axis, the value last logged.
+    logged: Vec<i16>,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -415,6 +460,9 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        sticks: Vec::new(),
+        sticks_seen: Vec::new(),
+        sticks_scanned: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -436,6 +484,106 @@ impl Thread<'_> {
         self.plug();
         self.read();
         self.rumble();
+        if flightstick::wanted() {
+            // SAFETY: as above.
+            unsafe { (self.api.update_joysticks)() };
+            if self.sticks_scanned.is_none_or(|t| t.elapsed() >= STICK_SCAN) {
+                self.sticks_scanned = Some(Instant::now());
+                self.plug_sticks();
+            }
+            self.read_sticks();
+        }
+    }
+
+    /// Opens the joysticks `flight.ini` names as flight sticks, closes those
+    /// that went; names every joystick SDL lists in the log once.
+    fn plug_sticks(&mut self) {
+        let listed = self.api.joysticks();
+        let before = self.sticks.len();
+        self.sticks.retain(|s| {
+            // SAFETY: an open joystick.
+            let there = listed.contains(&s.id) && unsafe { (self.api.joystick_connected)(s.joystick) };
+            if !there {
+                tracing::info!("flight sticks: disconnected: {}", s.device.name);
+                // SAFETY: an open joystick, closed once.
+                unsafe { (self.api.close_joystick)(s.joystick) };
+            }
+            there
+        });
+        for id in listed {
+            if self.sticks.iter().any(|s| s.id == id) {
+                continue;
+            }
+            // SAFETY: an id SDL listed; its name or null.
+            let name = unsafe { text((self.api.get_joystick_name_for_id)(id)) };
+            let first = !self.sticks_seen.contains(&id);
+            if first {
+                self.sticks_seen.push(id);
+            }
+            if !flightstick::wants(&name) {
+                if first {
+                    tracing::info!("flight sticks: SDL lists `{name}` (not named in flight.ini, not used)");
+                }
+                continue;
+            }
+            // SAFETY: an id SDL listed.
+            let joystick = unsafe { (self.api.open_joystick)(id) };
+            if joystick.is_null() {
+                if first {
+                    tracing::warn!("flight sticks: SDL did not open `{name}`: {}", self.api.error());
+                }
+                continue;
+            }
+            // SAFETY: an open joystick.
+            let (axes, buttons, hats) = unsafe {
+                (
+                    (self.api.get_num_joystick_axes)(joystick).max(0) as usize,
+                    (self.api.get_num_joystick_buttons)(joystick).max(0) as usize,
+                    (self.api.get_num_joystick_hats)(joystick).max(0) as usize,
+                )
+            };
+            tracing::info!("flight sticks: connected: `{name}`: {axes} axes, {buttons} buttons, {hats} hats");
+            self.sticks.push(Stick {
+                id,
+                joystick,
+                device: flightstick::Device {
+                    name,
+                    axes: vec![0; axes],
+                    buttons: vec![false; buttons],
+                    hats: vec![0; hats],
+                },
+                logged: Vec::new(),
+            });
+        }
+        if self.sticks.len() != before {
+            *lock(&flightstick::DEVICES) = self.sticks.iter().map(|s| s.device.clone()).collect();
+        }
+    }
+
+    /// The flight sticks' axes, buttons and hats into their snapshot.
+    fn read_sticks(&mut self) {
+        let mut changed = false;
+        for s in &mut self.sticks {
+            let j = s.joystick;
+            let api = &self.api;
+            // SAFETY: an open joystick and numbers below its counts.
+            let now = unsafe {
+                flightstick::Device {
+                    name: s.device.name.clone(),
+                    axes: (0..s.device.axes.len()).map(|i| (api.get_joystick_axis)(j, i as c_int)).collect(),
+                    buttons: (0..s.device.buttons.len()).map(|i| (api.get_joystick_button)(j, i as c_int)).collect(),
+                    hats: (0..s.device.hats.len()).map(|i| (api.get_joystick_hat)(j, i as c_int)).collect(),
+                }
+            };
+            if now != s.device {
+                flightstick::log_changes(&s.device, &now, &mut s.logged);
+                s.device = now;
+                changed = true;
+            }
+        }
+        if changed {
+            *lock(&flightstick::DEVICES) = self.sticks.iter().map(|s| s.device.clone()).collect();
+        }
     }
 
     /// Closes the pads that went, opens those that came.
@@ -460,6 +608,12 @@ impl Thread<'_> {
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
             if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
+                continue;
+            }
+            // A flight stick SDL also takes for a pad stays out of the slots.
+            // SAFETY: an id SDL listed; its name or null.
+            if flightstick::wanted() && flightstick::wants(&unsafe { text((self.api.get_gamepad_name_for_id)(id)) }) {
+                self.refused.push(id);
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
@@ -566,6 +720,10 @@ impl Thread<'_> {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
+        }
+        for s in self.sticks.drain(..) {
+            // SAFETY: an open joystick, closed once.
+            unsafe { (self.api.close_joystick)(s.joystick) };
         }
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
