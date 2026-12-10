@@ -79,7 +79,7 @@ developer or publisher.
 
 ## This fork: tuned for high-end PCs (branch `local-131`)
 
-**Made for higher-end setups** (tuned on an RTX 5080 16 GB, 3440x1440, Series X profile). It is LarpCity v1.3.1-rc.3 plus extra fixes, and its in-game settings are tuned for **DLSS with as few artifacts as possible**: DLSS Ray Reconstruction, Streamline frame generation, no depth of field, motion blur, film grain or vignette. Weaker cards should use the LarpCity defaults launcher, or LarpCity itself.
+**Made for higher-end setups** (tuned on an RTX 5080 16 GB, 3440x1440, Series X profile). It is LarpCity v1.3.1-rc.4 plus extra fixes, and its in-game settings are tuned for **DLSS with as few artifacts as possible**: DLSS Ray Reconstruction, Streamline frame generation, no depth of field, motion blur, film grain or vignette. Weaker cards should use the LarpCity defaults launcher, or LarpCity itself.
 
 ### Setup, in order
 
@@ -124,7 +124,7 @@ In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30 i
 ### What else is in it
 
 - **Ray Reconstruction** with the guides of the bandaid / larp-rr fork (rickestrickster; DropItLikeItsHot's work): G-buffer decode, GPU camera, reflection hit distance and motion, colour before transparency; the game's own reflection denoisers stay on. `LARP_RR_IMPL=ours` switches back to LarpCity's.
-- Picture fixes: depth of field off, native/DLAA smearing fix (#1663), reflection squares fix (#4059), shadow and grass fixes (#4426, #3854), GI-ultra reflections (#5225), faster RT shadow passes (#3765), merged LarpCity fixes after rc.3.
+- Picture fixes: depth of field off, native/DLAA smearing fix (LarpCity's own #716 since rc.4), reflection squares fix (#4059), shadow and grass fixes (#4426, #3854), GI-ultra reflections (#5225), faster RT shadow passes (#3765), merged LarpCity fixes after rc.3.
 - Upscaler as a percentage, applied only on Enter / A; the new F10 menu by default; clearer F10 help; yoke and throttle quadrant flight (`flight.example.ini` > `Larp\flight.ini`).
 - Found while tuning: in busy streets the number of objects, not the upscaler, limits the card; the game runs fast whenever real frames exceed the frame-rate cap; with the card near 100% busy, frame generation feels slower than its counter.
 

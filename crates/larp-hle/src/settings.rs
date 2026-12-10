@@ -414,7 +414,8 @@ fn env_values(s: &Setting) -> String {
             .join(", ")
     };
     match s.target {
-        Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
+        // Local: the choices are 33% to 100% by 1%, too many to list one by one.
+        Target::UpscalerScale => "33% to 100%, native, ultra quality, quality, balanced, performance, ultra performance, or a number from 0.33 to 1".to_owned(),
         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
         Target::Upscaler => format!("{}, or 0 to 3", names()),
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
@@ -1941,7 +1942,10 @@ mod tests {
                 );
                 let named = !matches!(
                     def.target,
-                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                    Target::Field { .. }
+                        | Target::Sharpening
+                        | Target::Exposure
+                        | Target::UpscalerScale
                 );
                 if named {
                     assert!(
@@ -1957,7 +1961,7 @@ mod tests {
         let by_key = |k: &str| SETTINGS.iter().find(|s| s.key == k).unwrap();
         assert_eq!(
             env_values(by_key("upscaler_mode")),
-            "native, ultra quality, quality, balanced, performance, ultra performance, or a number from 0.33 to 1"
+            "33% to 100%, native, ultra quality, quality, balanced, performance, ultra performance, or a number from 0.33 to 1"
         );
         assert_eq!(
             env_values(by_key("upscaler")),
