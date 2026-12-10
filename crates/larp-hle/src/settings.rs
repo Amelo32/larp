@@ -730,9 +730,44 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// The folder of the profile a first start takes its settings from (local
+/// change): `LARP_PROFILE_DIR`, else `profile` beside the folder that holds
+/// larp.exe where that folder is `bin` (the package's layout), else beside
+/// larp.exe.
+fn profile_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("LARP_PROFILE_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    let root = if bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) { bin.parent()? } else { bin };
+    Some(root.join("profile"))
+}
+
+/// Where no settings file is there yet: the profile's (`profile_dir`),
+/// written in its place with the menu's own file beside it, so a new
+/// install starts as the profile was set; none without a profile.
+fn profile_text(path: &Path) -> Option<String> {
+    let dir = profile_dir()?;
+    let text = read_text(&dir.join("settings.ini")).ok()?;
+    match save(path, &text) {
+        Ok(()) => println!("settings       {} written from the profile in {}", path.display(), dir.display()),
+        Err(e) => tracing::warn!("settings: {} not written ({e}), the profile's values are used", path.display()),
+    }
+    let menu = menu_path(path);
+    if !menu.exists()
+        && let Ok(menu_text) = read_text(&dir.join("menu_style.ini"))
+        && let Err(e) = save(&menu, &menu_text)
+    {
+        tracing::warn!("settings: {} not written from the profile ({e})", menu.display());
+    }
+    Some(text)
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && let Some(text) = profile_text(&path) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             FRESH.store(true, Ordering::Relaxed);

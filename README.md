@@ -23,6 +23,15 @@ developer or publisher.
 >
 > The launchers point larp at these folders (`LARP_DLSS_PATH=bin\dlss`); see [Frame Generation](docs/frame-generation.md) for the Streamline setup.
 
+> **About this fork (local-131).** LarpCity v1.3.1-rc.3 with extra fixes, tuned for an RTX 40/50 card at ultrawide 1440p. It ships the exact settings it was tuned with, so a first start looks and runs as it does here:
+>
+> - **Ray Reconstruction** with the guides of the bandaid / larp-rr fork (rickestrickster, DropItLikeItsHot's work): G-buffer decode, GPU camera, reflection hit distance and motion, colour before transparency; the game's own reflection denoisers stay on. `LARP_RR_IMPL=ours` switches back to LarpCity's.
+> - Picture fixes: depth of field off, native/DLAA smearing fix (#1663), reflection squares fix (#4059), shadow and grass fixes (#4426, #3854), GI-ultra reflections (#5225), sharper textures with upscaling (`LARP_MIP_BIAS=auto-soft`), faster RT shadow passes (#3765).
+> - Upscaler as a percentage, applied only on Enter / A; the new F10 menu by default; light trigger presses count in vehicles (`LARP_TRIGGER_LIFT`); yoke and throttle-quadrant flight (`flight.ini`).
+> - **The profile:** copy `docs/launchers/profile` to `Larp\profile` and the launchers to `Larp\`. With no `settings.ini` yet, the first start copies the profile's (DLSS + Ray Reconstruction model F, 59% render scale, 30 fps cap, 3x frame generation through Streamline, HDR, motion blur, film grain and vignette off, ...). Only the resolution is left to your screen. Delete `data\<title>\settings.ini` to take the profile again.
+> - **Set these yourself in the NVIDIA App** (Graphics > Program settings > `larp.exe`); the fork cannot: **V-Sync: On** (Streamline's generated frames tear without it), **Max Frame Rate** = frame-rate cap x frame generation (30 x 3 = 90; 30 x 2 = 60), Low Latency Mode on. Run `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` once.
+> - Things found while tuning it: the card's frame rate, not the upscaler, is the limit in busy streets and interiors (draw count); the game runs fast where real frames exceed the frame-rate cap (use the driver's limit); many upscaler changes in one session can crash the game; with the card near 100% busy, 3x frame generation feels slower than its counter (try 2x).
+
 > **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/larpcity/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
 >
 > **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/larpcity/larp/discussions/909)**.
