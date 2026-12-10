@@ -24,6 +24,8 @@ const GIVE_UP_AFTER: u64 = 30;
 
 /// Override from `settings.rs`: 0 = unset (default on), 1 = off, 2 = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// The model the F10 menu asks for (`rr_preset`, local): 0 = unset (then `LARP_RR_PRESET`).
+static ASKED_PRESET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
@@ -40,6 +42,11 @@ pub fn ask(on: Option<bool>) {
         Some(true) => 2,
     };
     ASKED_OVERRIDE.store(code, Relaxed);
+}
+
+/// The F10 menu's `rr_preset`: 4 D, 5 E, 6 F; `None` leaves `LARP_RR_PRESET` (or F).
+pub fn ask_preset(preset: Option<u32>) {
+    ASKED_PRESET.store(preset.filter(|p| (4..=6).contains(p)).unwrap_or(0), Relaxed);
 }
 
 pub fn asked() -> bool {
@@ -72,6 +79,10 @@ pub fn status() -> String {
 pub(crate) fn preset() -> u32 {
     // `LARP_RR_PRESET` (local change): D (4, transformer), E (5, latest transformer) or F (6,
     // RR2, NVIDIA's default), as `nvsdk_ngx_defs_dlssd.h` lists them; anything else is F.
+    let asked = ASKED_PRESET.load(Relaxed);
+    if asked != 0 {
+        return asked;
+    }
     static PRESET: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PRESET.get_or_init(|| parse_preset(std::env::var("LARP_RR_PRESET").ok().as_deref()))
 }
