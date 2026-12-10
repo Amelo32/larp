@@ -57,7 +57,7 @@ LarpCity fork (local-131) $Version - for higher-end NVIDIA PCs.
 1. 0-Setup-Required-Files.bat        downloads NVIDIA DLSS, NVIDIA Streamline and the DirectX 12 Agility SDK
 2. 1-Select-Game-Folder.bat          pick the folder with game_scarlett_master.exe
 3. 2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat   once, as Administrator
-4. NVIDIA App settings for bin\larp.exe: see https://github.com/Amelo32/larp (frame generation preset B, V-Sync On, Max Frame Rate 90, ...)
+4. NVIDIA App settings for bin\larp.exe: see https://github.com/Amelo32/larp (required: add larp.exe, force Frame Generation preset B under DLSS Override - Model Presets, V-Sync On)
 5. Play-TUNED-SeriesX-Gamepad-Xbox.bat        the tuned settings (change only the upscaler %, aim for ~90% GPU busy in F9)
    Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat   LarpCity's defaults
 
