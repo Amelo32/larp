@@ -2934,6 +2934,14 @@ impl State {
         if collect_rr {
             crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
         }
+        // The larp-rr fork's ray reconstruction guides (`crate::dlssrr`).
+        if self.depth != 0 && crate::dlssrr::wanted() {
+            if self.targets.len() == 6 {
+                crate::dlssrr::note_mrt(&self.targets, self.depth);
+            } else if self.targets.len() == 1 {
+                crate::dlssrr::snapshot_before_transparency(list, self.targets[0], self.depth);
+            }
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -4419,7 +4427,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(list, p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -5355,8 +5363,30 @@ impl State {
         Some((resource, host_res.clone(), desc))
     }
 
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if !crate::rr::asked() {
+    fn observe_rr_dispatch(&self, list: &HostList, p: &HostPipeline) {
+        if crate::dlssrr::wanted() && p.stages.first().is_some_and(|s| s.shader.hash == "71883e40620a567a") {
+            // The larp-rr fork's hit distance, RT normals and GPU camera.
+            let view_at = |slot: usize, dwords: u64| -> Option<crate::descriptor::View> {
+                let Root::Table(base) = *self.roots_ref(true).get(slot)? else { return None };
+                crate::descriptor::view(base + dwords * 4)
+            };
+            let srv_at = |slot: usize, dwords: u64| -> Option<usize> {
+                match view_at(slot, dwords)? {
+                    crate::descriptor::View::Shader(r, _) => Some(r),
+                    _ => None,
+                }
+            };
+            if let (Some(vectors), Some(depth), Some(hit_src)) = (srv_at(0, 528), srv_at(0, 448), srv_at(1, 16)) {
+                let rt_nr_src = srv_at(1, 88).unwrap_or(0);
+                let ray_buf = view_at(1, 8).and_then(|v| crate::descriptor::host::buffer_range(&v));
+                let cam_cbv = view_at(1, 152).and_then(|v| match v {
+                    crate::descriptor::View::Constant(addr, len) => Some((addr, u64::from(len))),
+                    other => crate::descriptor::host::buffer_range(&other),
+                });
+                crate::dlssrr::snapshot_hit_distance(list, vectors, depth, hit_src, rt_nr_src, ray_buf, cam_cbv);
+            }
+        }
+        if !crate::rr::asked() || crate::rr::fork_impl() {
             return;
         }
         if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
@@ -7252,7 +7282,7 @@ impl State {
             return false;
         }
         if kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(list, p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
