@@ -65,7 +65,7 @@ developer or publisher.
 
 | Launcher | Settings |
 |---|---|
-| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (DLSS + Ray Reconstruction model F, **frame-rate cap 30**, **3x frame generation**, render scale 59%, HDR on, ...) to `data\<title>\settings-tuned.ini`. Also sets Streamline, DLSS preset L, depth of field off, sharper textures, light trigger presses in vehicles. |
+| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (DLSS + Ray Reconstruction model F, **frame-rate cap 30**, **3x frame generation**, render scale 67%, reflections ultra, texture distance 4, HDR on, ...) to `data\<title>\settings-tuned.ini`. Also sets Streamline, DLSS preset L, depth of field off, sharper textures, light trigger presses in vehicles. |
 | **`Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat`** | LarpCity's own defaults, kept in `data\<title>\settings-larpcity.ini`; only Streamline pacing is set. |
 
 Both use the same saves. Delete `settings-tuned.ini` to start from the profile again.
@@ -73,6 +73,33 @@ Both use the same saves. Delete `settings-tuned.ini` to start from the profile a
 ### The only setting to change: the upscaler percentage
 
 In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30, Max Frame Rate 90) and **change only Upscaler mode** (F10 > Picture; left/right picks, Enter / A applies). Press **F9** for the overlay and find the percentage where the **graphics card is about 90% busy** in normal play. That 10% headroom keeps busy streets, bars and forests (the most complex scenes) at a steady 30. Above 95%, lower the percentage; well under 85%, raise it. Avoid changing it many times in one session (the game can crash on a rebuild).
+
+### Settings screenshots
+
+The tuned profile in the F10 menu, tab by tab (`profile\settings.ini` holds the exact values; your upscaler percentage and resolution will differ).
+
+<details>
+<summary>Show the 17 screenshots</summary>
+
+<p><b>Display</b><br><img src="docs/screenshots/01-display-in-game.webp" width="900" alt="Display"></p>
+<p><b>Display</b><br><img src="docs/screenshots/02-display.webp" width="900" alt="Display"></p>
+<p><b>Upscaling: DLSS, Ray Reconstruction model F</b><br><img src="docs/screenshots/03-upscaling.webp" width="900" alt="Upscaling: DLSS, Ray Reconstruction model F"></p>
+<p><b>Upscaling: temporal anti-aliasing</b><br><img src="docs/screenshots/04-upscaling-taa.webp" width="900" alt="Upscaling: temporal anti-aliasing"></p>
+<p><b>Upscaling: detail</b><br><img src="docs/screenshots/05-upscaling-detail.png" width="900" alt="Upscaling: detail"></p>
+<p><b>Frames: 3x frame generation through Streamline, Reflex on</b><br><img src="docs/screenshots/06-frames.webp" width="900" alt="Frames: 3x frame generation through Streamline, Reflex on"></p>
+<p><b>Frames: motion blur off</b><br><img src="docs/screenshots/07-frames-motion-blur.webp" width="900" alt="Frames: motion blur off"></p>
+<p><b>Quality</b><br><img src="docs/screenshots/08-quality-in-game.webp" width="900" alt="Quality"></p>
+<p><b>Quality</b><br><img src="docs/screenshots/09-quality.webp" width="900" alt="Quality"></p>
+<p><b>Quality</b><br><img src="docs/screenshots/10-quality-2.webp" width="900" alt="Quality"></p>
+<p><b>Quality</b><br><img src="docs/screenshots/11-quality-3.webp" width="900" alt="Quality"></p>
+<p><b>Quality</b><br><img src="docs/screenshots/12-quality-4.webp" width="900" alt="Quality"></p>
+<p><b>Shadows</b><br><img src="docs/screenshots/13-shadows.webp" width="900" alt="Shadows"></p>
+<p><b>Shadows</b><br><img src="docs/screenshots/14-shadows-2.webp" width="900" alt="Shadows"></p>
+<p><b>Textures</b><br><img src="docs/screenshots/15-textures.webp" width="900" alt="Textures"></p>
+<p><b>Textures</b><br><img src="docs/screenshots/16-textures-2.webp" width="900" alt="Textures"></p>
+<p><b>Textures</b><br><img src="docs/screenshots/17-textures-3.webp" width="900" alt="Textures"></p>
+
+</details>
 
 ### What else is in it
 
