@@ -326,6 +326,16 @@ pub struct Change {
 
 /// The lines of `p` that would change something, given each key's value now
 /// (`default` when none is set).
+/// Whether `from` already is `value` (local: `upscaler_mode`'s old names and their percentages
+/// are one value, `quality` and `67%`).
+fn same_value(key: &str, from: &str, value: &str) -> bool {
+    if key == "upscaler_mode" {
+        let alias = larp_game::settings::upscaler_mode_alias;
+        return alias(from).eq_ignore_ascii_case(alias(value));
+    }
+    from.eq_ignore_ascii_case(value)
+}
+
 pub fn changes(p: &Proposal, current: &dyn Fn(Place, &str) -> String) -> Vec<Change> {
     p.lines
         .iter()
@@ -337,7 +347,7 @@ pub fn changes(p: &Proposal, current: &dyn Fn(Place, &str) -> String) -> Vec<Cha
                 Guard::AboveMb(mb) => from.parse::<u64>().is_ok_and(|now| now > mb),
                 Guard::Is(v) => from.eq_ignore_ascii_case(v),
             };
-            (applies && !from.eq_ignore_ascii_case(line.value)).then_some(Change { line, from, fixed: None })
+            (applies && !same_value(line.key, &from, line.value)).then_some(Change { line, from, fixed: None })
         })
         .collect()
 }
@@ -1059,14 +1069,14 @@ mod tests {
         s.menu.review = Some(review(&s, &hw, &p, false));
         act_on(&mut s, LEFT);
         act_on(&mut s, CONFIRM);
-        let quality = SETTINGS.iter().find(|d| d.key == "upscaler_mode").and_then(|d| d.choices.iter().position(|c| c.text == "quality"));
+        let quality = SETTINGS.iter().find(|d| d.key == "upscaler_mode").and_then(|d| d.choices.iter().position(|c| c.text == larp_game::settings::upscaler_mode_alias("quality")));
         assert_eq!(mode(&s), quality);
         assert_eq!(menu::value(&s, PROMPT_KEY).as_deref(), Some("done"));
         let text = std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default();
         // Applied: nothing is left to change, and the review only closes.
         let after = review(&s, &hw, &p, false);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(text.contains("upscaler_mode = quality"), "{text}");
+        assert!(text.contains("upscaler_mode = 67%"), "{text}");
         assert!(after.changes.iter().all(|c| c.line.key == "console"), "{:?}", after.changes);
     }
 }
