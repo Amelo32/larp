@@ -20,6 +20,12 @@ Copy the `.bat` files from this folder into the root of your `Larp\` folder, the
 | `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free |
 | `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers |
 
+## This fork's profile
+
+`profile\settings.ini` and `profile\menu_style.ini` are the settings this fork was tuned with. Copy the `profile` folder into `Larp\` (beside `bin\`): on a first start (no `data\<title>\settings.ini` yet), larp copies them in place of its plain defaults (`LARP_PROFILE_DIR` names another folder). The play launchers also set the profile's variables: Streamline frame generation, DLSS preset L, depth of field off, `LARP_MIP_BIAS=auto-soft`, `LARP_QUAD_PREWARM=1`, and on the gamepad launchers `LARP_TRIGGER_LIFT=0.15`. `flight.example.ini` is the yoke / throttle quadrant map: copy it to `Larp\flight.ini` and edit it.
+
+In the NVIDIA App, for `larp.exe`: V-Sync On, Max Frame Rate = frame-rate cap x frame generation (90 for the profile's 30 x 3), Low Latency Mode On.
+
 ## Optional: External MFG Unlocker (RTX 20/30)
 
 RTX 40 (Ada) and RTX 50 (Blackwell) GPUs use `larp`'s built-in MFG unlocker (`LARP_MFG_UNLOCKER=1` or `F10` -> **MFG Unlocker**) without any external DLL.
