@@ -432,7 +432,9 @@ fn env_values(s: &Setting) -> String {
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
-        | Target::WeatherFix => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        | Target::WeatherFix
+        | Target::RayReconstruction => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::RrPreset => format!("{}, or D, E, F", names()),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
