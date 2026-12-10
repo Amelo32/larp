@@ -47,13 +47,6 @@ set "LARP_KEYBOARD_DRIVING=1"
 set "LARP_VEHICLE_AUTO_CENTER=0"
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
-rem This fork's profile: Streamline frame generation (V-Sync on for larp.exe in the NVIDIA App),
-rem DLSS preset L, depth of field off, sharper textures with upscaling, light trigger presses in vehicles.
-set "LARP_FG_BACKEND=streamline"
-set "LARP_DLSS_PRESET=L"
-set "LARP_DEPTH_OF_FIELD=0"
-set "LARP_QUAD_PREWARM=1"
-set "LARP_MIP_BIAS=auto-soft"
 
 echo Starting Larp (Series X, Keyboard + Mouse)...
 echo Game:     %LARP_GAME_DIR%

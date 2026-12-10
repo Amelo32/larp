@@ -23,20 +23,63 @@ developer or publisher.
 >
 > The launchers point larp at these folders (`LARP_DLSS_PATH=bin\dlss`); see [Frame Generation](docs/frame-generation.md) for the Streamline setup.
 
-> **About this fork (local-131).** LarpCity v1.3.1-rc.3 with extra fixes, tuned for an RTX 40/50 card at ultrawide 1440p. It ships the exact settings it was tuned with, so a first start looks and runs as it does here:
->
-> - **Ray Reconstruction** with the guides of the bandaid / larp-rr fork (rickestrickster, DropItLikeItsHot's work): G-buffer decode, GPU camera, reflection hit distance and motion, colour before transparency; the game's own reflection denoisers stay on. `LARP_RR_IMPL=ours` switches back to LarpCity's.
-> - Picture fixes: depth of field off, native/DLAA smearing fix (#1663), reflection squares fix (#4059), shadow and grass fixes (#4426, #3854), GI-ultra reflections (#5225), sharper textures with upscaling (`LARP_MIP_BIAS=auto-soft`), faster RT shadow passes (#3765).
-> - Upscaler as a percentage, applied only on Enter / A; the new F10 menu by default; light trigger presses count in vehicles (`LARP_TRIGGER_LIFT`); yoke and throttle-quadrant flight (`flight.ini`).
-> - **The profile:** copy `docs/launchers/profile` to `Larp\profile` and the launchers to `Larp\`. With no `settings.ini` yet, the first start copies the profile's (DLSS + Ray Reconstruction model F, 59% render scale, 30 fps cap, 3x frame generation through Streamline, HDR, motion blur, film grain and vignette off, ...). Only the resolution is left to your screen. Delete `data\<title>\settings.ini` to take the profile again.
-> - **Set these yourself in the NVIDIA App** (Graphics > Program settings > `larp.exe`); the fork cannot: **V-Sync: On** (Streamline's generated frames tear without it), **Max Frame Rate** = frame-rate cap x frame generation (30 x 3 = 90; 30 x 2 = 60), Low Latency Mode on. Run `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` once.
-> - Things found while tuning it: the card's frame rate, not the upscaler, is the limit in busy streets and interiors (draw count); the game runs fast where real frames exceed the frame-rate cap (use the driver's limit); many upscaler changes in one session can crash the game; with the card near 100% busy, 3x frame generation feels slower than its counter (try 2x).
-
 > **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/larpcity/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
 >
 > **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/larpcity/larp/discussions/909)**.
 >
 > **Radicle P2P Mirror (backup if GitHub is unavailable):** **`rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn`** — browse on **[app.radicle.xyz](https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn)** or clone directly via `rad clone rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn` / `git clone https://iris.radicle.xyz/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn.git`.
+
+
+## This fork: tuned for high-end PCs (branch `local-131`)
+
+**Made for higher-end setups** (tuned on an RTX 5080 16 GB, 3440x1440, Series X profile). It is LarpCity v1.3.1-rc.3 plus extra fixes, and its in-game settings are tuned for **DLSS with as few artifacts as possible**: DLSS Ray Reconstruction, Streamline frame generation, no depth of field, motion blur, film grain or vignette. Weaker cards should use the LarpCity defaults launcher, or LarpCity itself.
+
+### Setup, in order
+
+1. **Build `larp.exe`** (see [Building from Source](#building-from-source)) and make the usual `Larp\` folder: `larp.exe` and `SDL3.dll` in `Larp\bin\`.
+2. Copy everything in [`docs/launchers/`](docs/launchers/) into `Larp\`, including the `profile` folder.
+3. **`0-Setup-Required-Files.bat`**: downloads the files larp cannot ship, from the official sources only, checks their signatures and puts them in `bin\` (about 410 MB):
+   - NVIDIA **DLSS 310.9.16** (`nvngx_dlss.dll`, `nvngx_dlssd.dll` for Ray Reconstruction, `nvngx_dlssg.dll`) from github.com/NVIDIA/DLSS;
+   - NVIDIA **Streamline 2.14.16** (`sl.interposer`, `sl.common`, `sl.dlss_g`, `sl.reflex`, `sl.pcl`) from github.com/NVIDIA-RTX/Streamline. **Streamline is required**: this build's frame generation is paced by Streamline (larp's own pacer is uneven on a busy card);
+   - Microsoft **DirectX 12 Agility SDK 1.621.0** (`D3D12Core.dll`, `d3d12SDKLayers.dll`) from nuget.org, so buffer views past 4 GB cannot remove the device. LarpCity tests against 1.620.2: if 1.621.0 gives you new crashes, delete `bin\D3D12` and run the script with `-AgilityVersion 1.620.2`.
+4. **`1-Select-Game-Folder.bat`**: pick the folder with `game_scarlett_master.exe`.
+5. **`2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat`**, once, as Administrator: sets NVIDIA's shader heap to 2048 MiB (prevents Device Lost crashes).
+6. **NVIDIA App** > Graphics > Program settings > add `Larp\bin\larp.exe`, and set:
+
+| NVIDIA App setting | Value | Why |
+|---|---|---|
+| **DLSS Override - Frame Generation** | **On, preset B** | The driver's newest frame generation model, preset B (the fork cannot choose it) |
+| **Vertical Sync** | **On** (not Fast) | Streamline's generated frames tear without it |
+| **Max Frame Rate** | **90** | Frame-rate cap 30 x 3x frame generation. Holds the game to 30 real frames (above its cap the game runs fast). Use 60 with 2x |
+| **Low Latency Mode** | **On** | Lower input delay with frame generation |
+| **Monitor Technology** | **G-SYNC Compatible** (or G-SYNC) | Smooth when a scene dips below 30 |
+| **Power Management Mode** | **Prefer maximum performance** | Steady clocks |
+| **Texture Filtering - Negative LOD Bias** | **Allow** | Needed for the sharper textures (`LARP_MIP_BIAS=auto-soft`) |
+| **Texture Filtering - Quality** | **Quality** (or High quality) | |
+| **Anisotropic Filtering** | **Application-controlled** | The driver override does not apply to DirectX 12 |
+| **Image Scaling, RTX HDR, RTX Dynamic Vibrance** | **Off** | No second processing layer on top of DLSS |
+
+7. **HDR:** the tuned profile has **HDR10 output on** (paper white 203). Turn HDR on in Windows, or set **HDR10 output** off in F10 if your screen has no HDR.
+
+### Two launchers
+
+| Launcher | Settings |
+|---|---|
+| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (DLSS + Ray Reconstruction model F, **frame-rate cap 30**, **3x frame generation**, render scale 59%, HDR on, ...) to `data\<title>\settings-tuned.ini`. Also sets Streamline, DLSS preset L, depth of field off, sharper textures, light trigger presses in vehicles. |
+| **`Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat`** | LarpCity's own defaults, kept in `data\<title>\settings-larpcity.ini`; only Streamline pacing is set. |
+
+Both use the same saves. Delete `settings-tuned.ini` to start from the profile again.
+
+### The only setting to change: the upscaler percentage
+
+In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30, Max Frame Rate 90) and **change only Upscaler mode** (F10 > Picture; left/right picks, Enter / A applies). Press **F9** for the overlay and find the percentage where the **graphics card is about 90% busy** in normal play. That 10% headroom keeps busy streets, bars and forests (the most complex scenes) at a steady 30. Above 95%, lower the percentage; well under 85%, raise it. Avoid changing it many times in one session (the game can crash on a rebuild).
+
+### What else is in it
+
+- **Ray Reconstruction** with the guides of the bandaid / larp-rr fork (rickestrickster; DropItLikeItsHot's work): G-buffer decode, GPU camera, reflection hit distance and motion, colour before transparency; the game's own reflection denoisers stay on. `LARP_RR_IMPL=ours` switches back to LarpCity's.
+- Picture fixes: depth of field off, native/DLAA smearing fix (#1663), reflection squares fix (#4059), shadow and grass fixes (#4426, #3854), GI-ultra reflections (#5225), faster RT shadow passes (#3765), merged LarpCity fixes after rc.3.
+- Upscaler as a percentage, applied only on Enter / A; the new F10 menu by default; clearer F10 help; yoke and throttle quadrant flight (`flight.example.ini` > `Larp\flight.ini`).
+- Found while tuning: in busy streets the number of objects, not the upscaler, limits the card; the game runs fast whenever real frames exceed the frame-rate cap; with the card near 100% busy, frame generation feels slower than its counter.
 
 ---
 

@@ -548,9 +548,25 @@ fn ours_status(target: Target) -> String {
 
 pub use extra::{env_chooses, set_by_menu, shader_heap_is};
 
-/// The menu's own file beside the settings file (`menu::menu_file`).
+/// The settings set a launcher picks (local change): `LARP_SETTINGS_SET`,
+/// letters, digits, `-` and `_` only; none for the plain files.
+fn set_name() -> Option<String> {
+    let v = std::env::var("LARP_SETTINGS_SET").ok()?;
+    let v = v.trim();
+    (!v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| v.to_owned())
+}
+
+/// The settings file's name: `settings.ini`, or `settings-<set>.ini` for a
+/// set (`LARP_SETTINGS_SET`), so two launchers keep apart settings beside
+/// the same saves.
+pub fn file_name() -> String {
+    set_name().map_or_else(|| "settings.ini".to_owned(), |s| format!("settings-{s}.ini"))
+}
+
+/// The menu's own file beside the settings file (`menu::menu_file`):
+/// `menu_style.ini`, or `menu_style-<set>.ini` for a set.
 fn menu_path(settings: &Path) -> PathBuf {
-    settings.with_file_name("menu_style.ini")
+    settings.with_file_name(set_name().map_or_else(|| "menu_style.ini".to_owned(), |s| format!("menu_style-{s}.ini")))
 }
 
 /// A settings file's text, decoded as `controls.ini` is
@@ -620,6 +636,26 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
+
+    #[test]
+    fn a_first_start_takes_the_profile_where_a_launcher_names_one() {
+        let base = std::env::temp_dir().join(format!("larp-profile-test-{}", std::process::id()));
+        let (profile, data) = (base.join("profile"), base.join("data"));
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(profile.join("settings.ini"), "[picture]\nframe_rate = 30\n").unwrap();
+        std::fs::write(profile.join("menu_style.ini"), "style = new\n").unwrap();
+        assert_eq!(super::file_name(), "settings.ini");
+        // SAFETY: only this test reads LARP_PROFILE_DIR.
+        unsafe { std::env::set_var("LARP_PROFILE_DIR", &profile) };
+        let text = super::profile_text(&data.join("settings.ini"));
+        unsafe { std::env::remove_var("LARP_PROFILE_DIR") };
+        assert!(text.is_some_and(|t| t.contains("frame_rate = 30")));
+        assert!(std::fs::read_to_string(data.join("settings.ini")).unwrap().contains("frame_rate = 30"));
+        assert_eq!(menu_value(&data.join("settings.ini"), "style").as_deref(), Some("new"));
+        assert!(super::profile_text(&data.join("settings.ini")).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
@@ -731,17 +767,10 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 /// The folder of the profile a first start takes its settings from (local
-/// change): `LARP_PROFILE_DIR`, else `profile` beside the folder that holds
-/// larp.exe where that folder is `bin` (the package's layout), else beside
-/// larp.exe.
+/// change): `LARP_PROFILE_DIR`, which a launcher sets; none without it, so
+/// a plain start keeps LarpCity's defaults.
 fn profile_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("LARP_PROFILE_DIR").filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    let exe = std::env::current_exe().ok()?;
-    let bin = exe.parent()?;
-    let root = if bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) { bin.parent()? } else { bin };
-    Some(root.join("profile"))
+    std::env::var_os("LARP_PROFILE_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)
 }
 
 /// Where no settings file is there yet: the profile's (`profile_dir`),
