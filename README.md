@@ -7,6 +7,8 @@
 > 1. **DLSS Override - Model Presets** > **Custom** > **Frame Generation: Preset B** (leave Super Resolution and Ray Reconstruction on "Use 3D app setting"). larp cannot pick the frame generation preset itself; it has to be forced here.
 > 2. **Vertical Sync: On** (not Fast). Frame generation goes through **NVIDIA Streamline**, and without V-Sync its generated frames tear (lines across the picture that look out of sync).
 >
+> **NVIDIA's files are not included and must be downloaded.** Run **`0-Setup-Required-Files.bat`** (in the zip) once: it downloads, from NVIDIA's official GitHub only, **DLSS** (`nvngx_dlss.dll`), **DLSS Ray Reconstruction** (`nvngx_dlssd.dll`), **DLSS Frame Generation** (`nvngx_dlssg.dll`) and **Streamline** (`sl.interposer`, `sl.common`, `sl.dlss_g`, `sl.reflex`, `sl.pcl`), plus Microsoft's DirectX 12 Agility SDK, checks their signatures and puts them in `bin\`. Without them there is no DLSS, no Ray Reconstruction and no frame generation.
+>
 > The rest of the NVIDIA settings are in [the setup below](#this-fork-tuned-for-high-end-pcs-branch-local-131).
 
 <p><img src="docs/screenshots/00-nvidia-app-larp-exe.webp" width="900" alt="NVIDIA App, Program settings for larp.exe: DLSS Override - Model Presets Custom with Frame Generation preset B, Vertical Sync On"></p>
