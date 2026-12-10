@@ -21,7 +21,7 @@ fn settings_file(exe: Option<&Path>) -> Result<PathBuf> {
     };
     if let Some(manifest) = dir.and_then(|d| std::fs::read_to_string(d.join("MicrosoftGame.config")).ok()) {
         let title = larp_hle::runtime::Title::from_manifest(&manifest);
-        return Ok(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"));
+        return Ok(cfg.data_dir.join(format!("{:08X}", title.id)).join(larp_hle::settings::file_name()));
     }
     let mut titles: Vec<PathBuf> = std::fs::read_dir(&cfg.data_dir)
         .map(|entries| {
@@ -33,7 +33,7 @@ fn settings_file(exe: Option<&Path>) -> Result<PathBuf> {
         })
         .unwrap_or_default();
     match (titles.pop(), titles.is_empty()) {
-        (Some(one), true) => Ok(one.join("settings.ini")),
+        (Some(one), true) => Ok(one.join(larp_hle::settings::file_name())),
         _ => anyhow::bail!("no title found: give the title's executable (`larp recommend <game exe>`) or set LARP_GAME_DIR"),
     }
 }

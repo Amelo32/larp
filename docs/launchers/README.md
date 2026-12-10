@@ -20,11 +20,14 @@ Copy the `.bat` files from this folder into the root of your `Larp\` folder, the
 | `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free |
 | `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers |
 
-## This fork's profile
+## This fork: setup and the two launchers
 
-`profile\settings.ini` and `profile\menu_style.ini` are the settings this fork was tuned with. Copy the `profile` folder into `Larp\` (beside `bin\`): on a first start (no `data\<title>\settings.ini` yet), larp copies them in place of its plain defaults (`LARP_PROFILE_DIR` names another folder). The play launchers also set the profile's variables: Streamline frame generation, DLSS preset L, depth of field off, `LARP_MIP_BIAS=auto-soft`, `LARP_QUAD_PREWARM=1`, and on the gamepad launchers `LARP_TRIGGER_LIFT=0.15`. `flight.example.ini` is the yoke / throttle quadrant map: copy it to `Larp\flight.ini` and edit it.
+- **`0-Setup-Required-Files.bat`** (`setup-required-files.ps1`): downloads NVIDIA DLSS 310.9.16, NVIDIA Streamline 2.14.16 and the DirectX 12 Agility SDK 1.621.0 from their official sources, checks each file's signature (NVIDIA Corporation / Microsoft Corporation) and puts them in `bin\dlss`, `bin\streamline` and `bin\D3D12`. Newer files already there are kept. Versions can be changed with `-DlssVersion`, `-StreamlineVersion`, `-AgilityVersion`.
+- **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`**: the settings the fork was tuned with. Its first start copies `profile\settings.ini` and `profile\menu_style.ini` to `data\<title>\settings-tuned.ini` / `menu_style-tuned.ini` (`LARP_SETTINGS_SET=tuned`, `LARP_PROFILE_DIR=profile`), and it sets Streamline, DLSS preset L, depth of field off, `LARP_MIP_BIAS=auto-soft`, `LARP_QUAD_PREWARM=1`, `LARP_TRIGGER_LIFT=0.15`.
+- **`Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat`**: LarpCity's defaults in `settings-larpcity.ini`, with Streamline pacing only.
+- `flight.example.ini`: the yoke / throttle quadrant map; copy it to `Larp\flight.ini` and edit it.
 
-In the NVIDIA App, for `larp.exe`: V-Sync On, Max Frame Rate = frame-rate cap x frame generation (90 for the profile's 30 x 3), Low Latency Mode On.
+NVIDIA App settings for `larp.exe`: see the main README (frame generation preset B, V-Sync On, Max Frame Rate 90, Low Latency On, ...).
 
 ## Optional: External MFG Unlocker (RTX 20/30)
 
