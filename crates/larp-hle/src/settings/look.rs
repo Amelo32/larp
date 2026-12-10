@@ -34,6 +34,10 @@ pub(super) struct Place {
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
+    /// Local: a value stepped to with left and right on a row whose change rebuilds the
+    /// picture (the title's frame reset): (the option, the value's index as [`values_of`]
+    /// counts it), given to the title only at Enter (back or moving away drops it).
+    pub(super) held: Option<(usize, usize)>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
 }
@@ -299,6 +303,12 @@ fn set_to(s: &mut State, item: Item, to: usize) {
     }
 }
 
+/// Local: whether left and right on option `o` only hold a value until Enter: a change that
+/// rebuilds the picture (the title's frame reset) while the game runs.
+fn holds(s: &State, o: usize) -> bool {
+    s.live && s.opts[o].when(s.live) == When::Reset
+}
+
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
     let tabs = tabs(s);
@@ -343,6 +353,19 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.choosing = None;
         }
         return;
+    }
+    // Local: a held value (see `Place::held`): Enter gives it, back drops it, moving away drops it.
+    if let Some((o, k)) = s.menu.look.held {
+        if list.get(at) != Some(&Item::Opt(o)) || act & (UP | DOWN | PREV_PAGE | NEXT_PAGE | RESET | RESET_ALL) != 0 {
+            s.menu.look.held = None;
+        } else if act & CONFIRM != 0 {
+            s.menu.look.held = None;
+            set_to(s, Item::Opt(o), k);
+            return;
+        } else if act & BACK != 0 {
+            s.menu.look.held = None;
+            return;
+        }
     }
     if act & UP != 0 {
         s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
@@ -460,8 +483,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::change(s, o, menu::pick(next));
+                    let from = s.menu.look.held.filter(|h| h.0 == o).map_or(now, |h| h.1);
+                    let next = if back { (from + count - 1) % count } else { (from + 1) % count };
+                    if holds(s, o) {
+                        s.menu.look.held = (next != now).then_some((o, next));
+                    } else {
+                        menu::change(s, o, menu::pick(next));
+                    }
                 }
             },
             None => {}
@@ -569,6 +597,7 @@ fn view(s: &State) -> View {
     let mut picked = 0;
     let mut n = 0;
     let mut pending_any = false;
+    let mut held_any = false;
     for section in &tabs[tab].sections {
         lines.push(Line::Heading(upper(t(section.title), chinese)));
         for item in &section.items {
@@ -713,7 +742,12 @@ fn view(s: &State) -> View {
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let held = s.menu.look.held.filter(|h| h.0 == o).map(|h| menu::pick(h.1));
+                            let shown = held.unwrap_or(opt.wanted);
+                            let control = if held.is_some() { Control::Choice } else { control };
+                            let pending = pending || held.is_some();
+                            held_any |= held.is_some();
+                            let value = with_size(s, opt, shown, opt.display_text(shown));
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }
@@ -885,6 +919,7 @@ fn view(s: &State) -> View {
     }
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
+        None if held_any => Some(t("look.held_apply").to_owned()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };

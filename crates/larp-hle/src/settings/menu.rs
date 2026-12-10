@@ -561,6 +561,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.review = None;
     s.menu.look.choosing = None;
+    s.menu.look.held = None;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;

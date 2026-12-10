@@ -52,6 +52,7 @@
         "look.heap.label": "NVIDIA shader heap",
         "look.heap.refused": "Not changed: Administrator rights were not given.",
         "look.heap.unknown": "Not read: no NVIDIA driver answered.",
+        "look.held_apply": "Press Enter / A to apply: the picture is rebuilt. Back keeps the current value.",
         "look.intensity.medium": "Medium",
         "look.intensity.strong": "Strong",
         "look.intensity.weak": "Weak",

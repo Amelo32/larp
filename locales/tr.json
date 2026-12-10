@@ -52,6 +52,7 @@
         "look.heap.label": "NVIDIA gölgelendirici yığını",
         "look.heap.refused": "Değiştirilmedi: yönetici izni verilmedi.",
         "look.heap.unknown": "Okunamadı: hiçbir NVIDIA sürücüsü yanıt vermedi.",
+        "look.held_apply": "Press Enter / A to apply: the picture is rebuilt. Back keeps the current value.",
         "look.intensity.medium": "Orta",
         "look.intensity.strong": "Güçlü",
         "look.intensity.weak": "Hafif",

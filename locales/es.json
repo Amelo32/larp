@@ -53,6 +53,7 @@
         "look.heap.label": "Memoria de shaders de NVIDIA",
         "look.heap.refused": "No se cambió: no se dieron permisos de administrador.",
         "look.heap.unknown": "No leída: ningún controlador de NVIDIA respondió.",
+        "look.held_apply": "Press Enter / A to apply: the picture is rebuilt. Back keeps the current value.",
         "look.intensity.medium": "Media",
         "look.intensity.strong": "Fuerte",
         "look.intensity.weak": "Suave",
