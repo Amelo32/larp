@@ -27,7 +27,7 @@ Copy the `.bat` files from this folder into the root of your `Larp\` folder, the
 - **`Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat`**: LarpCity's defaults in `settings-larpcity.ini`, with Streamline pacing only.
 - `flight.example.ini`: the yoke / throttle quadrant map; copy it to `Larp\flight.ini` and edit it.
 
-NVIDIA App settings for `larp.exe`: see the main README (frame generation preset B, V-Sync On, Max Frame Rate 90, Low Latency On, ...).
+NVIDIA App settings for `larp.exe`: see the main README (required: DLSS Override - Model Presets with Frame Generation preset B, and V-Sync On).
 
 ## Optional: External MFG Unlocker (RTX 20/30)
 

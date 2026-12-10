@@ -3,7 +3,13 @@
 **LarpCity v1.3.1 with the rickster fork's DLSS Ray Reconstruction.** Settings optimized for **NVIDIA RTX 40 / 50 series or higher with at least 12 GB of VRAM**, focused on image clarity for a cleaner DLSS experience.
 
 > [!IMPORTANT]
-> **Turn V-Sync ON in the NVIDIA App** (Graphics > Program settings > `larp.exe` > Vertical Sync: **On**, not Fast). This build's frame generation goes through **NVIDIA Streamline**, and without V-Sync its generated frames tear (lines across the picture that look out of sync). Also set **Max Frame Rate 90** and **DLSS Override - Frame Generation: preset B**. All settings: [setup below](#this-fork-tuned-for-high-end-pcs-branch-local-131).
+> **Two settings must be forced in the NVIDIA App, on `larp.exe`.** Open the NVIDIA App > **Graphics** > **Program settings** > **Add** > pick `Larp\bin\larp.exe`, then set:
+> 1. **DLSS Override - Model Presets** > **Custom** > **Frame Generation: Preset B** (leave Super Resolution and Ray Reconstruction on "Use 3D app setting"). larp cannot pick the frame generation preset itself; it has to be forced here.
+> 2. **Vertical Sync: On** (not Fast). Frame generation goes through **NVIDIA Streamline**, and without V-Sync its generated frames tear (lines across the picture that look out of sync).
+>
+> The rest of the NVIDIA settings are in [the setup below](#this-fork-tuned-for-high-end-pcs-branch-local-131).
+
+<p><img src="docs/screenshots/00-nvidia-app-larp-exe.webp" width="900" alt="NVIDIA App, Program settings for larp.exe: DLSS Override - Model Presets Custom with Frame Generation preset B, Vertical Sync On"></p>
 
 **Download:** [latest release](https://github.com/Amelo32/larp/releases/latest) (FULL zip for a first install, then `START-HERE.txt`).
 
@@ -81,10 +87,10 @@ developer or publisher.
 
 | NVIDIA App setting | Value | Why |
 |---|---|---|
-| **DLSS Override - Frame Generation** | **On, preset B** | The driver's newest frame generation model, preset B (the fork cannot choose it) |
-| **Vertical Sync** | **On** (not Fast) | Streamline's generated frames tear without it |
-| **Max Frame Rate** | **90** | Frame-rate cap 30 x 3x frame generation. Holds the game to 30 real frames (above its cap the game runs fast). Use 60 with 2x |
-| **Low Latency Mode** | **On** | Lower input delay with frame generation |
+| **DLSS Override - Model Presets** | **Custom: Frame Generation Preset B** (Super Resolution and Ray Reconstruction: Use 3D app setting) | Required. larp cannot choose the frame generation preset; the driver forces it |
+| **Vertical Sync** | **On** (not Fast) | Required. Streamline's generated frames tear without it |
+| **Max Frame Rate** | **Off** | The in-game frame-rate cap of 30 holds it. If the game ever runs fast (frames above the cap), set 90 here (30 x 3x; 60 with 2x) |
+| **Low Latency Mode** | **Off** | NVIDIA Reflex is on in the game (F10 > Frames) and replaces it |
 | **Monitor Technology** | **G-SYNC Compatible** (or G-SYNC) | Smooth when a scene dips below 30 |
 | **Power Management Mode** | **Prefer maximum performance** | Steady clocks |
 | **Texture Filtering - Negative LOD Bias** | **Allow** | Needed for the sharper textures (`LARP_MIP_BIAS=auto-soft`) |
@@ -105,7 +111,7 @@ Both use the same saves. Delete `settings-tuned.ini` to start from the profile a
 
 ### The only setting to change: the upscaler percentage
 
-In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30, Max Frame Rate 90) and **change only Upscaler mode** (F10 > Picture; left/right picks, Enter / A applies). Press **F9** for the overlay and find the percentage where the **graphics card is about 90% busy** in normal play. That 10% headroom keeps busy streets, bars and forests (the most complex scenes) at a steady 30. Above 95%, lower the percentage; well under 85%, raise it. Avoid changing it many times in one session (the game can crash on a rebuild).
+In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30 in F10) and **change only Upscaler mode** (F10 > Picture; left/right picks, Enter / A applies). Press **F9** for the overlay and find the percentage where the **graphics card is about 90% busy** in normal play. That 10% headroom keeps busy streets, bars and forests (the most complex scenes) at a steady 30. Above 95%, lower the percentage; well under 85%, raise it. Avoid changing it many times in one session (the game can crash on a rebuild).
 
 ### What else is in it
 
