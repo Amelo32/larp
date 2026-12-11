@@ -22,7 +22,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
+//!   [`ROUNDED_POINT_SAMPLES`], [`BOUNDED_SCALAR_READS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -357,6 +357,14 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -378,6 +386,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
     /// Table view of a constant-cost local shadow final atlas (Atlas B) whose
@@ -419,6 +429,7 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -445,6 +456,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             rounded_points: false,
+            bounded_scalar_reads: false,
             uint_buffer: None,
             linear_shadow_atlas_b: None,
         }) };
@@ -765,6 +777,7 @@ fn feed_lowering_fields(l: Lowering, f: &mut Feed) {
         uint_buffer,
         linear_shadow_atlas_b,
         rounded_points,
+        bounded_scalar_reads,
     } = l;
     for on in [alike, halves, batch, counted, chosen_samplers] {
         f.bool(on);
@@ -783,9 +796,14 @@ fn feed_lowering_fields(l: Lowering, f: &mut Feed) {
         f.u64(u64::from(user_data));
         f.u32(dword);
     }
-    // (fed only when on, so the keys of the programs listed before it stay as they were)
-    if rounded_points {
+    // Only when on, so that the digest of every program the list does not name stays
+    // as it was (larpcity/larp v1.3.1).
+    if bounded_scalar_reads {
         f.u64(9);
+    }
+    // Local: #4426's rounded points take 11 (9 is v1.3.1's bounded scalar reads).
+    if rounded_points {
+        f.u64(11);
     }
     // Local: 10, not 9 as larpcity/larp#3854 has it, beside #4426's rounded points (9).
     if let Some((user_data, dword)) = linear_shadow_atlas_b {
@@ -865,7 +883,7 @@ mod tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 14] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -878,6 +896,7 @@ mod tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -1277,6 +1296,17 @@ mod tests {
         assert_ne!(atlas_b, uint_buf);
         assert_ne!(atlas_b, NO_RULES);
         assert_eq!(atlas_b, digests[0]);
+    }
+
+    /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
+    #[test]
+    fn bounded_scalar_reads_name_the_decoration_blur_only() {
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
     }
 }
 
