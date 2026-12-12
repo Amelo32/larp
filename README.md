@@ -23,19 +23,49 @@
 
 ## LarpLauncher.exe
 
-| Tab | What it does |
-|---|---|
-| **Play** | Starts the game with the fork's settings, for a gamepad (Xbox or PlayStation buttons) or keyboard and mouse, Series X or S profile. While the game runs it shows the performance panel and can stay on top |
-| **Setup** | Checks everything and fixes it with one click: the game folder, NVIDIA DLSS, Streamline and the DirectX 12 Agility SDK (downloaded from NVIDIA's GitHub and nuget.org, signatures checked), and the NVIDIA shader heap (one Administrator prompt). The NVIDIA App step (frame generation preset B, V-Sync On) is shown as a reminder: it cannot be set from outside |
-| **Graphics** | Settings tuned to your card, video memory, processor, RAM and screen from the tuning baseline (below), for a steady 30 fps with the clearest picture. The upscaler starts at 50% and you pick your own; the tab suggests a percentage after you play. It starts from a measured point (an RTX 5080 at 3440x1440 in the city: 67% render size reached 89% GPU busy with drops) and aims conservatively for about 78% GPU busy in the city, which is 61% on that PC, scales the render size by your card's speed and screen, and moves ray-traced shadows, reflections and lighting with the room left. Textures follow your video memory. Each row shows now, tuned and why, and you tick what to apply (your own changes stay unticked). After each session it adjusts the render size by itself, one step at a time, from your city GPU load (the tuned value follows; you can turn this off) |
-| **Performance** | The performance advisor: live fps, worst 5%, GPU busy, video memory, longest frame and fps on screen, a 5-minute graph, and which setting to raise or lower for the scene you are in. It only reads the log: no effect on the game |
-| **Updates** | **Off by default**, with a warning when you turn it on. Once a day it looks at this fork's latest release. **Install** works only if the release's `SHA256SUMS.txt` is signed with the fork's Ed25519 key (built into the launcher) and the download matches it. Your settings, saves, cache and game folder are never touched, and the replaced files are kept in `backups\` |
+`LarpLauncher.exe` is the one program to start. It sets the game up, tunes it to your PC, starts it, watches its performance, and updates it. It runs at below-normal priority and repaints every 2 s at most (about 0.2% of one CPU core); the game itself starts at normal priority. The old batch launchers are in `scripts\` and still work from there. The version it shows comes from `VERSION.txt` beside it, which the release zips and **Install an update zip…** write.
 
-The launcher runs at below-normal priority and repaints every 2 s at most (about 0.2% of one CPU core). It starts the game at normal priority. The old batch launchers are in `scripts\` and still work from there.
+### Play
 
-## The tuned settings (F10 menu)
+- **Controls:** gamepad (Xbox or PlayStation buttons) or keyboard and mouse. **Profile:** Series X (12 GB+ cards) or Series S (8 GB cards).
+- **Gamepad tip:** in the game's own controller settings, lower the stick dead zone and set the stick response to linear. The camera and the character then react to a smaller push and follow the stick one to one, so the controls feel less delayed.
+- **Ultrawide:** [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) v0.1.11 by outcome is built in (MIT; its licence and credits are in `licenses\VI-Ultrawide`). It is on for wide screens (21:9, 32:9, 16:10…): the game renders at your screen's real shape, with the HUD, menus, map and loading art laid out for it and the field of view widened. It needs **Resolution = default** in the game settings; the launcher offers to set it. The output can be your desktop's size (so NVIDIA DSR / DLDSR work) or your monitor's. Options (FOV, HUD size, safe zone) are in `ultrawide\uw-options.ini`.
+- **Mods (very experimental, off by default):** turns on the fork's mod SDK (`LARP_MOD_SDK=1`), which loads the mods in `mods\sdk\` and runs them in the game's own script thread. Off, no mod loads and nothing of the SDK is placed in the game. It has not been tested carefully yet: leave it off unless you want to test it. See [docs/mod-sdk](docs/mod-sdk/README.md).
+- While the game runs, the launcher shows the performance panel and can stay on top of the game.
 
-`Play-TUNED-SeriesX-Gamepad-Xbox.bat` starts with exactly these values (`docs/launchers/profile/settings.ini`). This is every setting it changes from the default. Anything not listed stays at **default**. To set them by hand in another launcher, press **F10** in game.
+### Setup
+
+- **Checks and one-click fixes:** the game folder; NVIDIA DLSS, Streamline and the DirectX 12 Agility SDK (downloaded from NVIDIA's GitHub and nuget.org, signatures checked, about 410 MB); the NVIDIA shader heap (one Administrator prompt). The NVIDIA App step (frame generation preset B, V-Sync On) is shown as a reminder: it cannot be set from outside.
+- **Saves:** shows how many saves this build has and when you last saved, and imports saves from another build:
+  - Other builds are found by themselves: builds in folders beside your `Larp` folder, and the default data folders of LarpCity (`%LOCALAPPDATA%\larp`), Darner and VIctory / FoxHound. **Import saves from another build…** takes any build's folder, its data folder or its saves folder.
+  - An import copies the saves **and** the `storage` folder beside them: a save needs both, so a build without `storage` is refused. Saves made under another player id are filed under this build's, so the game sees them.
+  - Your current saves and storage are not deleted: they move to `data\save-backups\<date-time>\`. The other build's folders are only read. Close the game first.
+
+### Graphics
+
+- Settings tuned to your card, video memory, processor, RAM and screen from the **tuning baseline** ([`docs/tuning/baseline.ini`](docs/tuning/baseline.ini), the settings of an RTX 5080 16 GB at 3440x1440; [the table below](#the-tuned-settings-game-settings-menu) lists them), for a steady 30 fps with the clearest picture. Every other card goes up or down from that one PC.
+- **Render size:** the upscaler starts at **50%** and you pick your own; the tab suggests a percentage after you play. The model starts from a measured point (on the RTX 5080 in the city, 67% render size reached 89% GPU busy, with drops) and aims for about **78% GPU busy in the city**, scaled by your card's speed and screen. After each session it can adjust the render size by itself, one step at a time, from your city GPU load (you can turn this off).
+- **Slower cards** get the heavy settings lowered automatically: reflections and lighting to medium, distant-light shadows off and fewer screen-space samples when the card cannot hold 30 fps; ray-traced sun shadows, screen-space samples and sun screen-space shadows back to the game's defaults when it is well short. Textures follow your video memory.
+- Each row shows the current value, the tuned value and why; you tick what to apply, and your own changes stay unticked.
+- **Ray-traced local shadows stay at Low:** Medium or higher currently makes shadows indoors blocky. The in-game settings say so too.
+
+### Performance
+
+- **The performance advisor:** live fps, worst 5%, GPU busy, video memory, longest frame and fps on screen, a 5-minute graph, and which setting to raise or lower for the scene you are in. It waits 4 minutes before judging, and drops advice that no longer applies. It only reads the log: no effect on the game.
+- **The game's F9 panel, live:** the tab mirrors the game's double-F9 performance panel (`LARP_PERF_LOG`).
+- **Reports:** a text file per session in `reports\` (your PC, the settings of each part you played, its fps, GPU load, video memory and hitches in the city and on foot, the log's warnings) with a running `history.csv`. Paths and names are removed. They feed the tuning model.
+- **Sending reports (optional):** to a GitHub issue through the GitHub CLI, by hand or automatically (opt-in, after asking: one issue per PC, later reports as comments; issues are public). To a Discord channel only when a webhook is set up. Nothing is sent unless you turn it on.
+
+### Updates
+
+- **Install an update zip…** (the preferred way): pick an UPDATE zip you downloaded from the releases page. The launcher checks it against that release's published SHA-256 checksums before installing it.
+- **Automatic updates: off by default**, with a warning when you turn them on. Once a day the launcher looks at this fork's latest release, and installs it only when the release's `SHA256SUMS.txt` is signed with the fork's Ed25519 key (built into the launcher) and the download matches it. Pre-releases are never offered.
+- **Tuning baseline:** fetch a newer signed baseline from GitHub, import one from a file, or go back to the built-in one.
+- Updates never touch your settings, saves, cache or game folder, and the files they replace are kept in `backups\`.
+
+## The tuned settings (game settings menu)
+
+`Play-TUNED-SeriesX-Gamepad-Xbox.bat` starts with exactly these values (`docs/launchers/profile/settings.ini`). This is every setting it changes from the default. Anything not listed stays at **default**. To set them by hand in another launcher, open the settings in game: **LARP Settings in the game's pause menu** (gamepad or mouse), or **F10** at any time.
 
 These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](docs/tuning/baseline.ini)), tuned on an RTX 5080 16 GB at 3440x1440. LarpLauncher's Graphics tab starts from them and lowers what a smaller card or memory cannot hold; the tuned launcher uses them as they are. The upscaler starts at **50%**: pick your own percentage in F10 (the Performance tab suggests one after you play), and keep the GPU at about 78% busy in the city. Your screen's own settings (resolution, HDR, exposure) are not part of the baseline. Default = the game's own value, or LarpCity's for the layer's options.
 
@@ -162,14 +192,14 @@ developer or publisher.
 
 | Launcher | Settings |
 |---|---|
-| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (every value is in [the table above](#the-tuned-settings-f10-menu)) to `data\<title>\settings-tuned.ini`. Also sets Streamline, depth of field and heat haze off, sharper textures, even frame pacing, light trigger presses in vehicles. |
+| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (every value is in [the table above](#the-tuned-settings-game-settings-menu)) to `data\<title>\settings-tuned.ini`. Also sets Streamline, depth of field and heat haze off, sharper textures, even frame pacing, light trigger presses in vehicles. |
 | **`Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat`** | LarpCity's own defaults, kept in `data\<title>\settings-larpcity.ini`; only Streamline pacing is set. |
 
 Both use the same saves. Delete `settings-tuned.ini` to start from the profile again.
 
 ### The only setting to change: the upscaler percentage
 
-In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30 in F10) and **change only Upscaler mode** (F10 > Picture; left/right picks, Enter / A applies). Press **F9** for the overlay and find the percentage where the **graphics card is about 90% busy** in normal play. That 10% headroom keeps busy streets, bars and forests (the most complex scenes) at a steady 30. Above 95%, lower the percentage; well under 85%, raise it. Avoid changing it many times in one session (the game can crash on a rebuild).
+**Keep the frame rate locked at 30** (frame-rate cap 30 in F10) and **change only Upscaler mode** (F10 > Picture; left/right picks, Enter / A applies). Press **F9** for the overlay and find the percentage where the **graphics card is about 78% busy in the city**. That headroom keeps busy streets, bars and forests (the most complex scenes) at a steady 30. Above about 85%, lower the percentage; well under 70%, raise it. LarpLauncher's Performance tab suggests the percentage for you after you play. Avoid changing it many times in one session (the game can crash on a rebuild).
 
 ### What else is in it
 
@@ -180,6 +210,7 @@ In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30 i
 - **Even frame pacing** (`LARP_EVEN_PACING=1`) and the **performance advisor** (`8-Perf-Advisor.bat`).
 - Picture fixes: depth of field off, native/DLAA smearing fix (#1663), reflection squares fix (#4059), shadow and grass fixes (#4426, #3854), GI-ultra reflections (#5225), faster RT shadow passes (#3765), merged LarpCity fixes.
 - Upscaler as a percentage, applied only on Enter / A; the new F10 menu by default; clearer F10 help; yoke and throttle quadrant flight (`flight.example.ini` > `Larp\flight.ini`).
+- **New in v1.4:** VI-Ultrawide built in; the mod SDK behind the launcher's Mods option (very experimental); the tuning baseline with the reference RTX 5080 settings; per-session performance reports; the live F9 panel in the launcher; **Install an update zip…** with checksum checks; save import from other builds; frame generation no longer switching itself off on 8 GB cards past about 7 GB, and the Ray Reconstruction fallback moiré fix (both from VODKA); a guard against NaN / Inf camera and motion values before DLSS and frame generation (from Bad3r); F10 descriptions that say what each setting does and costs (GPU, video memory, CPU), marked as AI-written.
 - Found while tuning: in busy streets the number of objects, not the upscaler, limits the card; the game runs fast whenever real frames exceed the frame-rate cap; with the card near 100% busy, frame generation feels slower than its counter.
 
 ---
@@ -274,7 +305,7 @@ For current changes and shader/pipeline cache impact, read the [release notes](h
 
 | Key | Action |
 |---|---|
-| `F10` | Open in-game Settings, Language & live Controls editor |
+| `F10` | Open in-game Settings, Language & live Controls editor (also **LARP Settings** in the game's pause menu, with a gamepad) |
 | `F7` | Toggle First-Person camera view |
 | `Backspace` | Open MFG Unlocker multiplier menu (when `LARP_MFG_UNLOCKER=1`) |
 
