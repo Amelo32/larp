@@ -77,6 +77,9 @@ struct App {
     cfg: Config,
     hw: hw::Hardware,
     plan: tune::Plan,
+    baseline: tune::Baseline,
+    /// Where the baseline came from (built-in, imported, GitHub).
+    baseline_source: String,
     tab: Tab,
     heap: Arc<Mutex<Option<Check>>>,
     checks: Vec<Check>,
@@ -111,12 +114,15 @@ impl App {
         let paths = paths::Paths::find();
         let cfg = Config::load(&paths.config_file());
         let hw = hw::detect();
-        let plan = tune::plan(&hw, cfg.tuned_upscale);
+        let (baseline, baseline_source) = load_baseline(&paths);
+        let plan = plan_for(&hw, &baseline, &cfg);
         let mut app = App {
             paths,
             cfg,
             hw,
             plan,
+            baseline,
+            baseline_source,
             tab: Tab::Play,
             heap: Arc::new(Mutex::new(None)),
             checks: Vec::new(),
@@ -163,6 +169,62 @@ impl App {
         std::thread::spawn(move || {
             *slot.lock().unwrap() = Some(update::latest());
             c.request_repaint();
+        });
+        // A newer signed tuning baseline comes with the daily check.
+        if self.job.is_none() {
+            let file = self.paths.baseline_file();
+            let have = self.baseline.version.clone();
+            self.job = Some(Job::spawn(ctx, "Tuning baseline", move |_| {
+                fetch_and_keep_baseline(&file, &have, false)
+            }));
+        }
+    }
+
+    fn reload_baseline(&mut self) {
+        let (b, source) = load_baseline(&self.paths);
+        self.baseline = b;
+        self.baseline_source = source;
+        self.plan = plan_for(&self.hw, &self.baseline, &self.cfg);
+    }
+
+    fn baseline_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.group(|ui| {
+            ui.label(RichText::new("Tuning baseline").strong());
+            ui.label(format!(
+                "Version {} ({}), reference {}, aiming at {:.0}% GPU busy in the city; upscaler starts at {}%.",
+                if self.baseline.version.is_empty() { "?" } else { &self.baseline.version },
+                self.baseline_source,
+                self.baseline.reference_gpu,
+                self.baseline.target_busy,
+                self.baseline.default_upscale
+            ));
+            ui.label(RichText::new("The settings the Graphics tab starts from and the speed of each card. Newer baselines come from players' performance reports. From GitHub only with the fork's signature; a file you import is used as it is.").weak());
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.job.is_none(), egui::Button::new("Get the latest from GitHub")).clicked() {
+                    let file = self.paths.baseline_file();
+                    let have = self.baseline.version.clone();
+                    self.job = Some(Job::spawn(ctx, "Tuning baseline", move |_| fetch_and_keep_baseline(&file, &have, true)));
+                }
+                if ui.button("Import a file…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Tuning baseline", &["ini", "txt"]).pick_file() {
+                        self.message = Some(match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| tune::Baseline::parse(&t).map(|b| (t, b))) {
+                            Ok((text, b)) => match std::fs::write(self.paths.baseline_file(), text) {
+                                Ok(()) => {
+                                    self.reload_baseline();
+                                    (true, format!("Tuning baseline {} imported from {}", b.version, path.display()))
+                                }
+                                Err(e) => (false, e.to_string()),
+                            },
+                            Err(e) => (false, format!("{}: {e}", path.display())),
+                        });
+                    }
+                }
+                if self.paths.baseline_file().is_file() && ui.button("Use the built-in").clicked() {
+                    let _ = std::fs::remove_file(self.paths.baseline_file());
+                    self.reload_baseline();
+                    self.message = Some((true, "Back to the built-in tuning baseline.".into()));
+                }
+            });
         });
     }
 
@@ -215,7 +277,11 @@ impl App {
                 Ok(s) => (true, format!("{}: {s}", job.title)),
                 Err(e) => (false, format!("{}: {e}", job.title)),
             });
+            let was_baseline = job.title == "Tuning baseline";
             self.job = None;
+            if was_baseline {
+                self.reload_baseline();
+            }
             self.checks_at = long_ago();
             self.settings_at = long_ago();
         }
@@ -230,7 +296,7 @@ impl App {
         if now != played {
             return None;
         }
-        tune::refine(Some(now), &self.tail.city())
+        tune::refine(Some(now), &self.tail.city(), self.baseline.target_busy)
     }
 
     /// Sets the render size from play: in settings.ini, and as the tuned value.
@@ -238,7 +304,7 @@ impl App {
         tune::apply(&self.paths, &[("upscaler_mode".into(), format!("{pct}%"))])?;
         self.cfg.tuned_upscale = Some(pct);
         self.cfg.save(&self.paths.config_file());
-        self.plan = tune::plan(&self.hw, self.cfg.tuned_upscale);
+        self.plan = plan_for(&self.hw, &self.baseline, &self.cfg);
         self.settings_text = std::fs::read_to_string(self.paths.settings_ini()).unwrap_or_default();
         Ok(format!(
             "Render size set to {pct}% ({why}); Graphics shows it as the tuned value."
@@ -476,6 +542,10 @@ impl App {
             ui.colored_label(GREY, "No settings yet: Graphics > Apply sets them for this PC (recommended before the first start).");
         }
         ui.add_space(8.0);
+        self.ultrawide_panel(ui);
+        ui.add_space(8.0);
+        self.mods_panel(ui);
+        ui.add_space(8.0);
         let mut top = self.cfg.on_top_while_playing;
         if ui
             .checkbox(
@@ -491,6 +561,89 @@ impl App {
             ui.separator();
             self.performance_panel(ui, true);
         }
+    }
+
+    fn ultrawide_panel(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            let mut on = self.cfg.ultrawide_on(self.hw.display);
+            if ui
+                .checkbox(&mut on, RichText::new("Ultrawide (VI-Ultrawide by outcome)").strong())
+                .on_hover_text("Renders at your monitor's own size (21:9, 32:9, 16:10…) with the HUD, menus, map and loading art laid out for it, and the field of view widened to the real shape. Options (FOV, HUD size, safe zone) are in ultrawide\\uw-options.ini.")
+                .changed()
+            {
+                self.cfg.ultrawide = Some(on);
+                self.cfg.save(&self.paths.config_file());
+                self.plan = plan_for(&self.hw, &self.baseline, &self.cfg);
+            }
+            if on {
+                let res = tune::read_value(&self.settings_text, "resolution").unwrap_or_else(|| "default".into());
+                if res != "default" {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(ORANGE, format!("Resolution is set to {res}: larp's own ultrawide takes over. VI-Ultrawide needs Resolution = default."));
+                        if ui.add_enabled(!self.game_running, egui::Button::new("Set it to default")).clicked() {
+                            self.message = Some(match tune::apply(&self.paths, &[("resolution".into(), "default".into())]) {
+                                Ok(s) => (true, s),
+                                Err(e) => (false, e),
+                            });
+                            self.settings_at = long_ago();
+                        }
+                    });
+                } else {
+                    ui.label(RichText::new("On at the next start; the output follows your monitor.").weak());
+                }
+            }
+        });
+    }
+
+    fn mods_panel(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            let mut on = self.cfg.mods_sdk;
+            if ui
+                .checkbox(&mut on, RichText::new("Mods (mod SDK)").strong())
+                .on_hover_text("Starts the game with LARP_MOD_SDK=1: the mod SDK loads every mod in mods\\sdk\\ and runs them in the game's own script thread. Off: no mod loads and nothing of the SDK is placed in the game.")
+                .changed()
+            {
+                self.cfg.mods_sdk = on;
+                self.cfg.save(&self.paths.config_file());
+            }
+            let dir = self.paths.sdk_mods();
+            let mods: Vec<String> = std::fs::read_dir(&dir)
+                .map(|d| {
+                    d.flatten()
+                        .filter_map(|e| {
+                            let p = e.path();
+                            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")) {
+                                p.file_stem().map(|s| s.to_string_lossy().into_owned())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ui.label(
+                RichText::new(if mods.is_empty() {
+                    "No mods in mods\\sdk\\ yet.".to_owned()
+                } else {
+                    format!("{} mod(s): {}", mods.len(), mods.join(", "))
+                })
+                .weak(),
+            );
+            if let Some(status) = &self.tail.mod_status {
+                ui.label(RichText::new(format!("Last start: mod SDK {status}")).weak());
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Open the mods folder").clicked() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    util::open(&dir.display().to_string());
+                }
+                ui.label(
+                    RichText::new("Changes apply at the next start. Only use mods you trust: a mod runs with the game's full access.")
+                        .weak()
+                        .small(),
+                );
+            });
+        });
     }
 
     fn tab_setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -583,13 +736,14 @@ impl App {
                 if ui.small_button("Use the estimate").clicked() {
                     self.cfg.tuned_upscale = None;
                     self.cfg.save(&self.paths.config_file());
-                    self.plan = tune::plan(&self.hw, None);
+                    self.cfg.tuned_upscale = None;
+                    self.plan = plan_for(&self.hw, &self.baseline, &self.cfg);
                 }
             });
         }
         let mut auto = self.cfg.auto_adjust;
         if ui
-            .checkbox(&mut auto, format!("Adjust the render size by itself after each session (one step at a time, toward about {:.0}% GPU busy in the city)", tune::TARGET_BUSY))
+            .checkbox(&mut auto, format!("Adjust the render size by itself after each session (one step at a time, toward about {:.0}% GPU busy in the city)", self.baseline.target_busy))
             .changed()
         {
             self.cfg.auto_adjust = auto;
@@ -855,6 +1009,9 @@ impl App {
 
     fn tab_updates(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Updates");
+        self.baseline_section(ui, ctx);
+        ui.add_space(8.0);
+        ui.label(RichText::new("Program updates").strong());
         let have = update::installed(&self.paths.root);
         ui.label(format!(
             "Installed: {}",
@@ -1009,6 +1166,49 @@ impl eframe::App for App {
     }
 }
 
+/// With VI-Ultrawide on, the resolution is left to it (`default`): larp's own ultrawide output
+/// would take over otherwise.
+fn plan_for(hw: &hw::Hardware, base: &tune::Baseline, cfg: &Config) -> tune::Plan {
+    let mut plan = tune::plan(hw, base, cfg.tuned_upscale);
+    if cfg.ultrawide_on(hw.display) {
+        if let Some(l) = plan.lines.iter_mut().find(|l| l.key == "resolution") {
+            l.value = "default".into();
+            l.why = "VI-Ultrawide (Play tab) sets the output at your monitor's size, with the HUD laid out for it".into();
+        }
+    }
+    plan
+}
+
+/// The tuning baseline in use: an imported one (`data\\tuning-baseline.ini`) that parses,
+/// else the built-in one.
+fn load_baseline(p: &paths::Paths) -> (tune::Baseline, String) {
+    if let Ok(text) = std::fs::read_to_string(p.baseline_file()) {
+        if let Ok(b) = tune::Baseline::parse(&text) {
+            return (b, "imported".into());
+        }
+    }
+    (tune::Baseline::built_in(), "built-in".into())
+}
+
+/// Fetches the signed baseline and keeps it when it is another version than `have` (or always,
+/// when asked by the player).
+fn fetch_and_keep_baseline(
+    file: &std::path::Path,
+    have: &str,
+    asked: bool,
+) -> Result<String, String> {
+    let text = update::fetch_baseline()?;
+    let b = tune::Baseline::parse(&text)?;
+    if b.version == have && !asked {
+        return Ok(format!("{} is the latest", b.version));
+    }
+    std::fs::write(file, &text).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "version {} from GitHub (signature checked) is now in use",
+        b.version
+    ))
+}
+
 /// `LarpLauncher --report`: what the window would show, as text (for checking a setup).
 fn report() {
     let p = paths::Paths::find();
@@ -1025,7 +1225,9 @@ fn report() {
     ) {
         println!("check     {:?}  {}: {}", c.state, c.name, c.detail);
     }
-    let plan = tune::plan(&hw, cfg.tuned_upscale);
+    let (baseline, source) = load_baseline(&p);
+    println!("baseline  {} ({source})", baseline.version);
+    let plan = plan_for(&hw, &baseline, &cfg);
     println!(
         "tuning    speed {:.2} of an RTX 5080, {}x{}, render {}%",
         plan.score, plan.resolution.0, plan.resolution.1, plan.upscale
@@ -1069,7 +1271,8 @@ fn report() {
                 == tail
                     .setting("upscaler_mode")
                     .and_then(|v| v.trim_end_matches('%').parse().ok())),
-            &tail.city()
+            &tail.city(),
+            baseline.target_busy
         ),
         tail.city()
     );

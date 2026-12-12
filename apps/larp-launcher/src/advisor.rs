@@ -52,6 +52,8 @@ pub struct Tail {
     /// The settings as each part of the session began: a part starts at the game's start and
     /// at every change made in F10.
     pub segments: Vec<Vec<(String, String)>>,
+    /// The mod SDK's summary line of this run ("off (…)" or "N loaded, M failed, …").
+    pub mod_status: Option<String>,
     /// Samples kept (0: the live advisor's 3000; a report keeps them all).
     limit: usize,
 }
@@ -263,6 +265,21 @@ impl Tail {
             self.last_t = None;
             self.segments.push(self.settings.clone());
             return;
+        }
+        if let Some(rest) = after(rec, "mod sdk ") {
+            let rest = rest.trim_start();
+            let end = if rest.starts_with("off") {
+                rest.find(')').map_or(rest.len(), |i| i + 1)
+            } else {
+                rest.find("script thread ").map_or(rest.len(), |i| {
+                    let tail = &rest[i + 14..];
+                    i + 14
+                        + tail
+                            .find(|c: char| !c.is_ascii_alphabetic())
+                            .unwrap_or(tail.len())
+                })
+            };
+            self.mod_status = Some(rest[..end].to_owned());
         }
         if let Some(opts) = after(rec, "the title's own values: ") {
             self.title = parse_options(opts);

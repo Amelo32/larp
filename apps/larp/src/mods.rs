@@ -494,6 +494,27 @@ pub fn load_mods() {
 /// own), and `mods\`, in that order. `host` (from `host_name::apply`,
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
+/// `LARP_ULTRAWIDE=1` (LarpLauncher's Ultrawide option): starts the built-in VI-Ultrawide by
+/// outcome ([`larp_ultrawide`], MIT), its options in `ultrawide\uw-options.ini` in the Larp
+/// folder (above `bin\`). It steps aside by itself when larp's own `resolution` is set: leave
+/// that at `default` to use it. `game_dir` is the title's folder (its version check).
+pub fn start_ultrawide(game_dir: Option<&Path>) {
+    if !larp_core::switch::on("LARP_ULTRAWIDE") {
+        return;
+    }
+    let Some(exe_dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) else {
+        return;
+    };
+    let root = match exe_dir.file_name() {
+        Some(n) if n.eq_ignore_ascii_case("bin") => exe_dir.parent().map(Path::to_path_buf).unwrap_or(exe_dir),
+        _ => exe_dir,
+    };
+    let started = larp_ultrawide::start(root.join("ultrawide"), game_dir.map(Path::to_path_buf));
+    let res = started.res.map_or("the title's own".to_string(), |(w, h)| format!("{w}x{h}"));
+    tracing::info!(res = %res, patching = started.patching, "ultrawide on (VI-Ultrawide by outcome)");
+    println!("ultrawide      on (VI-Ultrawide v0.1.11 by outcome): {res}; options in {}", started.ini.display());
+}
+
 pub fn load_all(host: crate::host_name::Guard) {
     load_mfg();
     note_fg_tools();

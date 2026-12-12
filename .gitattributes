@@ -7,3 +7,6 @@ linux/*.sh text eol=lf
 linux/tests/*.sh text eol=lf
 linux/*.env text eol=lf
 docs/linux.md text eol=lf
+# The launcher checks the tuning baseline's signature over these exact bytes.
+docs/tuning/baseline.ini -text
+docs/tuning/baseline.ini.sig -text

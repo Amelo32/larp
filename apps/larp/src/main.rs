@@ -339,6 +339,7 @@ fn main() -> Result<()> {
                     read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
                     own_exe.as_deref(),
                 );
+                mods::start_ultrawide(exe.parent());
                 mods::load_all(host);
             }
             run::run(

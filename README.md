@@ -27,7 +27,7 @@
 |---|---|
 | **Play** | Starts the game with the fork's settings, for a gamepad (Xbox or PlayStation buttons) or keyboard and mouse, Series X or S profile. While the game runs it shows the performance panel and can stay on top |
 | **Setup** | Checks everything and fixes it with one click: the game folder, NVIDIA DLSS, Streamline and the DirectX 12 Agility SDK (downloaded from NVIDIA's GitHub and nuget.org, signatures checked), and the NVIDIA shader heap (one Administrator prompt). The NVIDIA App step (frame generation preset B, V-Sync On) is shown as a reminder: it cannot be set from outside |
-| **Graphics** | Settings tuned to your card, video memory, processor, RAM and screen, for a steady 30 fps with the clearest picture. It starts from a measured point (an RTX 5080 at 3440x1440 in the city: 67% render size reached 89% GPU busy with drops) and aims conservatively for about 78% GPU busy in the city, which is 61% on that PC, scales the render size by your card's speed and screen, and moves ray-traced shadows, reflections and lighting with the room left. Textures follow your video memory. Each row shows now, tuned and why, and you tick what to apply (your own changes stay unticked). After each session it adjusts the render size by itself, one step at a time, from your city GPU load (the tuned value follows; you can turn this off) |
+| **Graphics** | Settings tuned to your card, video memory, processor, RAM and screen from the tuning baseline (below), for a steady 30 fps with the clearest picture. The upscaler starts at 50% and you pick your own; the tab suggests a percentage after you play. It starts from a measured point (an RTX 5080 at 3440x1440 in the city: 67% render size reached 89% GPU busy with drops) and aims conservatively for about 78% GPU busy in the city, which is 61% on that PC, scales the render size by your card's speed and screen, and moves ray-traced shadows, reflections and lighting with the room left. Textures follow your video memory. Each row shows now, tuned and why, and you tick what to apply (your own changes stay unticked). After each session it adjusts the render size by itself, one step at a time, from your city GPU load (the tuned value follows; you can turn this off) |
 | **Performance** | The performance advisor: live fps, worst 5%, GPU busy, video memory, longest frame and fps on screen, a 5-minute graph, and which setting to raise or lower for the scene you are in. It only reads the log: no effect on the game |
 | **Updates** | **Off by default**, with a warning when you turn it on. Once a day it looks at this fork's latest release. **Install** works only if the release's `SHA256SUMS.txt` is signed with the fork's Ed25519 key (built into the launcher) and the download matches it. Your settings, saves, cache and game folder are never touched, and the replaced files are kept in `backups\` |
 
@@ -37,45 +37,42 @@ The launcher runs at below-normal priority and repaints every 2 s at most (about
 
 `Play-TUNED-SeriesX-Gamepad-Xbox.bat` starts with exactly these values (`docs/launchers/profile/settings.ini`). This is every setting it changes from the default. Anything not listed stays at **default**. To set them by hand in another launcher, press **F10** in game.
 
-**Picture and frames**
+These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](docs/tuning/baseline.ini)), tuned on an RTX 5080 16 GB at 3440x1440. LarpLauncher's Graphics tab starts from them and lowers what a smaller card or memory cannot hold; the tuned launcher uses them as they are. The upscaler starts at **50%**: pick your own percentage in F10 (the Performance tab suggests one after you play), and keep the GPU at about 78% busy in the city. Your screen's own settings (resolution, HDR, exposure) are not part of the baseline. Default = the game's own value, or LarpCity's for the layer's options.
 
-| F10 setting | Tuned | Default | Why |
-|---|---|---|---|
-| Upscaler | **DLSS** | DLSS where ready | Needed for Ray Reconstruction and frame generation |
-| Upscaler mode | **61%** | 50% | Render size is the biggest clarity gain with Ray Reconstruction. The only setting to adjust for your card (see below) |
-| Ray Reconstruction | **on** | off | Cleaner ray-traced reflections and shadows. Needs `nvngx_dlssd.dll` |
-| Ray Reconstruction model | **F** | F | NVIDIA's default model |
-| Upscaler sharpening | **0.4** | off | Some crispness back after upscaling. Lower it (0.2 to 0.3) if you see halos on edges |
-| HDR10 output | **on** | off | Only with Windows HDR on. Set it off on an SDR screen |
-| Film grain | **off** | on | Grain fights the denoiser and the upscaler |
-| Vignette | **off** | on | Clean picture edges |
-| Frame generation | **3x** | off | 30 game fps shown as 90. RTX 40 cards: **2x** |
-| Frame generator | **DLSS** | DLSS where it can | Through Streamline (set by the launcher) |
-| NVIDIA Reflex | **on** | on | Lower input lag with frame generation |
-| Motion blur | **off** | on | Blur smears frame generation and upscaling |
-| Sync interval | **1** | 2 | The frame-rate cap paces the frames, not the refresh |
-| Frame-rate cap | **30** | 30 | Keep 30. The game clock follows the cap, and 30 leaves room for steady frames |
-
-**Quality, shadows and textures** (the game's own settings)
-
-| F10 setting | Tuned | Default | Why |
-|---|---|---|---|
-| Lighting quality | **high** | medium | Richer lighting |
-| Reflection quality | **high** | low | Sharper reflections on glass and wet roads |
-| Ray-traced sun shadows | **medium** | low | Ray-traced sun shadows; medium leaves room for 61% render size. Use **high** if your card is under 80% busy in the city |
-| Sun screen-space shadows | **1** | 0 | A little contact shadow; higher adds cost but no visible gain over the ray-traced shadows |
-| Screen-space samples | **4** | 2 | Less noisy screen-space reflections and occlusion |
-| Texture distance, all | **4** | 1 | Sharp textures much farther away (video memory, not GPU time) |
-| Texture upgrades a frame | **40** | 5 | Sharp textures load in faster |
-| Texture streaming quality | **high** | medium | Sharper streamed textures |
-| Water reflection height | **512** | 256 | Sharper water reflections |
-| Weapon texture limit | **ultra** | medium | Sharper guns up close (memory only) |
-| Hair memory budget | **ultra** | high | More detailed hair at a distance (memory only) |
-| Imposter quality | **high** | medium | Sharper flat stand-ins for far buildings and trees (memory only) |
-
-**Leave at default:** Temporal anti-aliasing (DLSS replaces it; 0 gains nothing) and Sharpening strength (adv.) (the game never reads it).
-
-**16 GB cards** can also set Texture streaming quality **ultra** and Texture distance, high mat. **0.5**. Both use memory only.
+| settings.ini key | Tuned | Default |
+|---|---|---|
+| `upscaler_mode` | **50%** to start, then your pick | 50% |
+| `upscaler_sharpening` | **0.2** | off |
+| `frame_rate` | **30** | 30 |
+| `upscaler` | **dlss** | DLSS where ready |
+| `weather_fix` | **on** | off |
+| `rr_preset` | **F** | F |
+| `frame_generation` | **3x** | off |
+| `frame_generator` | **dlss** | DLSS where it can |
+| `reflex` | **on** | on |
+| `motion_blur` | **off** | on |
+| `sync_interval` | **1** | 2 |
+| `ray_reconstruction` | **on** | off |
+| `film_grain` | **off** | on |
+| `vignette` | **off** | on |
+| `lighting_quality` | **medium** | medium |
+| `reflection_quality` | **high** | low |
+| `directional_screen_space_shadow_quality` | **0** | 0 |
+| `hair_gpu_memory_budget` | **ultra** | high |
+| `object_detail_distance` | **1** | 1 |
+| `texture_distance_all` | **4** | 1 |
+| `texture_distance_high_mat` | **0.5** | 0.25 |
+| `texture_distance_medium_mat` | **0.75** | 0.5 |
+| `texture_upgrades_a_frame` | **20** | 5 |
+| `texture_streaming_quality` | **ultra** | medium |
+| `rt_directional_shadows` | **medium** | low |
+| `rt_local_shadows` | **low** | low |
+| `rt_lod_light_shadows` | **on** | off |
+| `ssro_sample_count` | **2** | 2 |
+| `imposter_quality` | **ultra** | medium |
+| `volumetrics_raymarch_resolution_unclamped` | **off** | off |
+| `water_reflection_res_y` | **512** | 256 |
+| `texture_level_bias` | **0** | 0 |
 
 **Set by the launcher** (not in F10):
 

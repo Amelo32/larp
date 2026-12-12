@@ -36,6 +36,14 @@ pub fn environment(p: &Paths, cfg: &Config, hw: &Hardware) -> Vec<(&'static str,
             .into(),
         ),
     ];
+    if cfg.ultrawide_on(hw.display) {
+        // VI-Ultrawide by outcome, built into larp.exe (needs Resolution = default).
+        env.push(("LARP_ULTRAWIDE", "1".into()));
+    }
+    if cfg.mods_sdk {
+        // The mod SDK: mods from mods\sdk\ (larp's old loader keeps plain mods\).
+        env.push(("LARP_MOD_SDK", "1".into()));
+    }
     if let Some(dir) = p.game_dir() {
         env.push(("LARP_GAME_DIR", path(&dir)));
     }

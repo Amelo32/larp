@@ -30,6 +30,10 @@ pub struct Config {
     pub auto_adjust: bool,
     /// The render size corrected from play: the tuned one from then on.
     pub tuned_upscale: Option<u32>,
+    /// Start the game with the mod SDK (`LARP_MOD_SDK`), which loads `mods\sdk\*.dll`.
+    pub mods_sdk: bool,
+    /// VI-Ultrawide (`LARP_ULTRAWIDE`): unset = on for a screen wider than 16:9.
+    pub ultrawide: Option<bool>,
 }
 
 impl Default for Config {
@@ -41,13 +45,21 @@ impl Default for Config {
             last_update_check: 0,
             nvidia_app_done: false,
             on_top_while_playing: false,
-            auto_adjust: true,
+            auto_adjust: false,
             tuned_upscale: None,
+            mods_sdk: false,
+            ultrawide: None,
         }
     }
 }
 
 impl Config {
+    /// Whether VI-Ultrawide is on: the player's choice, else on for a screen wider than 16:9.
+    pub fn ultrawide_on(&self, display: (u32, u32)) -> bool {
+        self.ultrawide
+            .unwrap_or(f64::from(display.0) / f64::from(display.1.max(1)) > 1.9)
+    }
+
     pub fn load(path: &Path) -> Config {
         let mut c = Config::default();
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -77,7 +89,15 @@ impl Config {
                 "last_update_check" => c.last_update_check = v.parse().unwrap_or(0),
                 "nvidia_app_done" => c.nvidia_app_done = v == "yes",
                 "on_top_while_playing" => c.on_top_while_playing = v == "yes",
-                "auto_adjust" => c.auto_adjust = v != "no",
+                "auto_adjust" => c.auto_adjust = v == "yes",
+                "mods_sdk" => c.mods_sdk = v == "yes",
+                "ultrawide" => {
+                    c.ultrawide = match v {
+                        "yes" => Some(true),
+                        "no" => Some(false),
+                        _ => None,
+                    }
+                }
                 "tuned_upscale" => c.tuned_upscale = v.trim_end_matches('%').parse().ok(),
                 _ => {}
             }
@@ -97,7 +117,7 @@ impl Config {
         };
         let yes = |b: bool| if b { "yes" } else { "no" };
         let text = format!(
-            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\n",
+            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\n",
             if self.updates { "on" } else { "off" },
             self.last_update_check,
             yes(self.nvidia_app_done),
@@ -105,6 +125,8 @@ impl Config {
             yes(self.auto_adjust),
             self.tuned_upscale
                 .map_or("none".to_owned(), |u| format!("{u}%")),
+            yes(self.mods_sdk),
+            self.ultrawide.map_or("auto", yes),
         );
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);

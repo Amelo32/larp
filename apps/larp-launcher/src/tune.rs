@@ -1,56 +1,170 @@
-//! Settings tuned to this PC: a steady 30 fps (the frame-rate cap) with the clearest picture
-//! the card allows, and the edits to `settings.ini` that apply them.
+//! Settings tuned to this PC, from the tuning baseline (`docs/tuning/baseline.ini`, or a newer
+//! one imported in the Updates tab), and the edits to `settings.ini` that apply them.
 //!
-//! The model starts from a measured point: an RTX 5080 at 3440x1440 in the city, with the
-//! upscaler at 67%, ray-traced sun shadows medium, reflections and lighting high, was 89% busy
-//! and dropped below 30 fps. About three quarters of the frame scales with the render size and
-//! the rest with the output; a card's time scales with its speed against that card
-//! ([`gpu_score`]). The render size is the largest that keeps the city at [`TARGET_BUSY`], a
-//! conservative load that leaves the heaviest streets room for a steady 30, and what is left
-//! over or missing moves the ray-traced shadows, reflections and lighting first. Video memory
-//! picks the texture settings, the card's family the upscaler, Ray Reconstruction and frame
-//! generation. [`refine`] then corrects the render size from the player's own city play, and
-//! the correction becomes the tuned value ([`plan`]'s `adjusted`).
+//! The baseline holds the reference PC's settings (an RTX 5080), the measured point the model
+//! scales from (that card's GPU load in the city at a render size), the load the tuning aims for,
+//! and each card's speed against the reference. About three quarters of a frame scales with the
+//! render size and the rest with the output. The upscaler starts at the baseline's
+//! `default_upscale` (50%) and the player picks where to put it: [`refine`] suggests a size from
+//! their city play, and a size they take becomes the tuned one ([`plan`]'s `adjusted`). Shadows,
+//! reflections and lighting are lowered from the baseline only for a card that cannot hold the
+//! target even at the default size; textures follow video memory; the upscaler, Ray
+//! Reconstruction and frame generation follow the card's family.
 
 use crate::advisor::CityVerdict;
 use crate::hw::{Hardware, Vendor};
 
-/// The measured point: an RTX 5080, 3440x1440 output, 67% render size, 89% busy in the city.
-const REF_OUT_MP: f64 = 3440.0 * 1440.0 / 1e6;
-const REF_PCT: f64 = 0.67;
-const REF_BUSY: f64 = 89.0;
+/// The built-in baseline (the repository's at build time).
+pub const BUILT_IN: &str = include_str!("../../../docs/tuning/baseline.ini");
 /// The share of the frame that scales with the render size (the rest with the output).
 const RENDER_SHARE: f64 = 0.75;
-/// The GPU load the tuning aims for in the city: conservative, so the heaviest streets keep a
-/// steady 30 fps.
-pub const TARGET_BUSY: f64 = 78.0;
-pub const LADDER: [u32; 9] = [50, 55, 58, 61, 63, 65, 67, 71, 77];
+pub const LADDER: [u32; 11] = [50, 53, 55, 58, 61, 63, 65, 67, 71, 77, 85];
 
-/// The card's speed against the reference that a measured city load gives (the model of
-/// [`pct_for`] the other way): `busy` percent at render size `pct` and output `out_mp`, with
-/// quality settings of cost `quality` and frame generation's own cost `fg_cost` taken out.
-pub fn speed_from(busy: f64, out_mp: f64, pct: f64, quality: f64, fg_cost: f64) -> Option<f64> {
-    if busy <= 1.0 || out_mp <= 0.0 || pct <= 0.0 {
-        return None;
-    }
-    let r = out_mp / REF_OUT_MP;
-    let work = (1.0 - RENDER_SHARE) * r + RENDER_SHARE * r * (pct / 100.0 / REF_PCT).powi(2);
-    Some(REF_BUSY * work / (busy * quality * fg_cost))
+/// Settings the baseline never carries: the player's or the screen's own.
+pub const NOT_FROM_BASELINE: [&str; 6] = [
+    "upscaler_mode",
+    "upscaler_sharpening",
+    "resolution",
+    "hdr",
+    "hdr_paper_white",
+    "exposure",
+];
+
+#[derive(Clone, Debug)]
+pub struct Baseline {
+    pub version: String,
+    pub reference_gpu: String,
+    pub ref_out_mp: f64,
+    pub ref_pct: f64,
+    pub ref_busy: f64,
+    pub target_busy: f64,
+    pub default_upscale: u32,
+    pub sharpening: String,
+    pub settings: Vec<(String, String)>,
+    pub speed: Vec<(String, f64)>,
 }
 
-/// The cost of a combination of ray-traced sun shadows, reflections and lighting, as the
-/// tuning weighs it (1.0: medium, high, high).
-pub fn quality_cost(rt: &str, refl: &str, light: &str) -> f64 {
-    let rank = |v: &str| match v {
-        "low" | "default" | "off" => 0.0_f64,
-        "medium" => 1.0,
-        "high" => 2.0,
-        "ultra" => 3.0,
-        _ => 1.0,
-    };
-    // Each step above the tuned combination costs about 5% of the frame, each below saves it.
-    let steps = (rank(rt) - 1.0) + (rank(refl) - 2.0) + (rank(light) - 2.0);
-    (1.0_f64 - 0.05 * steps).clamp(0.6, 1.4)
+impl Baseline {
+    /// Reads a baseline file; refuses one that lacks the model or the settings.
+    pub fn parse(text: &str) -> Result<Baseline, String> {
+        let mut section = String::new();
+        let mut model: Vec<(String, String)> = Vec::new();
+        let mut settings = Vec::new();
+        let mut speed = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim().to_owned(), v.trim().to_owned());
+            match section.as_str() {
+                "model" => model.push((k, v)),
+                "settings" => {
+                    if k.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                        && !NOT_FROM_BASELINE.contains(&k.as_str())
+                    {
+                        settings.push((k, v));
+                    }
+                }
+                "speed" => {
+                    if let Ok(s) = v.parse::<f64>() {
+                        if s > 0.0 && s < 10.0 {
+                            speed.push((k.to_ascii_uppercase(), s));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let get = |k: &str| model.iter().find(|(m, _)| m == k).map(|(_, v)| v.clone());
+        let num = |k: &str| get(k).and_then(|v| v.trim_end_matches('%').parse::<f64>().ok());
+        if get("format").as_deref() != Some("1") {
+            return Err("not a tuning baseline (format = 1 missing in [model])".into());
+        }
+        let (w, h) = get("reference_output")
+            .and_then(|v| {
+                v.split_once('x').and_then(|(a, b)| {
+                    Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?))
+                })
+            })
+            .ok_or("reference_output missing")?;
+        let ref_pct = num("reference_render").ok_or("reference_render missing")? / 100.0;
+        let ref_busy = num("reference_busy").ok_or("reference_busy missing")?;
+        let target_busy = num("target_busy").ok_or("target_busy missing")?;
+        if settings.is_empty()
+            || !(0.3..=1.0).contains(&ref_pct)
+            || !(10.0..=100.0).contains(&ref_busy)
+            || !(30.0..=95.0).contains(&target_busy)
+        {
+            return Err("the baseline's model or settings are out of range".into());
+        }
+        Ok(Baseline {
+            version: get("version").unwrap_or_default(),
+            reference_gpu: get("reference_gpu").unwrap_or_default(),
+            ref_out_mp: w * h / 1e6,
+            ref_pct,
+            ref_busy,
+            target_busy,
+            default_upscale: num("default_upscale").map_or(50, |v| v.clamp(33.0, 100.0) as u32),
+            sharpening: get("sharpening").unwrap_or_else(|| "0.2".into()),
+            settings,
+            speed,
+        })
+    }
+
+    pub fn built_in() -> Baseline {
+        Baseline::parse(BUILT_IN).expect("the built-in baseline parses")
+    }
+
+    fn value(&self, key: &str) -> Option<&str> {
+        self.settings
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The card's speed against the reference, by name (laptop parts about 60% of the desktop's).
+    pub fn gpu_score(&self, hw: &Hardware) -> Option<f64> {
+        let name = hw.gpu.to_ascii_uppercase();
+        let score = self
+            .speed
+            .iter()
+            .find(|(tag, _)| name.contains(tag.as_str()))
+            .map(|&(_, s)| s)?;
+        let laptop = name.contains("LAPTOP") || name.contains("MOBILE") || name.contains("MAX-Q");
+        Some(if laptop { score * 0.6 } else { score })
+    }
+
+    /// The render size (percent) at which a card of `speed` is `target` busy at `out_mp`.
+    fn pct_for(&self, speed: f64, out_mp: f64, quality: f64, target: f64) -> f64 {
+        let r = out_mp / self.ref_out_mp;
+        let need = target * speed * quality / self.ref_busy;
+        let x = (need - (1.0 - RENDER_SHARE) * r) / (RENDER_SHARE * r);
+        if x <= 0.0 {
+            0.0
+        } else {
+            self.ref_pct * x.sqrt() * 100.0
+        }
+    }
+
+    /// The card's speed against the reference that a measured city load gives.
+    pub fn speed_from(&self, busy: f64, out_mp: f64, pct: f64, fg_cost: f64) -> Option<f64> {
+        if busy <= 1.0 || out_mp <= 0.0 || pct <= 0.0 {
+            return None;
+        }
+        let r = out_mp / self.ref_out_mp;
+        let work =
+            (1.0 - RENDER_SHARE) * r + RENDER_SHARE * r * (pct / 100.0 / self.ref_pct).powi(2);
+        Some(self.ref_busy * work / (busy * fg_cost))
+    }
 }
 
 /// Frame generation's share of the frame, as the tuning weighs it.
@@ -59,20 +173,6 @@ pub fn fg_cost(frame_generation: &str) -> f64 {
         "3x" | "4x" | "5x" | "6x" => 1.0,
         "2x" => 0.97,
         _ => 0.95,
-    }
-}
-
-/// The render size (percent) at which a card of `speed` (against the reference, frame
-/// generation's cost in) is `target` busy at an output of `out_mp`; `quality` above 1 is
-/// cheaper quality settings, below 1 dearer.
-fn pct_for(speed: f64, out_mp: f64, quality: f64, target: f64) -> f64 {
-    let r = out_mp / REF_OUT_MP;
-    let need = target * speed * quality / REF_BUSY;
-    let x = (need - (1.0 - RENDER_SHARE) * r) / (RENDER_SHARE * r);
-    if x <= 0.0 {
-        0.0
-    } else {
-        REF_PCT * x.sqrt() * 100.0
     }
 }
 
@@ -86,80 +186,15 @@ pub struct Line {
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub lines: Vec<Line>,
-    /// The render size the model gives for this PC, before any correction from play.
-    pub estimate: u32,
-    /// Whether the tuned render size is a correction from play.
-    pub adjusted: bool,
     pub notes: Vec<String>,
-    /// The GPU speed used, against an RTX 5080 (1.0).
+    /// The GPU speed used, against the reference card (1.0).
     pub score: f64,
     pub resolution: (u32, u32),
     pub upscale: u32,
-}
-
-/// Speed against an RTX 5080 in this game's load (rasterisation and ray tracing), by name.
-/// Laptop parts run at about 60% of the desktop part of the same name.
-pub fn gpu_score(hw: &Hardware) -> Option<f64> {
-    let name = hw.gpu.to_ascii_uppercase();
-    const TABLE: &[(&str, f64)] = &[
-        ("5090", 1.50),
-        ("4090", 1.35),
-        ("5080", 1.00),
-        ("4080 SUPER", 0.92),
-        ("4080", 0.88),
-        ("5070 TI", 0.85),
-        ("4070 TI SUPER", 0.75),
-        ("3090 TI", 0.70),
-        ("4070 TI", 0.68),
-        ("5070", 0.65),
-        ("3090", 0.62),
-        ("3080 TI", 0.60),
-        ("4070 SUPER", 0.60),
-        ("3080", 0.52),
-        ("4070", 0.52),
-        ("5060 TI", 0.48),
-        ("3070 TI", 0.42),
-        ("4060 TI", 0.40),
-        ("5060", 0.40),
-        ("3070", 0.38),
-        ("2080 TI", 0.36),
-        ("3060 TI", 0.33),
-        ("4060", 0.32),
-        ("2080 SUPER", 0.30),
-        ("2080", 0.28),
-        ("2070 SUPER", 0.27),
-        ("3060", 0.26),
-        ("2070", 0.24),
-        ("2060 SUPER", 0.22),
-        ("2060", 0.18),
-        ("3050", 0.15),
-        ("9070 XT", 0.72),
-        ("9070", 0.62),
-        ("7900 XTX", 0.72),
-        ("7900 XT", 0.62),
-        ("7900 GRE", 0.52),
-        ("7800 XT", 0.47),
-        ("6950 XT", 0.46),
-        ("6900 XT", 0.43),
-        ("6800 XT", 0.41),
-        ("7700 XT", 0.38),
-        ("6800", 0.35),
-        ("6750 XT", 0.31),
-        ("6700 XT", 0.29),
-        ("9060 XT", 0.36),
-        ("7600", 0.25),
-        ("6650 XT", 0.24),
-        ("6600 XT", 0.23),
-        ("6600", 0.20),
-        ("B580", 0.26),
-        ("B570", 0.22),
-    ];
-    let score = TABLE
-        .iter()
-        .find(|(tag, _)| name.contains(tag))
-        .map(|&(_, s)| s)?;
-    let laptop = name.contains("LAPTOP") || name.contains("MOBILE") || name.contains("MAX-Q");
-    Some(if laptop { score * 0.6 } else { score })
+    /// Whether the render size is one the player took from play (else the default).
+    pub adjusted: bool,
+    /// The render size the model gives for the target load (shown as a hint).
+    pub estimate: u32,
 }
 
 /// The output size: the display's when the game has it, else the largest listed one that
@@ -206,20 +241,44 @@ fn step_down(pct: f64) -> u32 {
         .unwrap_or(LADDER[0])
 }
 
-/// The settings for this PC. `adjusted` is a render size corrected from the player's own play,
-/// which then is the tuned one.
-pub fn plan(hw: &Hardware, adjusted: Option<u32>) -> Plan {
+/// Why a setting is set as it is, for the table.
+fn why(key: &str) -> &'static str {
+    match key {
+        "frame_rate" => "the steady target: the game's clock follows the cap",
+        "sync_interval" => "the cap paces the frames, not the refresh",
+        "motion_blur" => "blur smears upscaling and frame generation",
+        "film_grain" => "grain fights the denoiser and the upscaler",
+        "vignette" => "clean picture edges",
+        "rr_preset" => "NVIDIA's default Ray Reconstruction model",
+        "reflex" => "lower input lag",
+        "weather_fix" => "the fork's weather fix",
+        "lighting_quality"
+        | "reflection_quality"
+        | "rt_directional_shadows"
+        | "rt_local_shadows"
+        | "rt_lod_light_shadows"
+        | "ssro_sample_count"
+        | "directional_screen_space_shadow_quality" => {
+            "from the baseline (lowered only when the card cannot hold 30 fps at the default render size)"
+        }
+        k if k.starts_with("texture_")
+            || k == "hair_gpu_memory_budget"
+            || k == "imposter_quality"
+            || k == "water_reflection_res_y" =>
+        {
+            "from the baseline, as the card's video memory allows"
+        }
+        _ => "from the tuning baseline",
+    }
+}
+
+/// The settings for this PC from `base`. `adjusted` is a render size the player took from
+/// play, which then is the tuned one; else the baseline's default.
+pub fn plan(hw: &Hardware, base: &Baseline, adjusted: Option<u32>) -> Plan {
     let mut p = Plan::default();
-    let mut add = |key: &'static str, value: &str, why: &str| {
-        p.lines.push(Line {
-            key,
-            value: value.into(),
-            why: why.into(),
-        })
-    };
     let res = resolution_for(hw.display);
     let out_mp = f64::from(res.0) * f64::from(res.1) / 1e6;
-    let known = gpu_score(hw);
+    let known = base.gpu_score(hw);
     // Unknown card: guess from its memory (more memory, faster card, roughly).
     let score = known.unwrap_or(match hw.vram_mb {
         0..7000 => 0.18,
@@ -232,56 +291,72 @@ pub fn plan(hw: &Hardware, adjusted: Option<u32>) -> Plan {
     } else {
         None
     };
-    // Frame generation costs GPU time of its own: 3x a little more than 2x.
-    let fg_cost = match rtx {
-        Some(5) => 1.0,
-        Some(4) => 0.97,
-        _ => 0.95,
+    let fg = match (hw.vendor, rtx) {
+        (Vendor::Nvidia, Some(5)) => "3x",
+        (Vendor::Nvidia, Some(4)) => "2x",
+        (Vendor::Amd, _) => "2x",
+        _ => "off",
     };
-    let speed = score * fg_cost;
-    // The render size at the target load with the tuned quality; the room it leaves (or the
-    // shortfall) sets the shadows, reflections and lighting, and the size is worked out again
-    // with them.
-    let raw = pct_for(speed, out_mp, 1.0, TARGET_BUSY);
-    let (rt, refl, light, ssro, dsss, quality) = if raw >= 77.0 {
-        ("high", "high", "high", "4", "1", 0.90)
-    } else if raw >= 58.0 {
-        ("medium", "high", "high", "4", "1", 1.0)
-    } else if raw >= 50.0 {
-        ("medium", "medium", "medium", "4", "1", 1.15)
-    } else {
-        ("default", "medium", "medium", "2", "0", 1.30)
-    };
-    let estimate = step_down(pct_for(speed, out_mp, quality, TARGET_BUSY).clamp(50.0, 77.0));
+    let speed = score * fg_cost(fg);
+    let default_upscale = base.default_upscale;
+    let raw = base.pct_for(speed, out_mp, 1.0, base.target_busy);
+    p.estimate = step_down(raw.clamp(f64::from(LADDER[0]), 85.0));
     let upscale = adjusted
         .filter(|a| (33..=100).contains(a))
-        .unwrap_or(estimate);
-    p.estimate = estimate;
-    p.adjusted = adjusted.is_some_and(|a| a != estimate);
+        .unwrap_or(default_upscale);
+    p.adjusted = adjusted.is_some();
     p.score = score;
     p.resolution = res;
     p.upscale = upscale;
+    // Lower the baseline's quality only when the card cannot hold the target at the default size.
+    let short = raw < f64::from(default_upscale);
+    let very_short = raw < f64::from(default_upscale) * 0.85;
+    let gb = hw.vram_mb as f64 / 1024.0;
 
-    add(
+    let mut set: Vec<(&'static str, String, String)> = Vec::new();
+    let mut put = |key: &'static str, value: &str, why: &str| {
+        if let Some(e) = set.iter_mut().find(|e| e.0 == key) {
+            e.1 = value.into();
+            e.2 = why.into();
+        } else {
+            set.push((key, value.into(), why.into()));
+        }
+    };
+    put(
         "resolution",
         &format!("{}x{}", res.0, res.1),
         "your display's size (the game's default is 3840x2160 whatever the screen)",
     );
-    add(
-        "frame_rate",
-        "30",
-        "the steady target: the game's clock follows the cap, and 30 leaves room for steady frames",
+    for (k, v) in &base.settings {
+        // Keys live as long as the program: the baseline's are leaked once (a handful of short strings).
+        let key: &'static str = Box::leak(k.clone().into_boxed_str());
+        put(key, v, why(k));
+    }
+    put(
+        "upscaler_mode",
+        &format!("{upscale}%"),
+        &if p.adjusted {
+            format!(
+                "the render size you took from your play (about {:.0}% GPU busy in the city is the aim)",
+                base.target_busy
+            )
+        } else {
+            format!(
+                "start at {default_upscale}% and pick your own: the Performance tab suggests a size after you play (about {}% fits this PC at {:.0}% GPU busy)",
+                p.estimate, base.target_busy
+            )
+        },
     );
-    add(
-        "sync_interval",
-        "1",
-        "the cap paces the frames, not the refresh",
+    put(
+        "upscaler_sharpening",
+        &base.sharpening,
+        "a little crispness back after upscaling",
     );
-    match hw.vendor {
-        Vendor::Nvidia if rtx.is_some() => {
-            add("upscaler", "dlss", "NVIDIA DLSS");
-            let rr = rtx != Some(2);
-            add(
+    match (hw.vendor, rtx) {
+        (Vendor::Nvidia, Some(family)) => {
+            put("upscaler", "dlss", "NVIDIA DLSS");
+            let rr = family != 2;
+            put(
                 "ray_reconstruction",
                 if rr { "on" } else { "off" },
                 if rr {
@@ -290,17 +365,7 @@ pub fn plan(hw: &Hardware, adjusted: Option<u32>) -> Plan {
                     "costs too much on RTX 20 cards"
                 },
             );
-            add(
-                "rr_preset",
-                "F",
-                "NVIDIA's default Ray Reconstruction model",
-            );
-            let fg = match rtx {
-                Some(5) => "3x",
-                Some(4) => "2x",
-                _ => "off",
-            };
-            add(
+            put(
                 "frame_generation",
                 fg,
                 match fg {
@@ -309,138 +374,79 @@ pub fn plan(hw: &Hardware, adjusted: Option<u32>) -> Plan {
                     _ => "DLSS frame generation needs an RTX 40 or 50 card",
                 },
             );
-            if fg != "off" {
-                add("frame_generator", "dlss", "through NVIDIA Streamline");
-            }
-            add("reflex", "on", "lower input lag");
+            put(
+                "frame_generator",
+                if fg == "off" { "default" } else { "dlss" },
+                "through NVIDIA Streamline",
+            );
         }
         _ => {
-            add("upscaler", "fsr", "AMD FSR (DLSS needs an NVIDIA RTX card)");
-            add("ray_reconstruction", "off", "NVIDIA only");
-            let fg = if hw.vendor == Vendor::Amd {
-                "2x"
-            } else {
-                "off"
-            };
-            add("frame_generation", fg, "FSR frame generation");
-            if fg != "off" {
-                add("frame_generator", "fsr", "AMD FSR frame generation");
-            }
+            put("upscaler", "fsr", "AMD FSR (DLSS needs an NVIDIA RTX card)");
+            put("ray_reconstruction", "off", "NVIDIA only");
+            put("rr_preset", "default", "NVIDIA only");
+            put("reflex", "default", "NVIDIA only");
+            put("frame_generation", fg, "FSR frame generation");
+            put(
+                "frame_generator",
+                if fg == "off" { "default" } else { "fsr" },
+                "AMD FSR frame generation",
+            );
         }
     }
-    add(
-        "upscaler_mode",
-        &format!("{upscale}%"),
-        &if p.adjusted {
-            format!(
-                "render size adjusted from your play (the estimate for this PC was {estimate}%), for about {TARGET_BUSY:.0}% GPU busy in the city"
-            )
+    if short {
+        let why_short = "lowered: this card cannot hold 30 fps with the baseline's quality at the default render size";
+        for key in ["reflection_quality", "lighting_quality"] {
+            if matches!(base.value(key), Some("high" | "ultra")) {
+                put(key, "medium", why_short);
+            }
+        }
+        put("rt_lod_light_shadows", "off", why_short);
+        put("rt_local_shadows", "default", why_short);
+    }
+    if very_short {
+        let why_short = "lowered: this card is well short of 30 fps at the default render size";
+        put("rt_directional_shadows", "default", why_short);
+        put("ssro_sample_count", "default", why_short);
+        put(
+            "directional_screen_space_shadow_quality",
+            "default",
+            why_short,
+        );
+    }
+    // Video memory: the baseline's textures are for 16 GB.
+    if gb < 13.5 {
+        let why_mem = "lowered for this card's video memory";
+        let (tda, streaming, upgrades) = if gb >= 9.0 {
+            ("2", "high", "20")
+        } else if gb >= 7.0 {
+            ("1.5", "medium", "10")
         } else {
-            format!(
-                "render size: the most this card holds at about {TARGET_BUSY:.0}% GPU busy in the city at {}x{} (an estimate; corrected after you play)",
-                res.0, res.1
-            )
-        },
-    );
-    add(
-        "upscaler_sharpening",
-        "0.4",
-        "some crispness back after upscaling",
-    );
-    add(
-        "rt_directional_shadows",
-        rt,
-        "ray-traced sun shadows, as the card's room allows",
-    );
-    add(
-        "reflection_quality",
-        refl,
-        "reflections on glass and wet roads",
-    );
-    add("lighting_quality", light, "lighting detail");
-    add(
-        "ssro_sample_count",
-        ssro,
-        "screen-space reflection and occlusion samples",
-    );
-    add(
-        "directional_screen_space_shadow_quality",
-        dsss,
-        "contact shadows (ray-traced shadows draw most of them)",
-    );
-    add(
-        "motion_blur",
-        "off",
-        "blur smears upscaling and frame generation",
-    );
-    add(
-        "film_grain",
-        "off",
-        "grain fights the denoiser and the upscaler",
-    );
-    add("vignette", "off", "clean picture edges");
-    add(
-        "taa",
-        "default",
-        "DLSS/FSR replaces the game's own anti-aliasing",
-    );
-    add("sharpen_intensity", "default", "the game never reads it");
-    // Video memory: textures (memory, not GPU time).
-    let gb = hw.vram_mb as f64 / 1024.0;
-    let (tda, streaming, upgrades, water) = if gb >= 13.5 {
-        ("4", "high", "40", "512")
-    } else if gb >= 9.0 {
-        ("2", "high", "40", "512")
-    } else if gb >= 7.0 {
-        ("1.5", "medium", "20", "default")
-    } else {
-        ("1", "default", "10", "default")
-    };
-    add(
-        "texture_distance_all",
-        tda,
-        "sharp textures farther away, as the card's memory allows",
-    );
-    add(
-        "texture_streaming_quality",
-        streaming,
-        "streamed texture quality, as memory allows",
-    );
-    add(
-        "texture_upgrades_a_frame",
-        upgrades,
-        "how fast sharp textures load in",
-    );
-    add(
-        "water_reflection_res_y",
-        water,
-        "water reflection sharpness",
-    );
-    let mem = |key: &'static str, big: &str| {
-        (
-            key,
-            if gb >= 13.5 {
-                big.to_owned()
-            } else {
-                "default".to_owned()
-            },
-        )
-    };
-    for (key, value) in [
-        mem("weapon_texture_limit", "ultra"),
-        mem("hair_gpu_memory_budget", "ultra"),
-        mem("imposter_quality", "high"),
-    ] {
-        add(key, &value, "memory-only upgrade on 16 GB cards");
+            ("1", "default", "5")
+        };
+        put("texture_distance_all", tda, why_mem);
+        put("texture_streaming_quality", streaming, why_mem);
+        put("texture_upgrades_a_frame", upgrades, why_mem);
+        for key in [
+            "texture_distance_high_mat",
+            "texture_distance_medium_mat",
+            "hair_gpu_memory_budget",
+            "imposter_quality",
+        ] {
+            put(key, "default", why_mem);
+        }
+        if gb < 9.0 {
+            put("water_reflection_res_y", "default", why_mem);
+        }
     }
+    p.lines = set
+        .into_iter()
+        .map(|(key, value, why)| Line { key, value, why })
+        .collect();
     if known.is_none() {
-        p.notes.push(format!("\"{}\" is not in the speed table: the settings are a guess from its memory. Play a few minutes and use the Performance tab's suggestion.", hw.gpu));
+        p.notes.push(format!("\"{}\" is not in the baseline's speed table: the settings are a guess from its memory. Play a few minutes and use the Performance tab's suggestion.", hw.gpu));
     }
-    if raw < 50.0 {
-        p.notes.push(format!(
-            "This card is short of a steady 30 fps at {}x{} even at 50%: a smaller resolution (1920x1080) helps most.",
-            res.0, res.1
-        ));
+    if very_short {
+        p.notes.push(format!("This card is short of a steady 30 fps at {}x{} even at {default_upscale}%: a smaller resolution (1920x1080) helps most.", res.0, res.1));
     }
     if hw.ram_gb > 0 && hw.ram_gb < 16 {
         p.notes.push(format!(
@@ -451,25 +457,28 @@ pub fn plan(hw: &Hardware, adjusted: Option<u32>) -> Plan {
     p
 }
 
-/// A correction of the render size from the player's last city play with these settings: one
-/// toward [`TARGET_BUSY`] when the card was over 84% busy or dropped frames, or under 70% busy.
-pub fn refine(current_upscale: Option<u32>, city: &CityVerdict) -> Option<(u32, String)> {
+/// A render size suggested from the player's city play at the size set now: one toward the
+/// target when the card was over target + 6 busy or dropped frames, or under target - 8.
+pub fn refine(
+    current_upscale: Option<u32>,
+    city: &CityVerdict,
+    target: f64,
+) -> Option<(u32, String)> {
     let cur = current_upscale?;
     let gpu = city.gpu?;
     if city.secs < 40.0 {
         return None;
     }
-    // ~75% of the frame scales with the render pixels.
     let est = |pct: u32| {
         gpu * ((1.0 - RENDER_SHARE) + RENDER_SHARE * (f64::from(pct) / f64::from(cur)).powi(2))
     };
-    if gpu > 84.0 || !city.holds {
+    if gpu > target + 6.0 || !city.holds {
         let below: Vec<u32> = LADDER.iter().copied().filter(|&s| s < cur).collect();
         let down = below
             .iter()
             .rev()
             .copied()
-            .find(|&s| est(s) <= TARGET_BUSY + 2.0)
+            .find(|&s| est(s) <= target + 2.0)
             .or_else(|| below.first().copied())?;
         Some((
             down,
@@ -483,12 +492,12 @@ pub fn refine(current_upscale: Option<u32>, city: &CityVerdict) -> Option<(u32, 
                 est(down)
             ),
         ))
-    } else if gpu < 70.0 && city.holds {
+    } else if gpu < target - 8.0 && city.holds {
         let up = LADDER
             .iter()
             .copied()
             .filter(|&s| s > cur)
-            .take_while(|&s| est(s) <= TARGET_BUSY)
+            .take_while(|&s| est(s) <= target)
             .last()?;
         Some((
             up,
@@ -522,11 +531,11 @@ pub fn set_values(text: &str, lines: &[(String, String)]) -> (String, Vec<String
         .map(|l| {
             if let Some((k, _)) = l.split_once('=') {
                 let key = k.trim();
-                if !l.trim_start().starts_with(';')
-                    && let Some((_, v)) = lines.iter().find(|(lk, _)| lk == key)
-                {
-                    missing.retain(|m| m != key);
-                    return format!("{key} = {v}");
+                if !l.trim_start().starts_with(';') {
+                    if let Some((_, v)) = lines.iter().find(|(lk, _)| lk == key) {
+                        missing.retain(|m| m != key);
+                        return format!("{key} = {v}");
+                    }
                 }
             }
             l.to_owned()
@@ -589,63 +598,60 @@ mod tests {
     }
 
     #[test]
-    fn the_reference_pc_gets_the_tuned_profile() {
-        let rtx5080 = hw("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 16, (3440, 1440));
-        let p = plan(&rtx5080, None);
-        assert_eq!(value(&p, "resolution"), "3440x1440");
-        assert_eq!(value(&p, "upscaler_mode"), "61%");
-        assert_eq!(value(&p, "rt_directional_shadows"), "medium");
-        assert_eq!(value(&p, "frame_generation"), "3x");
-        assert_eq!(value(&p, "texture_distance_all"), "4");
-        // A correction from play is the tuned value.
-        let adjusted = plan(&rtx5080, Some(58));
-        assert_eq!(value(&adjusted, "upscaler_mode"), "58%");
-        assert!(adjusted.adjusted && adjusted.estimate == 61);
+    fn the_built_in_baseline_parses_and_leaves_out_the_players_settings() {
+        let b = Baseline::built_in();
+        assert_eq!(b.default_upscale, 50);
+        assert_eq!(b.sharpening, "0.2");
+        assert!(
+            b.value("upscaler_mode").is_none()
+                && b.value("upscaler_sharpening").is_none()
+                && b.value("hdr").is_none()
+        );
+        assert!(Baseline::parse("[settings]\na = 1\n").is_err());
     }
 
     #[test]
-    fn faster_cards_get_more_and_slower_ones_less() {
+    fn the_reference_pc_gets_the_baseline_with_the_default_render_size() {
+        let b = Baseline::built_in();
+        let rtx5080 = hw("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 16, (3440, 1440));
+        let p = plan(&rtx5080, &b, None);
+        assert_eq!(value(&p, "resolution"), "3440x1440");
+        assert_eq!(value(&p, "upscaler_mode"), "50%");
+        assert_eq!(value(&p, "upscaler_sharpening"), "0.2");
+        for (k, v) in &b.settings {
+            assert_eq!(value(&p, k), v, "{k}");
+        }
+        assert_eq!(p.estimate, 61);
+        // A size the player took is the tuned one.
+        let adjusted = plan(&rtx5080, &b, Some(58));
+        assert_eq!(value(&adjusted, "upscaler_mode"), "58%");
+    }
+
+    #[test]
+    fn slower_cards_and_smaller_memories_are_lowered() {
+        let b = Baseline::built_in();
         let fast = plan(
             &hw("NVIDIA GeForce RTX 4090", Vendor::Nvidia, 24, (2560, 1440)),
+            &b,
             None,
         );
-        assert_eq!(value(&fast, "upscaler_mode"), "77%");
-        assert_eq!(value(&fast, "rt_directional_shadows"), "high");
         assert_eq!(value(&fast, "frame_generation"), "2x");
+        assert_eq!(value(&fast, "rt_directional_shadows"), "medium");
         let slow = plan(
             &hw("NVIDIA GeForce RTX 3060", Vendor::Nvidia, 12, (1920, 1080)),
+            &b,
             None,
         );
         assert_eq!(value(&slow, "frame_generation"), "off");
         assert_eq!(value(&slow, "texture_distance_all"), "2");
-        assert!(
-            LADDER
-                .iter()
-                .any(|s| format!("{s}%") == value(&slow, "upscaler_mode"))
-        );
+        assert_eq!(value(&slow, "reflection_quality"), "medium");
         let amd = plan(
             &hw("AMD Radeon RX 7800 XT", Vendor::Amd, 16, (2560, 1440)),
+            &b,
             None,
         );
         assert_eq!(value(&amd, "upscaler"), "fsr");
         assert_eq!(value(&amd, "ray_reconstruction"), "off");
-    }
-
-    #[test]
-    fn the_measured_point_reads_back_as_the_reference_speed() {
-        let out = 3440.0 * 1440.0 / 1e6;
-        let speed = speed_from(
-            89.0,
-            out,
-            67.0,
-            quality_cost("medium", "high", "high"),
-            fg_cost("3x"),
-        )
-        .unwrap();
-        assert!((speed - 1.0).abs() < 1e-9);
-        // Half as busy at the same work: twice as fast.
-        let fast = speed_from(44.5, out, 67.0, 1.0, 1.0).unwrap();
-        assert!((fast - 2.0).abs() < 1e-9);
     }
 
     #[test]
@@ -657,19 +663,30 @@ mod tests {
     }
 
     #[test]
-    fn refine_moves_the_render_size_toward_the_target() {
+    fn the_measured_point_reads_back_as_the_reference_speed() {
+        let b = Baseline::built_in();
+        let speed = b
+            .speed_from(89.0, 3440.0 * 1440.0 / 1e6, 67.0, fg_cost("3x"))
+            .unwrap();
+        assert!((speed - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn refine_suggests_toward_the_target() {
         let city = |gpu: f64, holds: bool| CityVerdict {
             secs: 120.0,
             gpu: Some(gpu),
             holds,
         };
-        // The measured case: 67% was 89% busy with drops.
-        assert_eq!(refine(Some(67), &city(89.0, false)).map(|r| r.0), Some(61));
-        assert_eq!(refine(Some(67), &city(93.0, false)).map(|r| r.0), Some(58));
-        assert_eq!(refine(Some(58), &city(68.0, true)).map(|r| r.0), Some(63));
-        assert_eq!(refine(Some(61), &city(76.0, true)), None);
-        // A size not on the ladder still moves.
-        assert_eq!(refine(Some(62), &city(88.0, true)).map(|r| r.0), Some(58));
+        assert_eq!(
+            refine(Some(67), &city(89.0, false), 78.0).map(|r| r.0),
+            Some(61)
+        );
+        assert_eq!(
+            refine(Some(50), &city(52.0, true), 78.0).map(|r| r.0),
+            Some(63)
+        );
+        assert_eq!(refine(Some(61), &city(76.0, true), 78.0), None);
     }
 
     #[test]

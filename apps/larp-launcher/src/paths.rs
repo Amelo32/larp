@@ -52,6 +52,14 @@ impl Paths {
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
+    /// The mod SDK's mods (`LARP_MOD_SDK`): `mods\sdk\*.dll`.
+    pub fn sdk_mods(&self) -> PathBuf {
+        self.root.join("mods").join("sdk")
+    }
+    /// A tuning baseline imported in the Updates tab (else the built-in one).
+    pub fn baseline_file(&self) -> PathBuf {
+        self.data().join("tuning-baseline.ini")
+    }
     pub fn scripts(&self) -> PathBuf {
         self.root.join("scripts")
     }

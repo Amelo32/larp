@@ -109,6 +109,18 @@ pub fn latest() -> Result<Release, String> {
     })
 }
 
+/// The latest tuning baseline from the fork's repository, only with a valid signature by the
+/// fork's key (`docs/tuning/baseline.ini.sig`).
+pub fn fetch_baseline() -> Result<String, String> {
+    let base =
+        format!("https://raw.githubusercontent.com/{REPO}/local-131/docs/tuning/baseline.ini");
+    let text = get(&base, 1 << 20)?;
+    let sig = get(&format!("{base}.sig"), 4096)?;
+    verify_signature(&text, &String::from_utf8_lossy(&sig))
+        .map_err(|_| "the baseline's signature does not match: not used".to_owned())?;
+    String::from_utf8(text).map_err(|_| "the baseline is not text".to_owned())
+}
+
 /// Whether `tag` (fork-v1.3.0) is newer than `have` (v1.2.0 / fork-v1.2.0 / empty).
 pub fn newer(tag: &str, have: &str) -> bool {
     let parse = |s: &str| -> Vec<u32> {
