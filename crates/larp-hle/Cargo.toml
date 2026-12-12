@@ -14,6 +14,7 @@ larp-loader.workspace = true
 larp-pe.workspace = true
 larp-formats.workspace = true
 larp-game.workspace = true
+larp-mod-api.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
@@ -55,6 +56,10 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+# The mod host's exception guard (`build.rs`, `src/modhost/guard.c`).
+cc = "1"
 
 [features]
 # Debugging switches (scripted keys and the like).

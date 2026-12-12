@@ -150,9 +150,13 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// The mod SDK's text panel, bottom left (`larp_hle::modhost`).
+    Mods = 3,
+    /// The mod SDK's notifications, top right.
+    Notes = 4,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Mods, Place::Notes];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +177,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -242,6 +246,28 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows `panel` in the bottom left corner (the mod SDK's text) from the
+/// next present on.
+pub fn show_mods(panel: Panel) {
+    put(Place::Mods, panel);
+}
+
+/// Shows no mod text panel from the next present on.
+pub fn hide_mods() {
+    take_away(Place::Mods);
+}
+
+/// Shows `panel` in the top right corner (the mod SDK's notifications)
+/// from the next present on.
+pub fn show_notes(panel: Panel) {
+    put(Place::Notes, panel);
+}
+
+/// Shows no notifications from the next present on.
+pub fn hide_notes() {
+    take_away(Place::Notes);
 }
 
 /// Whether a panel is to be drawn.
@@ -1080,7 +1106,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1149,7 +1175,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Mods | Place::Notes => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1216,6 +1242,8 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Mods => (inset, height - f.Height - inset),
+            Place::Notes => (width - f.Width - inset, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

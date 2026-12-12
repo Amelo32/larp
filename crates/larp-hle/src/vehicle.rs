@@ -39,7 +39,7 @@ const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
 const SYS_PAUSE: usize = 0x0744_6278;
-const LOCAL_PLAYER: usize = 0x0ab5_6e38;
+pub(crate) const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 
 /// The follow camera's call to its auto-center update
 /// (`0x1407c5ee1: call 0x140b69900`).
@@ -180,7 +180,7 @@ pub enum Seat {
     Passenger,
 }
 
-fn ptr_ok(at: u64) -> bool {
+pub(crate) fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
@@ -582,7 +582,7 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
 
 /// # Safety
 /// `base` is the 1.0.2.1 image.
-unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
+pub(crate) unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
     let idx = ped_ref & INVALID_HANDLE_IDX;
     if idx == INVALID_HANDLE_IDX {
         return None;
@@ -618,7 +618,7 @@ unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
 
 /// # Safety
 /// `base` is the 1.0.2.1 image; `player` a checked pointer.
-unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option<u64> {
+pub(crate) unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option<u64> {
     // SAFETY: the player checked a ped, then its vehicle components.
     unsafe {
         if ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {

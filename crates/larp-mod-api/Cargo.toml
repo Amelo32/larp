@@ -1,0 +1,17 @@
+[package]
+name = "larp-mod-api"
+description = "The mod SDK's stable C ABI (larp_mod.h), the host's pure logic, and a safe Rust wrapper for mods."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["guest"]
+# The safe wrapper mods are written against (`guest`): `Api`, the `Mod`
+# trait and the `larp_mod!` export macro.
+guest = []
+
+[lints]
+workspace = true

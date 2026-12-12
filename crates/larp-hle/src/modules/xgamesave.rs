@@ -635,6 +635,8 @@ impl Update {
         }
         // A game save committed: the weather fix counts them (`crate::weather`).
         crate::weather::saved(&self.name);
+        // And SDK mods keep their own data with it (`crate::modhost`).
+        crate::modhost::game_saved(&self.name);
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
@@ -868,14 +870,18 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
+    let blobs = names
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
             let data = read_blob(&c.dir, &version.blob(i), &name)?;
             Ok((name, data))
         })
-        .collect()
+        .collect::<Result<Vec<_>, HRESULT>>()?;
+    // SDK mods hear of the read (`crate::modhost`): a load, or a menu
+    // reading the slot's details.
+    crate::modhost::game_loaded(&c.name);
+    Ok(blobs)
 }
 
 /// Reads one blob file. The API's size field is a `u32`, so a blob past
