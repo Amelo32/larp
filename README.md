@@ -55,8 +55,8 @@ These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](
 | `ray_reconstruction` | **on** | off |
 | `film_grain` | **off** | on |
 | `vignette` | **off** | on |
-| `lighting_quality` | **high** | medium |
-| `reflection_quality` | **ultra** | low |
+| `lighting_quality` | **medium** | medium |
+| `reflection_quality` | **high** | low |
 | `directional_screen_space_shadow_quality` | **3** | 0 |
 | `hair_gpu_memory_budget` | **ultra** | high |
 | `object_detail_distance` | **1** | 1 |
@@ -67,8 +67,8 @@ These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](
 | `texture_streaming_quality` | **ultra** | medium |
 | `rt_directional_shadows` | **medium** | low |
 | `rt_local_shadows` | **low** | low |
-| `rt_lod_light_shadows` | **off** | off |
-| `ssro_sample_count` | **8** | 2 |
+| `rt_lod_light_shadows` | **on** | off |
+| `ssro_sample_count` | **4** | 2 |
 | `imposter_quality` | **ultra** | medium |
 | `volumetrics_raymarch_resolution_unclamped` | **off** | off |
 | `water_reflection_res_x` | **1024** | 512 |

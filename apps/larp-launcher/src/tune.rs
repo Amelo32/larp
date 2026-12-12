@@ -405,8 +405,8 @@ pub fn plan(hw: &Hardware, base: &Baseline, adjusted: Option<u32>) -> Plan {
         }
         put("rt_lod_light_shadows", "off", why_short);
         put("rt_local_shadows", "default", why_short);
-        if matches!(base.value("ssro_sample_count"), Some("8")) {
-            put("ssro_sample_count", "4", why_short);
+        if matches!(base.value("ssro_sample_count"), Some("4" | "8")) {
+            put("ssro_sample_count", "2", why_short);
         }
     }
     if very_short {
@@ -653,7 +653,8 @@ mod tests {
         assert_eq!(value(&slow, "reflection_quality"), "medium");
         assert_eq!(value(&slow, "lighting_quality"), "medium");
         assert_eq!(value(&slow, "rt_local_shadows"), "default");
-        assert_ne!(value(&slow, "ssro_sample_count"), "8");
+        assert_ne!(value(&slow, "ssro_sample_count"), "4");
+        assert_eq!(value(&slow, "rt_lod_light_shadows"), "off");
         let amd = plan(
             &hw("AMD Radeon RX 7800 XT", Vendor::Amd, 16, (2560, 1440)),
             &b,
