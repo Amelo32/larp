@@ -193,7 +193,12 @@ developer or publisher.
 **What it is:** NVIDIA's DLDSR (Deep Learning Dynamic Super Resolution) lets Windows and the game use a resolution **larger than your monitor's**, then shrinks the picture to your screen with an AI filter. The result is sharper, with less shimmer on fine detail (wires, fences, foliage, car edges). With this fork it pairs with DLSS: DLSS builds the large picture from a low render size, and DLDSR shrinks it to your screen.
 
 **Set it up (once):**
-1. **NVIDIA App** > Graphics > **Global settings** > **DSR - Factors**: tick **1.78x (DL)** (or 2.25x (DL), which is heavier). In the older NVIDIA Control Panel: Manage 3D settings > Global Settings > DSR - Factors. Leave **DSR - Smoothness** at its default; lower it for a sharper picture, raise it if edges look over-sharpened.
+1. **NVIDIA App** > Graphics > **Global Settings** > **DSR - Factors** (edit). Under **DL Scaling**, tick **1.78** and **2.25** (on a 3440x1440 monitor: 4587x1920 and 5160x2160); leave every **Legacy Scaling** factor unticked. Set **Smoothness 33%**. These are the settings this fork is tested with. 1.78x is the one to play at; 2.25x is there to try if your card has room. In the older NVIDIA Control Panel: Manage 3D settings > Global Settings > DSR - Factors.
+
+   ![NVIDIA App, Global Settings: DSR - Factors 1.78x and 2.25x, Smoothness 33%](docs/images/dldsr-nvidia-app-global-settings.png)
+
+   ![DSR - Factors: DL Scaling 1.78 (4587x1920) and 2.25 (5160x2160) ticked, Legacy Scaling unticked](docs/images/dldsr-factors.png)
+
 2. **Windows** Settings > System > Display > **Display resolution**: pick the new, larger resolution, for example **4587x1920** on a 3440x1440 monitor (1.78x) or 3413x1920 on a 2560x1440 one. If the DL factors are missing, your monitor's connection may not support DSR.
 3. **LarpLauncher** > Play > Ultrawide > Output: **Desktop size** (the default). The game then outputs at the DLDSR size, and the Graphics tab sees it: the render size starts lower (**38%** at 4587x1920, about the same render as 50% at 3440x1440) and the model counts the larger output's cost.
 
