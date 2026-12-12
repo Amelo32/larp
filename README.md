@@ -197,7 +197,7 @@ developer or publisher.
 
    ![NVIDIA App, Global Settings: DSR - Factors 1.78x and 2.25x, Smoothness 33%](docs/images/dldsr-nvidia-app-global-settings.png)
 
-   ![DSR - Factors: DL Scaling 1.78 (4587x1920) and 2.25 (5160x2160) ticked, Legacy Scaling unticked](docs/images/dldsr-factors.png)
+   ![DSR - Factors: DL Scaling 1.78 (4587x1920) and 2.25 (5160x2160) ticked, every Legacy Scaling factor unticked, DSR Smoothness 33](docs/images/dldsr-factors.png)
 
 2. **Windows** Settings > System > Display > **Display resolution**: pick the new, larger resolution, for example **4587x1920** on a 3440x1440 monitor (1.78x) or 3413x1920 on a 2560x1440 one. If the DL factors are missing, your monitor's connection may not support DSR.
 3. **LarpLauncher** > Play > Ultrawide > Output: **Desktop size** (the default). The game then outputs at the DLDSR size, and the Graphics tab sees it: the render size starts lower (**38%** at 4587x1920, about the same render as 50% at 3440x1440) and the model counts the larger output's cost.
