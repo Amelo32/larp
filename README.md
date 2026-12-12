@@ -217,6 +217,26 @@ developer or publisher.
 
 Both use the same saves. Delete `settings-tuned.ini` to start from the profile again.
 
+### Why a 30 fps cap, and the best graphics on top of it
+
+This fork caps the game at **30 fps** and spends the rest of the card on picture quality. That is on purpose, and it comes from measuring real sessions (RTX 5080, 3440x1440, December 2026):
+
+- **Part of every frame belongs to larp's translation, whatever your settings.** larp is not the game running natively: it translates everything the console would do into PC DirectX 12, and **every object the game draws carries extra work on the graphics card from that translation**. Every bottle, sign, chair, car and person is a separate object. Measured: **about 1.3 ms per frame for every 1,000 objects**, and this cost does **not** change with the render size, the upscaler or the picture settings. A real Xbox handles 10,000 objects easily because the game was built for it; through larp, each one costs much more.
+
+  | Scene | Objects drawn per frame | fps (uncapped) | Graphics card busy |
+  |---|---|---|---|
+  | Quiet interiors, empty streets | ~1,500–3,000 | 50–58 | 95–98% |
+  | Average | ~5,000 | 40–45 | 99% |
+  | A busy bar, driving through the city | ~9,000–12,000 | 29–35 | 99–100% |
+
+- **So 60 fps cannot be held in the busy places, on any settings.** In the bar (~9,400 objects), about **12 ms of a 29 ms frame** went to the object count alone. The other ~17 ms is what settings change (resolution, lighting, ray tracing). Even halving that leaves about 40 fps there, never 60. A faster card shortens both parts, but the object part never goes away; it shrinks only as larp itself gets faster.
+- **The processor is not the limit.** It needed only **about 3 ms per frame** in that bar: the graphics card works the whole time. A faster CPU, or CPU-side optimisations, do not help.
+- **An uneven frame rate feels worse than a low steady one.** Without a cap the game jumps between 30 and 55 as you move from street to interior, and frame generation paces those uneven frames badly. A locked 30 (33.3 ms every frame, measured steady at 33–34 ms) is smoother.
+- **The game's clock follows the cap.** Frames above the cap make the whole game run fast (driving, walking and physics), which we hit while tuning. A steady 30 is the speed the console game was made for.
+- **Frame generation makes 30 look smooth:** DLSS frame generation shows 30 real frames as 90 (3x, RTX 50) or 60 (2x, RTX 40), with NVIDIA Reflex keeping the input delay down.
+
+**Therefore: cap at 30 and turn the graphics up.** The busy places hold about 30 whatever you lower, so lowering settings buys almost nothing there. Once the frame rate is locked at 30, the rest of each 33.3 ms frame is free for picture quality: ray-traced shadows and reflections, Ray Reconstruction, a higher render percentage or a DLDSR output. That is what the tuning does. It aims at about **78% GPU busy in the city at 30 fps**, which keeps room for the heaviest streets, and puts the rest into the picture instead of into frames the game cannot keep anyway. The only settings that reduce the per-object cost are the ones that draw the scene again (sun shadow quality, ray-traced local shadows), and even those give a few fps, not a doubling.
+
 ### The only setting to change: the upscaler percentage
 
 **Keep the frame rate locked at 30** (frame-rate cap 30 in F10) and **change only Upscaler mode** (F10 > Picture; left/right picks, Enter / A applies). Press **F9** for the overlay and find the percentage where the **graphics card is about 78% busy in the city**. That headroom keeps busy streets, bars and forests (the most complex scenes) at a steady 30. Above about 85%, lower the percentage; well under 70%, raise it. LarpLauncher's Performance tab suggests the percentage for you after you play. Avoid changing it many times in one session (the game can crash on a rebuild).
