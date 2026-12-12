@@ -255,10 +255,10 @@ fn why(key: &str) -> &'static str {
         "rr_preset" => "NVIDIA's default Ray Reconstruction model",
         "reflex" => "lower input lag",
         "weather_fix" => "the fork's weather fix",
+        "rt_local_shadows" => "keep at low: medium or higher makes shadows indoors blocky for now",
         "lighting_quality"
         | "reflection_quality"
         | "rt_directional_shadows"
-        | "rt_local_shadows"
         | "rt_lod_light_shadows"
         | "ssro_sample_count"
         | "directional_screen_space_shadow_quality" => {

@@ -419,7 +419,7 @@
         "setting.rt_directional_shadows.label": "RT-Sonnenschatten",
         "setting.rt_dynamic_shadows.about": "Raytracing-Schatten bewegter Objekte.",
         "setting.rt_dynamic_shadows.label": "RT-Dynamikschatten",
-        "setting.rt_local_shadows.about": "Raytracing-Schatten lokaler Lichter.",
+        "setting.rt_local_shadows.about": "Raytracing-Schatten lokaler Lichter. Auf Niedrig lassen: Mittel oder höher macht Schatten in Innenräumen derzeit blockig.",
         "setting.rt_local_shadows.label": "RT-Lokalschatten",
         "setting.rt_lod_light_shadows.about": "Raytracing-Schatten ferner Lichter.",
         "setting.rt_lod_light_shadows.label": "RT-Fernlichter",

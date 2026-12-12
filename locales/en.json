@@ -416,7 +416,7 @@
         "setting.rt_directional_shadows.label": "Ray-traced sun shadows",
         "setting.rt_dynamic_shadows.about": "Ray-traced shadows of moving things: people, cars. Cost: GPU medium to high. AI-written description: costs are estimates.",
         "setting.rt_dynamic_shadows.label": "Ray-traced moving shadows",
-        "setting.rt_local_shadows.about": "Ray-traced shadows from lamps, headlights and other local lights. Cost: GPU high at night and indoors; VRAM low. AI-written description: costs are estimates.",
+        "setting.rt_local_shadows.about": "Ray-traced shadows from lamps, headlights and other local lights. Cost: GPU high at night and indoors; VRAM low. AI-written description: costs are estimates. Keep it at Low: Medium or higher currently makes shadows indoors blocky.",
         "setting.rt_local_shadows.label": "Ray-traced local shadows",
         "setting.rt_lod_light_shadows.about": "Ray-traced shadows from distant lights, so far-away lights cast shadows too. Cost: GPU very high, mostly at night with many lights; little visible difference. One of the costliest settings. AI-written description: costs are estimates.",
         "setting.rt_lod_light_shadows.label": "Ray-traced distant lights",

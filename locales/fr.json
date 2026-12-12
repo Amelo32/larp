@@ -419,7 +419,7 @@
         "setting.rt_directional_shadows.label": "Ombres solaires RT",
         "setting.rt_dynamic_shadows.about": "Ombres en ray tracing des objets mobiles.",
         "setting.rt_dynamic_shadows.label": "Ombres dynamiques RT",
-        "setting.rt_local_shadows.about": "Ombres en ray tracing des lumières locales.",
+        "setting.rt_local_shadows.about": "Ombres en ray tracing des lumières locales. Laissez sur Bas : Moyen ou plus rend pour l'instant les ombres en intérieur pixelisées en blocs.",
         "setting.rt_local_shadows.label": "Ombres locales RT",
         "setting.rt_lod_light_shadows.about": "Ombres en ray tracing des lumières lointaines.",
         "setting.rt_lod_light_shadows.label": "Lumières lointaines RT",
