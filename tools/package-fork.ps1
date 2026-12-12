@@ -6,9 +6,13 @@
 # 0-Setup-Required-Files.bat in the zip downloads them from the official sources.
 # SDL3.dll (zlib licence; 8BitDo, flight sticks and other pads) is downloaded from libsdl.org's GitHub release and packed.
 # Used by .github/workflows/release-fork.yml; runs the same on a PC: powershell -File tools\package-fork.ps1
+# -ReuseFrom <a previous release's UPDATE zip>: packs that zip's bin\larp.exe and bin\shader-replace\
+# instead of building them (the workflow passes it when no source of larp.exe changed), so the
+# players' pipeline cache, which is tied to larp.exe's bytes, stays valid. Only the launcher is built.
 param(
     [string]$Version = '',
     [switch]$SkipBuild,
+    [string]$ReuseFrom = '',
     [string]$SdlVersion = '3.4.22',
     [string]$SdlSha256 = '6CFFCF8ABEA2D0368AC7685E1E9BDF02A4F8D02BC33F623801F5898DE70C9AA1'
 )
@@ -25,8 +29,13 @@ if (-not $Version) {
 }
 
 if (-not $SkipBuild) {
-    Write-Host 'Building larp.exe (release)'
-    cargo build --release -p larp -p larp-launcher
+    if ($ReuseFrom) {
+        Write-Host "Building LarpLauncher.exe only (larp.exe reused from $([IO.Path]::GetFileName($ReuseFrom)))"
+        cargo build --release -p larp-launcher
+    } else {
+        Write-Host 'Building larp.exe (release)'
+        cargo build --release -p larp -p larp-launcher
+    }
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 }
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
@@ -34,6 +43,24 @@ $exe = Join-Path $targetDir 'release\larp.exe'
 $launcher = Join-Path $targetDir 'release\LarpLauncher.exe'
 if (-not (Test-Path -LiteralPath $launcher)) { throw "no $launcher" }
 $replace = Join-Path $repo 'target\shader-replace'
+if ($ReuseFrom) {
+    # The previous release's larp.exe and its replacement shaders, byte for byte.
+    $reuse = Join-Path $repo 'dist-reuse'
+    Remove-Item -Recurse -Force -LiteralPath $reuse -ErrorAction SilentlyContinue
+    $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $ReuseFrom))
+    try {
+        foreach ($e in $z.Entries) {
+            $n = $e.FullName -replace '\\', '/'
+            if ($n -eq 'Larp/bin/larp.exe' -or ($n -like 'Larp/bin/shader-replace/*' -and $e.Name)) {
+                $out = Join-Path $reuse ($n.Substring('Larp/bin/'.Length))
+                New-Item -ItemType Directory -Force (Split-Path -Parent $out) | Out-Null
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $out, $true)
+            }
+        }
+    } finally { $z.Dispose() }
+    $exe = Join-Path $reuse 'larp.exe'
+    $replace = Join-Path $reuse 'shader-replace'
+}
 if (-not (Test-Path -LiteralPath $exe)) { throw "no $exe" }
 if (-not (Get-ChildItem -LiteralPath $replace -File -ErrorAction SilentlyContinue)) { throw "no compiled replacement shaders in $replace (the build writes them)" }
 

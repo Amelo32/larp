@@ -45,11 +45,55 @@ jobs:
           $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}'.Substring(5) } else { "$(Get-Date -Format 'yyyyMMdd')-$((git rev-parse --short HEAD).Trim())" }
           "value=$v" >> $env:GITHUB_OUTPUT
 
+      # Players' pipeline cache is tied to larp.exe's exact bytes, and a rebuilt larp.exe always
+      # differs (it carries its commit). When nothing that goes into larp.exe changed since the
+      # last release, that release's larp.exe and replacement shaders are packed again, checked
+      # against its published SHA-256, so an update does not make every player recompile.
+      - name: Reuse the last release's larp.exe when its sources did not change
+        id: reuse
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $prev = (gh api 'repos/${{ github.repository }}/releases/latest' --jq .tag_name 2>$null)
+          if (-not $prev -or $prev -eq '${{ github.ref_name }}') { Write-Host 'No earlier release: larp.exe is built.'; exit 0 }
+          git rev-parse -q --verify "refs/tags/$prev" | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Host "No tag $prev here: larp.exe is built."; exit 0 }
+          # What does not go into larp.exe: the launcher, documents, workflows, this packing and .gitignore.
+          $changed = @(git diff --name-only "$prev" HEAD | Where-Object {
+            $_ -notmatch '^apps/larp-launcher/' -and $_ -notmatch '^docs/' -and $_ -notmatch '\.md$' -and
+            $_ -notmatch '^\.github/' -and $_ -ne 'tools/package-fork.ps1' -and $_ -ne '.gitignore'
+          })
+          if ($changed.Count -gt 0) {
+            Write-Host "larp.exe sources changed since ${prev}: it is built. $($changed[0..([Math]::Min(9, $changed.Count - 1))] -join ', ')"
+            exit 0
+          }
+          New-Item -ItemType Directory -Force prev | Out-Null
+          gh release download $prev --repo '${{ github.repository }}' --pattern '*-UPDATE.zip' --pattern 'SHA256SUMS.txt' --dir prev
+          if ($LASTEXITCODE -ne 0) { Write-Host "Could not download ${prev}: larp.exe is built."; exit 0 }
+          $zip = Get-ChildItem prev/*-UPDATE.zip | Select-Object -First 1
+          $want = (Select-String -LiteralPath prev/SHA256SUMS.txt -Pattern ([regex]::Escape($zip.Name) + '$')).Line -split '\s+' | Select-Object -First 1
+          $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip.FullName).Hash
+          if (-not $want -or $got -ne $want) { throw "$($zip.Name): SHA-256 $got is not the published $want" }
+          Write-Host "No larp.exe source changed since ${prev}: its larp.exe is reused (the pipeline cache stays valid)."
+          "zip=$($zip.FullName)" >> $env:GITHUB_OUTPUT
+          "from=$prev" >> $env:GITHUB_OUTPUT
+
       - name: Build and pack
         shell: pwsh
         env:
           LARP_COMMIT: ${{ github.sha }}
-        run: ./tools/package-fork.ps1 -Version '${{ steps.version.outputs.value }}'
+        run: ./tools/package-fork.ps1 -Version '${{ steps.version.outputs.value }}' -ReuseFrom '${{ steps.reuse.outputs.zip }}'
+
+      - name: Check a reused larp.exe is the last release's
+        if: steps.reuse.outputs.zip != ''
+        shell: pwsh
+        run: |
+          $want = (Select-String -LiteralPath prev/SHA256SUMS.txt -Pattern '  larp\.exe$').Line -split '\s+' | Select-Object -First 1
+          $got = (Get-FileHash -Algorithm SHA256 -LiteralPath dist-reuse/larp.exe).Hash
+          if ($got -ne $want) { throw "the reused larp.exe's SHA-256 $got is not ${{ steps.reuse.outputs.from }}'s $want" }
+          Write-Host "larp.exe is ${{ steps.reuse.outputs.from }}'s, byte for byte."
 
       # The launcher installs an update only when SHA256SUMS.txt carries a valid signature by the
       # fork's Ed25519 key (its public half is built into the launcher, apps/larp-launcher/src/update.rs).
@@ -90,6 +134,7 @@ jobs:
           $sums = Get-Content dist/SHA256SUMS.txt -Raw
           $notes = @"
           LarpCity fork (branch local-131) $v, built from ${{ github.sha }} by this repository's workflow.
+          $(if ('${{ steps.reuse.outputs.from }}') { "larp.exe is the one of ${{ steps.reuse.outputs.from }} (no game code changed), so your pipeline cache stays valid: no recompile after this update." })
 
           Made for higher-end NVIDIA PCs. First install: extract the FULL zip and start LarpLauncher.exe (Setup downloads NVIDIA DLSS, Streamline and the DirectX 12 Agility SDK from their official sources). Update: the launcher's Updates tab (signed releases only), or extract the UPDATE zip over your Larp folder.
           Setup and NVIDIA App settings: see the README.

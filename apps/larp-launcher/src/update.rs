@@ -255,7 +255,7 @@ fn extract(root: &Path, zip: Vec<u8>, tag: &str) -> Result<String, String> {
         .join("backups")
         .join(format!("before-{}-{}", tag, crate::util::stamp()));
     let own_exe = std::env::current_exe().ok();
-    let mut written = 0;
+    let (mut written, mut same) = (0, 0);
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         if entry.is_dir() {
@@ -279,6 +279,14 @@ fn extract(root: &Path, zip: Vec<u8>, tag: &str) -> Result<String, String> {
             continue;
         }
         let dest = root.join(rel_path);
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        // Only what changed is written: a file already as the release has it is left alone
+        // (no backup, no new write time).
+        if std::fs::read(&dest).is_ok_and(|have| have == data) {
+            same += 1;
+            continue;
+        }
         if dest.is_file() {
             let keep = backup.join(rel_path);
             if let Some(dir) = keep.parent() {
@@ -294,17 +302,13 @@ fn extract(root: &Path, zip: Vec<u8>, tag: &str) -> Result<String, String> {
         if let Some(dir) = dest.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
         std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
         written += 1;
     }
     std::fs::write(root.join("VERSION.txt"), tag.trim_start_matches("fork-"))
         .map_err(|e| e.to_string())?;
     Ok(format!(
-        "{} files updated to {}. The old ones are in {}. Restart the launcher.",
-        written,
-        tag,
+        "{written} files updated to {tag} ({same} already up to date, left as they were). The replaced ones are in {}. Restart the launcher.",
         backup.display()
     ))
 }
@@ -366,5 +370,46 @@ mod tests {
         let sig = "2cd9ff0753f5cb3536b650218c1099187c20857f36bbc6b58cd94f1eed6481807718c10683f70d1d6e5a4adc77d6927c657f0b6b2c0587ee1f1098da08eea509";
         assert_eq!(verify_signature(msg, sig), Ok(()));
         assert!(verify_signature(b"larp-launcher signature test!", sig).is_err());
+    }
+
+    #[test]
+    fn an_update_writes_only_the_files_that_changed() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("larp-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/same.txt"), b"same").unwrap();
+        std::fs::write(root.join("bin/old.txt"), b"old").unwrap();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            let o = zip::write::SimpleFileOptions::default();
+            for (n, d) in [
+                ("Larp/bin/same.txt", &b"same"[..]),
+                ("Larp/bin/old.txt", b"new"),
+                ("Larp/bin/added.txt", b"added"),
+            ] {
+                z.start_file(n, o).unwrap();
+                z.write_all(d).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let msg = extract(&root, buf.into_inner(), "fork-v9.9.9").unwrap();
+        assert!(
+            msg.starts_with("2 files updated to fork-v9.9.9 (1 already up to date"),
+            "{msg}"
+        );
+        assert_eq!(std::fs::read(root.join("bin/old.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(root.join("bin/added.txt")).unwrap(), b"added");
+        // The unchanged file was neither rewritten nor backed up; the changed one was backed up.
+        let backups: Vec<_> = std::fs::read_dir(root.join("backups"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let b = backups[0].path();
+        assert_eq!(std::fs::read(b.join("bin/old.txt")).unwrap(), b"old");
+        assert!(!b.join("bin/same.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
