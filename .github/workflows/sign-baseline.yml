@@ -1,0 +1,62 @@
+name: Sign the tuning baseline
+
+# When docs/tuning/baseline.ini changes on the fork's branch, signs it with the fork's Ed25519 key
+# (the FORK_SIGNING_KEY secret) and commits docs/tuning/baseline.ini.sig, so the launcher's
+# "Get the latest from GitHub" accepts it. Ed25519 signatures are deterministic: an unchanged
+# baseline gives the same signature, and nothing is committed.
+on:
+  push:
+    branches: [local-131]
+    paths: ['docs/tuning/baseline.ini']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sign-baseline
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    name: Sign docs/tuning/baseline.ini
+    if: github.repository == 'Amelo32/larp'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Signing key present
+        shell: pwsh
+        env:
+          FORK_SIGNING_KEY: ${{ secrets.FORK_SIGNING_KEY }}
+        run: |
+          if (-not $env:FORK_SIGNING_KEY) { throw 'The FORK_SIGNING_KEY secret is not set: the baseline cannot be signed.' }
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        shell: pwsh
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build larp-sign
+        run: cargo build --release -p larp-launcher --bin larp-sign
+
+      - name: Sign
+        shell: pwsh
+        env:
+          FORK_SIGNING_KEY: ${{ secrets.FORK_SIGNING_KEY }}
+        run: |
+          & target/release/larp-sign.exe docs/tuning/baseline.ini
+          if ($LASTEXITCODE -ne 0) { throw 'signing failed' }
+
+      - name: Commit the signature
+        shell: pwsh
+        run: |
+          git diff --quiet -- docs/tuning/baseline.ini.sig
+          if ($LASTEXITCODE -eq 0) { Write-Host 'The signature is already current.'; exit 0 }
+          git config user.name 'local build'
+          git config user.email 'local@localhost'
+          git add docs/tuning/baseline.ini.sig
+          git commit -m 'Baseline: signed by the workflow'
+          git push origin HEAD:${{ github.ref_name }}
