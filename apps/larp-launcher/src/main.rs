@@ -110,6 +110,10 @@ struct App {
     /// The Setup tab's saves: this build's and other builds' found, as text (refreshed now and then).
     saves_view: Option<SavesView>,
     saves_at: Instant,
+    /// The GitHub CLI's login, checked in the background at most once a minute: `gh auth status`
+    /// starts a process and asks GitHub, far too slow to run on every repaint.
+    gh: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
+    gh_at: Instant,
     /// Saves the player chose to import, waiting for the yes: the folder and what it holds.
     confirm_import: Option<(std::path::PathBuf, String)>,
 }
@@ -166,6 +170,8 @@ impl App {
             skip_seeded: false,
             saves_view: None,
             saves_at: long_ago(),
+            gh: Default::default(),
+            gh_at: long_ago(),
             confirm_import: None,
         };
         app.check_heap(ctx);
@@ -251,6 +257,30 @@ impl App {
                 }
             });
         });
+    }
+
+    /// The GitHub CLI's login as last checked (`Err("checking…")` before the first answer); a new
+    /// check starts in the background when the last is a minute old.
+    fn gh_status(&mut self, ctx: &egui::Context) -> Result<String, String> {
+        if self.gh_at.elapsed() > Duration::from_secs(60) {
+            self.gh_at = Instant::now();
+            let (slot, ctx) = (self.gh.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let status = report::gh_status();
+                *slot.lock().unwrap() = Some(status);
+                ctx.request_repaint();
+            });
+        }
+        self.gh
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Err("checking the GitHub CLI…".into()))
+    }
+
+    /// Not known to be unusable: before the first check, the send itself says if it fails.
+    fn gh_ok(&self) -> bool {
+        !matches!(*self.gh.lock().unwrap(), Some(Err(_)))
     }
 
     fn refresh(&mut self) {
@@ -393,11 +423,7 @@ impl App {
                 if !auto {
                     self.message = Some((true, format!("Report saved: {}", file.display())));
                 }
-                if auto
-                    && self.cfg.github_reports
-                    && self.job.is_none()
-                    && report::gh_status().is_ok()
-                {
+                if auto && self.cfg.github_reports && self.job.is_none() && self.gh_ok() {
                     let (f, t) = (file.clone(), r.title.clone());
                     if let Some(ctx) = self.ctx.clone() {
                         self.job = Some(Job::spawn(&ctx, "Report to GitHub", move |_| {
@@ -445,7 +471,7 @@ impl App {
                 ui.label(RichText::new(format!("Last report: {}", file.display())).weak().small());
             }
             ui.add_space(4.0);
-            let gh = report::gh_status();
+            let gh = self.gh_status(ctx);
             ui.horizontal(|ui| {
                 let can = gh.is_ok() && self.last_report.is_some() && self.job.is_none();
                 if ui.add_enabled(can, egui::Button::new("Send the last report to GitHub now…")).clicked() {
