@@ -247,6 +247,14 @@ fn pool_px(o: &Options) -> Option<u64> {
     (render > 3840 * 2160 || ui > 6450 * 2700).then_some(render.max(ui))
 }
 
+/// The back buffers' pool for a `rx x ry` output: two 4-byte-a-pixel buffers, each laid out in 64 KB tiles of 128x128
+/// pixels (a 3440x1440 target takes 3456x1536), plus 2 MB. Sized by the raw pixel count it came up short whenever
+/// the tile padding passed the 2 MB (4560x2565, 5120x2880: int3 at +0x56a2afd, 4480x2520 still fitted).
+fn back_buffer_pool(rx: u32, ry: u32) -> u32 {
+    let tiles = u64::from(rx.div_ceil(128)) * u64::from(ry.div_ceil(128));
+    (tiles * 0x10000 * 2 + 0x200000) as u32
+}
+
 /// Resolution and aspect: preset table, pool assert, UI composite projection, default viewport, in-game screen
 /// rectangle, camera aspect (3D and cutscenes), FOV aspect factor.
 fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, read: Read) -> Option<Vec<Patch>> {
@@ -271,8 +279,8 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
         p.push(patch);
     }
     // The back buffers' pool (+0x247ad45: 82 MB Series S, else 64 MB) fits two 4K buffers; bigger outputs got
-    // E_INVALIDARG and an int3 in its allocator (+0x56a2afd, seen at 7680x4320). Two buffers of 4 bytes a pixel + 2 MB.
-    let pool = ((rx as u64 * ry as u64 * 8 + 0x200000 + 0xffff) & !0xffff) as u32;
+    // E_INVALIDARG and an int3 in its allocator (+0x56a2afd, seen at 7680x4320). Two buffers + 2 MB.
+    let pool = back_buffer_pool(rx, ry);
     // Render-target heap (index 2 of the per-console heap sizes at +0x6186250, Series X row +0x50: 2199 MB) is sized for
     // 4K output at 2/3; past that grow it with the pixel count (7680x4320: a 59 MB target failed in it, int3 at
     // +0x2219650; 3440x1440 rendered natively failed there too).
@@ -1397,6 +1405,17 @@ mod pool_tests {
         let read = |at: usize, n: usize| Some(if at == 0x247ad45 { cur.clone() } else { vec![0; n] });
         let p = super::resolution((2560, 1080), (5120, 2160), None, &read)?;
         p.into_iter().find(|x| x.0 == 0x247ad45).map(|x| x.2)
+    }
+
+    #[test]
+    fn back_buffer_pool_holds_two_tiled_buffers() {
+        // DLDSR outputs past 4K: 4560x2565 and 5120x2880 crashed when the pool counted raw pixels, not 128x128 tiles.
+        for (w, h) in [(3840u32, 2160u32), (4480, 2520), (4560, 2565), (4640, 2610), (4800, 2700), (5120, 2880), (7680, 4320)] {
+            let tiled = u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000 * 2;
+            let pool = u64::from(super::back_buffer_pool(w, h));
+            assert!(pool >= tiled + 0x200000, "{w}x{h}: {pool:#x} < {tiled:#x} + 2 MB");
+        }
+        assert_eq!(super::back_buffer_pool(5120, 2880), 40 * 23 * 0x20000 + 0x200000);
     }
 
     #[test]
