@@ -60,6 +60,11 @@ Get-ChildItem -LiteralPath $launchers -File | Where-Object { $_.Extension -eq '.
 Copy-Item -Path (Join-Path $launchers 'profile\*') -Destination (Join-Path $root 'profile')
 Copy-Item -LiteralPath (Join-Path $repo 'docs\controls.example.ini') -Destination $root
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $root 'LICENSE.txt')
+# Built-in VI-Ultrawide by outcome (MIT): its licence and credits ship beside the build.
+$uwLicenses = Join-Path $root 'licenses\VI-Ultrawide'
+New-Item -ItemType Directory -Force $uwLicenses | Out-Null
+Copy-Item -LiteralPath (Join-Path $repo 'crates\larp-ultrawide\LICENSE') -Destination (Join-Path $uwLicenses 'LICENSE.txt')
+Copy-Item -LiteralPath (Join-Path $repo 'crates\larp-ultrawide\CREDITS.txt') -Destination $uwLicenses
 $advisor = Join-Path $root 'tools\perf-advisor'
 New-Item -ItemType Directory -Force $advisor | Out-Null
 Copy-Item -Path (Join-Path $repo 'tools\perf-advisor\*') -Include '*.py', '*.md' -Destination $advisor

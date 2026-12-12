@@ -783,7 +783,7 @@ impl App {
                     && now != "default"
                     && !matches!(
                         l.key,
-                        "resolution" | "upscaler_mode" | "upscaler" | "frame_generation"
+                        "resolution" | "upscaler" | "frame_generation"
                     )
                 {
                     self.skip.insert(l.key);
