@@ -26,6 +26,10 @@ pub struct Sample {
     pub dropped: u32,
     pub making: u32,
     pub longest: Option<f64>,
+    /// The settings part it belongs to ([`Tail::segments`]).
+    pub seg: u32,
+    /// Video memory in use and the budget, MB, as last logged.
+    pub vram: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -45,6 +49,11 @@ pub struct Tail {
     longest: Option<f64>,
     pub vram: Option<(u64, u64)>,
     pub last_seen: Option<std::time::Instant>,
+    /// The settings as each part of the session began: a part starts at the game's start and
+    /// at every change made in F10.
+    pub segments: Vec<Vec<(String, String)>>,
+    /// Samples kept (0: the live advisor's 3000; a report keeps them all).
+    limit: usize,
 }
 
 fn stamp_secs(rec: &str) -> Option<f64> {
@@ -120,6 +129,26 @@ impl Tail {
         self.last_seen.is_some_and(|t| t.elapsed().as_secs() < 20)
     }
 
+    /// A whole log, every sample kept (for a report).
+    pub fn read_file(path: &Path) -> Tail {
+        let mut t = Tail {
+            path: Some(path.to_owned()),
+            limit: usize::MAX,
+            ..Tail::default()
+        };
+        loop {
+            let before = t.offset;
+            t.read_more();
+            if t.offset == before {
+                break;
+            }
+        }
+        if let Some(rec) = t.record.take() {
+            t.handle(&rec);
+        }
+        t
+    }
+
     /// Reads what was added to the newest log in `dir` (switching to a newer log by itself).
     pub fn poll(&mut self, dir: &Path) {
         let newest = std::fs::read_dir(dir).ok().and_then(|d| {
@@ -135,6 +164,10 @@ impl Tail {
                 ..Tail::default()
             };
         }
+        self.read_more();
+    }
+
+    fn read_more(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
         };
@@ -145,6 +178,7 @@ impl Tail {
         if size < self.offset {
             *self = Tail {
                 path: Some(path),
+                limit: self.limit,
                 ..Tail::default()
             };
             return;
@@ -227,6 +261,7 @@ impl Tail {
             self.settings = parse_options(opts);
             self.changed_t = Some(t);
             self.last_t = None;
+            self.segments.push(self.settings.clone());
             return;
         }
         if let Some(opts) = after(rec, "the title's own values: ") {
@@ -245,6 +280,7 @@ impl Tail {
                 self.settings.push((key.to_owned(), new.clone()));
                 self.changes.push((t, key.to_owned(), new));
                 self.changed_t = Some(t);
+                self.segments.push(self.settings.clone());
             }
             return;
         }
@@ -289,8 +325,11 @@ impl Tail {
             dropped,
             making,
             longest: self.longest.take(),
+            seg: self.segments.len().saturating_sub(1) as u32,
+            vram: self.vram,
         });
-        while self.samples.len() > 3000 {
+        let limit = if self.limit == 0 { 3000 } else { self.limit };
+        while self.samples.len() > limit {
             self.samples.pop_front();
         }
     }

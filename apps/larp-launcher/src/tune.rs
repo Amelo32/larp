@@ -26,6 +26,42 @@ const RENDER_SHARE: f64 = 0.75;
 pub const TARGET_BUSY: f64 = 78.0;
 pub const LADDER: [u32; 9] = [50, 55, 58, 61, 63, 65, 67, 71, 77];
 
+/// The card's speed against the reference that a measured city load gives (the model of
+/// [`pct_for`] the other way): `busy` percent at render size `pct` and output `out_mp`, with
+/// quality settings of cost `quality` and frame generation's own cost `fg_cost` taken out.
+pub fn speed_from(busy: f64, out_mp: f64, pct: f64, quality: f64, fg_cost: f64) -> Option<f64> {
+    if busy <= 1.0 || out_mp <= 0.0 || pct <= 0.0 {
+        return None;
+    }
+    let r = out_mp / REF_OUT_MP;
+    let work = (1.0 - RENDER_SHARE) * r + RENDER_SHARE * r * (pct / 100.0 / REF_PCT).powi(2);
+    Some(REF_BUSY * work / (busy * quality * fg_cost))
+}
+
+/// The cost of a combination of ray-traced sun shadows, reflections and lighting, as the
+/// tuning weighs it (1.0: medium, high, high).
+pub fn quality_cost(rt: &str, refl: &str, light: &str) -> f64 {
+    let rank = |v: &str| match v {
+        "low" | "default" | "off" => 0.0_f64,
+        "medium" => 1.0,
+        "high" => 2.0,
+        "ultra" => 3.0,
+        _ => 1.0,
+    };
+    // Each step above the tuned combination costs about 5% of the frame, each below saves it.
+    let steps = (rank(rt) - 1.0) + (rank(refl) - 2.0) + (rank(light) - 2.0);
+    (1.0_f64 - 0.05 * steps).clamp(0.6, 1.4)
+}
+
+/// Frame generation's share of the frame, as the tuning weighs it.
+pub fn fg_cost(frame_generation: &str) -> f64 {
+    match frame_generation {
+        "3x" | "4x" | "5x" | "6x" => 1.0,
+        "2x" => 0.97,
+        _ => 0.95,
+    }
+}
+
 /// The render size (percent) at which a card of `speed` (against the reference, frame
 /// generation's cost in) is `target` busy at an output of `out_mp`; `quality` above 1 is
 /// cheaper quality settings, below 1 dearer.
@@ -593,6 +629,23 @@ mod tests {
         );
         assert_eq!(value(&amd, "upscaler"), "fsr");
         assert_eq!(value(&amd, "ray_reconstruction"), "off");
+    }
+
+    #[test]
+    fn the_measured_point_reads_back_as_the_reference_speed() {
+        let out = 3440.0 * 1440.0 / 1e6;
+        let speed = speed_from(
+            89.0,
+            out,
+            67.0,
+            quality_cost("medium", "high", "high"),
+            fg_cost("3x"),
+        )
+        .unwrap();
+        assert!((speed - 1.0).abs() < 1e-9);
+        // Half as busy at the same work: twice as fast.
+        let fast = speed_from(44.5, out, 67.0, 1.0, 1.0).unwrap();
+        assert!((fast - 2.0).abs() < 1e-9);
     }
 
     #[test]
