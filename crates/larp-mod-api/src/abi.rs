@@ -26,6 +26,10 @@ pub const ERR_FAULT: i32 = -3;
 pub const ERR_TOO_SMALL: i32 = -4;
 /// The title is not in play (front end, pause, map, loading).
 pub const ERR_NOT_IN_PLAY: i32 = -5;
+/// Not done yet (a spawn request); ask again on a later tick.
+pub const ERR_PENDING: i32 = -6;
+/// Only from a mod's callbacks (natives need the game script thread mods run in).
+pub const ERR_WRONG_THREAD: i32 = -7;
 
 pub const LOG_ERROR: i32 = 0;
 pub const LOG_WARN: i32 = 1;
@@ -39,6 +43,12 @@ pub const EVENT_VEHICLE_EXITED: u32 = 4;
 pub const EVENT_GAME_SAVED: u32 = 5;
 pub const EVENT_GAME_LOADED: u32 = 6;
 pub const EVENT_RELOADED: u32 = 7;
+/// A spawn or give request finished: a = request id, b = 1 done, 0 refused.
+pub const EVENT_SPAWNED: u32 = 8;
+
+pub const SPAWN_VEHICLE: u32 = 1;
+pub const SPAWN_PED: u32 = 2;
+pub const SPAWN_OBJECT: u32 = 3;
 
 /// GameInput pad buttons, as larp's input hub and the title see them.
 pub mod pad {
@@ -62,6 +72,24 @@ pub mod pad {
 pub type Entity = u32;
 /// No entity.
 pub const NO_ENTITY: Entity = 0;
+
+/// A script entity reference, as natives take and return them (two cells;
+/// all zero is none). Not the same as an [`Entity`] handle:
+/// [`Api::entity_of_ref`] turns one into the other.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Ref {
+    pub a: u64,
+    pub b: u64,
+}
+
+impl Ref {
+    pub const NONE: Ref = Ref { a: 0, b: 0 };
+
+    pub fn is_none(&self) -> bool {
+        self.a == 0 && self.b == 0
+    }
+}
 
 /// The host's record of one mod; opaque to the mod.
 #[repr(C)]
@@ -156,15 +184,18 @@ pub struct Event {
     pub text: *const c_char,
 }
 
-/// Arguments in and results out of one native call (RAGE's call context).
+/// Arguments in and results out of one native call: 8-byte cells (an
+/// entity [`Ref`] and a vector take two each; a vector is x and y in the
+/// first cell, z in the second).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeCall {
     pub arg_count: u32,
     pub result_count: u32,
     pub args: [u64; 32],
-    pub results: [u64; 4],
+    pub results: [u64; 16],
 }
+
 
 impl PadOverride {
     /// Nothing forced.
@@ -257,6 +288,18 @@ pub struct Api {
         unsafe extern "C" fn(me: *mut LarpMod, key: *const c_char, value: *const c_char) -> i32,
 
     pub native_call: unsafe extern "C" fn(hash: u64, call: *mut NativeCall) -> i32,
+    pub native_exists: unsafe extern "C" fn(hash: u64) -> i32,
+    pub entity_of_ref: unsafe extern "C" fn(r: *const Ref, out: *mut Entity) -> i32,
+    pub model_key: unsafe extern "C" fn(name: *const c_char) -> u64,
+    pub spawn: unsafe extern "C" fn(
+        me: *mut LarpMod,
+        kind: u32,
+        model: u64,
+        at: *const Vec3,
+        heading: f32,
+    ) -> i32,
+    pub give_weapon: unsafe extern "C" fn(me: *mut LarpMod, ped: *const Ref, weapon: u32) -> i32,
+    pub spawn_result: unsafe extern "C" fn(me: *mut LarpMod, request: i32, out: *mut Ref) -> i32,
 }
 
 /// The [`Api`] entries in order, as `larp_mod.h` names them (the header test).
@@ -281,6 +324,12 @@ pub const API_FIELDS: &[&str] = &[
     "storage_get",
     "storage_set",
     "native_call",
+    "native_exists",
+    "entity_of_ref",
+    "model_key",
+    "spawn",
+    "give_weapon",
+    "spawn_result",
 ];
 
 /// Whether the host can run a mod built for `mod_abi` (same major, any minor:
@@ -303,7 +352,8 @@ mod tests {
         assert_eq!(size_of::<Tick>(), 32);
         assert_eq!(std::mem::offset_of!(Tick, time), 24);
         assert_eq!(size_of::<Event>(), 32);
-        assert_eq!(size_of::<NativeCall>(), 8 + 32 * 8 + 4 * 8);
+        assert_eq!(size_of::<NativeCall>(), 8 + 32 * 8 + 16 * 8);
+        assert_eq!(size_of::<Ref>(), 16);
         assert_eq!(size_of::<ModDesc>(), 56);
         assert_eq!(size_of::<Api>(), 8 + API_FIELDS.len() * 8);
     }

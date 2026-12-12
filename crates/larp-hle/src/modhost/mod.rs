@@ -11,6 +11,8 @@
 //! API; pending events by the save module ([`game_saved`]) and the tick.
 
 mod loader;
+mod natives;
+mod spawn;
 mod world;
 
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -174,6 +176,15 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize, data_dir: Path
     let viewports = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports);
     // SAFETY: the caller's promise.
     unsafe { world::install(base, viewports) };
+    // SAFETY: the mapped image, before the title runs.
+    let bound = unsafe { natives::bind(base) };
+    // SAFETY: as above; the handlers were just bound.
+    let script = bound > 0 && unsafe { natives::place_tick() };
+    tracing::info!(
+        natives = bound,
+        script_thread = script,
+        "mod host: natives bound"
+    );
     let mut mods = lock(&MODS);
     for file in files {
         match loader::load(&file) {
@@ -273,6 +284,17 @@ fn as_call2<A, B>(
     }
 }
 
+/// Runs `f` under the exception guard (engine calls made for mods).
+pub(crate) fn guarded_fn(f: &mut dyn FnMut()) -> Result<(), (u32, usize)> {
+    unsafe extern "C" fn run(a: *mut c_void, _: *mut c_void) {
+        // SAFETY: `a` is the `&mut dyn FnMut()` below, alive for the call.
+        let f = unsafe { &mut *a.cast::<&mut dyn FnMut()>() };
+        f();
+    }
+    let mut f = f;
+    guarded(run, (&raw mut f).cast(), std::ptr::null_mut())
+}
+
 fn as_call1(
     f: unsafe extern "C" fn(*mut c_void),
 ) -> unsafe extern "C" fn(*mut c_void, *mut c_void) {
@@ -324,9 +346,18 @@ fn deliver(m: &mut Loaded, event: &Pending) {
     }
 }
 
-/// One frame of the mods, on the title's update thread, before the title's
-/// own frame (`apps/larp` `hooks.rs` `ingame_ticking`).
-pub fn tick() {
+/// The title's in-game tick (`apps/larp` `hooks.rs` `ingame_ticking`):
+/// the mods' frame when it cannot run in a game script thread (natives are
+/// then unavailable).
+pub fn ingame_frame() {
+    if INSTALLED.load(Ordering::Acquire) && !natives::SCRIPT_TICK.load(Ordering::Acquire) {
+        natives::with_tick(tick);
+    }
+}
+
+/// One frame of the mods: in the elected game script thread
+/// (`natives::player_ped_id`), else from the in-game tick.
+pub(crate) fn tick() {
     if !INSTALLED.load(Ordering::Acquire) {
         return;
     }
@@ -336,6 +367,11 @@ pub fn tick() {
     let mut events = host::changes(&t.world, &world);
     t.world = world;
     events.append(&mut lock(&PENDING));
+    let spawned = if natives::SCRIPT_TICK.load(Ordering::Acquire) {
+        spawn::poll()
+    } else {
+        Vec::new()
+    };
     let dt = if t.last == 0.0 {
         0.0
     } else {
@@ -359,6 +395,13 @@ pub fn tick() {
         }
         for event in &events {
             deliver(m, event);
+        }
+        let me = Arc::as_ptr(&m.state) as usize;
+        for &(_, request, ok) in spawned.iter().filter(|s| s.0 == me) {
+            deliver(
+                m,
+                &Pending::new(abi::EVENT_SPAWNED, request as u64, u64::from(ok)),
+            );
         }
         if m.disabled {
             continue;
@@ -682,9 +725,86 @@ unsafe extern "C" fn api_storage_set(
     }
 }
 
-unsafe extern "C" fn api_native_call(_hash: u64, _call: *mut abi::NativeCall) -> i32 {
-    // The title's native table is not found yet (`docs/mod-sdk/survey.md` §7).
-    abi::ERR_UNAVAILABLE
+unsafe extern "C" fn api_native_call(hash: u64, call: *mut abi::NativeCall) -> i32 {
+    // SAFETY: the mod's call context.
+    let Some(call) = (unsafe { call.as_mut() }) else {
+        return abi::ERR_INVALID;
+    };
+    let n = (call.arg_count as usize).min(32);
+    let mut args = call.args;
+    let mut ret = [0u64; 16];
+    let code = natives::call(hash, &mut args[..n], &mut ret);
+    call.results = ret;
+    code
+}
+
+unsafe extern "C" fn api_native_exists(hash: u64) -> i32 {
+    natives::exists(hash) as i32
+}
+
+unsafe extern "C" fn api_entity_of_ref(r: *const abi::Ref, out: *mut abi::Entity) -> i32 {
+    // SAFETY: the mod's reference.
+    let Some(r) = (unsafe { r.as_ref() }) else {
+        return abi::ERR_INVALID;
+    };
+    if !natives::in_tick() {
+        return abi::ERR_WRONG_THREAD;
+    }
+    match world::entity_of_ref(*r) {
+        Ok(e) => entity_out(Some(e), out),
+        Err(code) => code,
+    }
+}
+
+unsafe extern "C" fn api_model_key(name: *const c_char) -> u64 {
+    // SAFETY: the mod's string.
+    unsafe { text(name) }.map_or(0, |n| larp_mod_api::hash::model_key(&n))
+}
+
+unsafe extern "C" fn api_spawn(
+    me: *mut abi::LarpMod,
+    kind: u32,
+    model: u64,
+    at: *const abi::Vec3,
+    heading: f32,
+) -> i32 {
+    // SAFETY: the mod's position.
+    match (unsafe { at.as_ref() }, me.is_null()) {
+        (Some(at), false) => spawn::spawn(me as usize, kind, model, *at, heading),
+        _ => abi::ERR_INVALID,
+    }
+}
+
+unsafe extern "C" fn api_give_weapon(
+    me: *mut abi::LarpMod,
+    ped: *const abi::Ref,
+    weapon: u32,
+) -> i32 {
+    // SAFETY: the mod's reference.
+    match (unsafe { ped.as_ref() }, me.is_null()) {
+        (Some(ped), false) => spawn::give_weapon(me as usize, *ped, weapon),
+        _ => abi::ERR_INVALID,
+    }
+}
+
+unsafe extern "C" fn api_spawn_result(
+    me: *mut abi::LarpMod,
+    request: i32,
+    out: *mut abi::Ref,
+) -> i32 {
+    if me.is_null() {
+        return abi::ERR_INVALID;
+    }
+    match spawn::result(me as usize, request) {
+        Ok(r) => {
+            if !out.is_null() {
+                // SAFETY: the mod's buffer for one `Ref`.
+                unsafe { out.write_unaligned(r) };
+            }
+            abi::OK
+        }
+        Err(code) => code,
+    }
 }
 
 /// The table every mod is given.
@@ -711,6 +831,12 @@ pub(crate) static API: abi::Api = abi::Api {
     storage_get: api_storage_get,
     storage_set: api_storage_set,
     native_call: api_native_call,
+    native_exists: api_native_exists,
+    entity_of_ref: api_entity_of_ref,
+    model_key: api_model_key,
+    spawn: api_spawn,
+    give_weapon: api_give_weapon,
+    spawn_result: api_spawn_result,
 };
 
 #[cfg(test)]

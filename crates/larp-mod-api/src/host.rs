@@ -3,7 +3,8 @@
 //! entity-position calibration. `larp-hle::modhost` is the glue that feeds
 //! these from the title and larp's overlay.
 
-pub mod calibrate;
+pub mod natives;
+pub mod position;
 pub mod store;
 
 use std::collections::VecDeque;

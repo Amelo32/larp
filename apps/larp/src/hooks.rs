@@ -1563,7 +1563,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     // SDK mods' frame, on this (the update) thread, before the title's.
-    larp_hle::modhost::tick();
+    larp_hle::modhost::ingame_frame();
     let result = original(state);
     larp_hle::reflex::tick_end();
     result

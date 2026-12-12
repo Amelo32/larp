@@ -6,8 +6,9 @@
  *     LARP_EXPORT int32_t larp_mod_init(const LarpApi* api, LarpMod* mod, LarpModDesc* desc);
  *
  * It fills `desc` (at least abi_version, name and the callbacks it wants)
- * and returns LARP_OK. Every callback runs on the title's update thread,
- * once per simulated frame, before the title's own frame. Keep them short.
+ * and returns LARP_OK. Every callback runs once a frame inside one game
+ * script thread (natives need it), or on the title's update thread without
+ * natives if that hook could not be placed. Keep them short.
  *
  * Versioning: LARP_MOD_ABI_VERSION is (major << 16 | minor). Minor versions
  * only append to the structs below; check LARP_API_HAS(api, entry) before
@@ -36,6 +37,8 @@ extern "C" {
 #define LARP_ERR_FAULT (-3)
 #define LARP_ERR_TOO_SMALL (-4)
 #define LARP_ERR_NOT_IN_PLAY (-5)
+#define LARP_ERR_PENDING (-6)      /* not done yet: ask again on a later tick */
+#define LARP_ERR_WRONG_THREAD (-7) /* only from a mod's callbacks */
 
 #define LARP_LOG_ERROR 0
 #define LARP_LOG_WARN 1
@@ -49,6 +52,11 @@ extern "C" {
 #define LARP_EVENT_GAME_SAVED 5      /* text = save container name */
 #define LARP_EVENT_GAME_LOADED 6     /* text = save container read (a load, or a menu reading it) */
 #define LARP_EVENT_RELOADED 7        /* the mod itself was hot reloaded */
+#define LARP_EVENT_SPAWNED 8         /* a = request id, b = 1 done, 0 refused */
+
+#define LARP_SPAWN_VEHICLE 1
+#define LARP_SPAWN_PED 2
+#define LARP_SPAWN_OBJECT 3
 
 #define LARP_PAD_MENU 0x1
 #define LARP_PAD_VIEW 0x2
@@ -68,6 +76,12 @@ extern "C" {
 /* The title's entity handle: index bits 0-16, type bits 17-21, generation above. */
 typedef uint32_t LarpEntity;
 #define LARP_NO_ENTITY 0u
+
+/* A script entity reference, as natives take and return them: two cells, all zero is none.
+   Not a LarpEntity handle: api->entity_of_ref converts. */
+typedef struct LarpRef {
+    uint64_t a, b;
+} LarpRef;
 
 /* The host's record of one mod (opaque). */
 typedef struct LarpMod LarpMod;
@@ -113,10 +127,11 @@ typedef struct LarpEvent {
     const char* text; /* UTF-8 or NULL, valid during the call */
 } LarpEvent;
 
+/* 8-byte cells; a LarpRef and a vector take two each (x and y in the first, z in the second). */
 typedef struct LarpNativeCall {
     uint32_t arg_count, result_count;
     uint64_t args[32];
-    uint64_t results[4];
+    uint64_t results[16];
 } LarpNativeCall;
 
 typedef struct LarpModDesc {
@@ -166,8 +181,18 @@ typedef struct LarpApi {
     int32_t (*storage_get)(LarpMod* mod, const char* key, char* out, size_t cap);
     int32_t (*storage_set)(LarpMod* mod, const char* key, const char* value);
 
-    /* Script natives by hash: LARP_ERR_UNAVAILABLE until the table is found. */
+    /* Script natives by 64-bit id (larp_natives / the NativeDB), only from callbacks:
+       LARP_ERR_UNAVAILABLE for an id this build lacks, LARP_ERR_FAULT if it faulted. */
     int32_t (*native_call)(uint64_t hash, LarpNativeCall* call);
+    int32_t (*native_exists)(uint64_t hash);
+    /* The handle of the entity a reference names. */
+    int32_t (*entity_of_ref)(const LarpRef* ref, LarpEntity* out);
+    /* A model's 64-bit key from its name (MurmurHash3 x64_128, low half). */
+    uint64_t (*model_key)(const char* name);
+    /* Spawning (async): a request id > 0, then LARP_EVENT_SPAWNED and spawn_result. */
+    int32_t (*spawn)(LarpMod* mod, uint32_t kind, uint64_t model, const LarpVec3* at, float heading);
+    int32_t (*give_weapon)(LarpMod* mod, const LarpRef* ped, uint32_t weapon);
+    int32_t (*spawn_result)(LarpMod* mod, int32_t request, LarpRef* out);
 } LarpApi;
 
 #define LARP_API_HAS(api, entry) \

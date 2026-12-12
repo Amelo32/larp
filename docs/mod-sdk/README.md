@@ -42,6 +42,30 @@ larp_mod_api::larp_mod!(MyMod, name = "my_mod", version = "0.1.0");
 
 `mods-src/hello` is a complete example (`cargo build --release -p hello`).
 
+### Natives
+
+Every native of 1.0.2.1 is a function in `larp_mod_api::natives::<namespace>` (from the NativeDB; see
+`CREDITS.md`). Call them only from `tick`/`event`:
+
+```rust
+use larp_mod_api::natives::{entity, player};
+
+let me = player::player_ped_id()?;            // a 16-byte script reference (Ref)
+let pos = entity::get_entity_coords(me, false)?;
+player::clear_player_wanted_level(me)?;
+```
+
+Only `verified-*` names were checked against the game; `unnamed` natives are `n_0x<id>`. Raw calls:
+`api.native(id, &cells)` or `larp_mod_api::native!(id, args...)`.
+
+### Spawning
+
+```rust
+let key = larp_mod_api::hash::model_key("ambulance");
+let request = api.spawn(abi::SPAWN_VEHICLE, key, pos, heading)?;
+// later: Event::Spawned { request, ok } and api.spawn_result(request) -> Ref
+```
+
 Helpers in `guest`: `Area`/`AreaWatch` (enter and leave a sphere), `Menu` (a list menu on
 the mod panel, arrow keys / Enter / Backspace, with the pad buttons it holds from the game).
 
@@ -82,7 +106,8 @@ Storage: `<LARP_DATA_DIR>\<title id>\mods\<file name>\store.kv`.
 
 ## Rules for mods
 
-- Callbacks run on the game's update thread: keep them short, never block.
+- Callbacks run inside a game script thread, once a frame: keep them short, never block.
 - Don't use F5-F10 (larp's keys).
+- Natives, spawning and `entity_of_ref` work only from callbacks (`LARP_ERR_WRONG_THREAD` elsewhere).
 - A mod that faults is disabled for the session and named in a notification and the log.
 - Offsets and title functions are for build 1.0.2.1; the API refuses them on another build.

@@ -62,52 +62,39 @@ native.
 
 ## The tick
 
-`frame_game_state_ingame_tick_q` (`+0x812620`, already detoured for Reflex) calls
-`modhost::tick()` before the title's own tick: the update thread, once per simulated
-frame, never during loading screens. Per tick the host:
+Mods run inside the `PLAYER_PED_ID` native handler (detoured before the title starts), which nearly every game
+script calls every frame: once per frame (`GET_FRAME_COUNT`), in one game script thread elected as the one that
+calls it on most frames (`GET_ID_OF_THIS_THREAD`; re-elected when it stops). Natives need a script thread, and
+many entity flags belong to the script thread that set them, so it is always the same one (ViceHook's method).
+If that hook cannot be placed, mods tick from `frame_game_state_ingame_tick_q` (`+0x812620`, the update thread)
+without natives. Per tick the host:
 
-1. reads the world snapshot (in play, player handle, player vehicle) and turns changes
-   into events;
-2. calls each live mod's `on_event` for pending events, then `on_tick(user, &LarpTick)`
-   (`frame`, `dt`, `time`, `in_play`);
-3. composes the mod panel from the lines mods added this tick (shown at most 10 times a
-   second, and only when it changed: the overlay rasterises on change) and advances
-   notifications;
-4. once a second, checks for rebuilt mod files.
+1. reads the world snapshot (in play, player handle, player vehicle) and turns changes into events;
+2. polls running spawn requests and tells their owners (`SPAWNED`);
+3. calls each live mod's `on_event` for pending events, then `on_tick(user, &LarpTick)`;
+4. composes the mod panel (at most 10 times a second, only on change) and advances notifications;
+5. once a second, checks for rebuilt mod files.
 
-Work in `on_tick` must be short: it is on the game's critical path. Writes to game state
-from here are on the same thread the title writes it on, so no locking is needed for state
-the title only touches on this thread.
+Work in `on_tick` must be short: it is on a game script's path.
 
 ## Calling into the game
 
-1. **Natives** (`native_call(hash, LarpNativeCall*)`): the intended lever for spawning,
-   tasks, blips, money and so on. The table is **not found yet** (survey §7); the entry
-   exists and returns `LARP_ERR_UNAVAILABLE`, so a mod can probe for it and a later host
-   fills it in without an ABI change. `LarpNativeCall` mirrors RAGE's call context:
-   up to 32 `uint64_t` arguments in, up to 4 results out.
-2. **Title functions** (`title_function(rva, prologue, len)`): returns the absolute
-   address only if the build is the known one and the function starts with the given
-   bytes (the check every larp hook makes); the mod casts and calls it on the tick. This is
-   how larp's weather fix calls `set-cycle-by-hash`.
-3. **Memory** (`read`, `write`): copies through `ReadProcessMemory`/`WriteProcessMemory`
-   on our own process, so a bad or freed address returns `LARP_ERR_FAULT` instead of
-   crashing. `image_base`, `image_size`, `build_id` let a mod check what it runs on.
+1. **Natives** (`native_call(id, LarpNativeCall*)`, `native_exists(id)`): all 6,820 bound natives by 64-bit id,
+   from a mod's callbacks only. Rust mods get every one as a typed function (`larp_mod_api::natives::<namespace>`,
+   generated from the NativeDB); C mods get the ids in `include/larp_natives.h`. A native that faults is caught;
+   one that faults three calls in a row is not called again that session.
+2. **Spawning** (`spawn(kind, model_key, pos, heading)`, `give_weapon(ped, weapon)`): async requests; the owner
+   gets `SPAWNED` and reads the entity reference with `spawn_result`. `model_key(name)` hashes a model name.
+3. **Title functions** (`title_function(rva, prologue, len)`): the address only if the function starts with the
+   given bytes on the known build.
+4. **Memory** (`read`, `write`): never fault (`memcheck`); `image_base`, `image_size`, `build_id`.
 
 ## Entities
 
-`LarpEntity` is the title's own 32-bit handle (index bits 0–16, type bits 17–21, generation
-above). The host resolves it to an entity pointer when asked and checks pool generation
-(peds) or identity with what it saw (player, player vehicle); a stale handle fails with
-`LARP_ERR_INVALID` instead of touching a reused slot.
-
-v1 entries: `player(&e)`, `player_vehicle(&e)`, `entity_position(e, &pos)`,
-`camera(&cam)`. The transform offset inside an entity is not known statically, so the host
-**calibrates** it in game: once the player is in play it looks in the player entity for a
-position triple that stays within a few metres of the camera for 30 ticks, logs the
-offset it settled on, and only then answers `entity_position` (`LARP_ERR_UNAVAILABLE`
-before). Teleport (`set_entity_position`) is added once the offset is confirmed in game;
-writing the transform alone may not move physics.
+Two kinds: `LarpEntity`, the title's 32-bit handle (index bits 0–16, type bits 17–21, generation above), resolved
+through the per-type pool table with a generation check; and `LarpRef`, the 16-byte script reference natives take
+and return. `entity_of_ref` turns a reference into a handle through the game's own lookup. `player`,
+`player_vehicle`, `entity_position` (the packed position at `+0x70`) and `camera` work without natives.
 
 ## Events
 
@@ -121,6 +108,7 @@ Delivered through `on_event(user, const LarpEvent*)`:
 | `GAME_SAVED` | text = save container name (`SARC…`) |
 | `GAME_LOADED` | text = save container the title read: a load, but the load menu's slot details read containers too, so take the last one before play resumes |
 | `RELOADED` | sent to a mod after its own hot reload |
+| `SPAWNED` | a = request id, b = 1 done, 0 refused (only to the mod that asked) |
 
 Area enter/leave is computed mod-side by the guest helper (`guest::Area`), because each
 mod has its own areas; it needs only `entity_position`. Wanted level and death need state
@@ -179,9 +167,11 @@ the pad-injection entry.
 
 ## Roadmap toward the example mods
 
-- **Properties (buy, own, enter)**: needs `entity_position` (have, after calibration),
-  storage (have), notifications and a menu (have / helper next), map blips (natives or
-  the map manager at `0x74FC260`), and teleport (`set_entity_position`, next).
-- **Patrol / callouts**: needs ped and vehicle spawning, tasks, blips, relationship groups
-  and wanted level: all native-shaped. Priority after the slice: find the native table
-  (leads in survey §7), or failing that, the title's own entity creation functions.
+- **Properties (buy, own, enter)**: position, storage, menu and notifications are there; blips, markers,
+  teleport, doors and interiors are natives now (`HUD`, `ENTITY`, `INTERIOR` namespaces). Next: an example mod,
+  and checking which of the unnamed natives are the blip and marker ones.
+- **Patrol / callouts**: spawning peds and vehicles works through the async creates; tasks, relationship
+  groups, wanted level and dispatch are natives. Next: a `Task`/`AI` layer in the guest crate and a callout
+  example.
+- Later: a Luau or Lua scripting layer as one SDK mod (VISE shows the shape), a native tracer and console
+  (ViceHook has both), and the game's own UI movies for HUD text (VIper's scaleform offsets).

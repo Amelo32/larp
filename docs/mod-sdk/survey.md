@@ -105,27 +105,27 @@ Scaleform-like movie system (`larp-game/src/prompts.rs` rewrites the button-prom
 `settings/pause.rs` adds a native pause-menu row) — native HUD help text and blips would go
 through it later.
 
-## 7. Script VM / natives: what was searched and what was found
+## 7. Script VM / natives
 
-The master build is stripped: almost no debug strings, no RTTI names for script classes.
+**Found** (after the first pass missed them): the natives have no registration table. Each handler opens with
+`cmp dword [rcx+10h], 0` (the call context's argument count) and a `js` to a cold block that writes the handler's
+own 64-bit id with `mov r64, imm64`; scanning every function of the exception directory for that shape binds
+6,820 of the 6,829 natives of 1.0.2.1 by id. Method and figures from ViceHook (MIT); see `CREDITS.md`.
 
-Searched:
-1. **Native registration by code** (`mov rcx/ecx, hash` + `lea rdx, handler` + `call register`, the GTA V/RDR2 pattern): the most common such call target has 46 sites. **No registration function.**
-2. **Static `{hash, handler}` tables** in `.rdata`/`.data` (runs of code pointers at stride 16/24): every long run found is a vtable. **No native table.**
-3. **An opcode interpreter** (large dense jump tables, clang-style `lea; movsxd; add; jmp`): the biggest tables (`0x675C594`, 4273 entries in a 60 KB function at `+0x538EDB2`; `0x67558C0`; `0x6765668`, 141 dense cases at `+0x4256594`; `0x6753630`, `0xA6` cases at `+0x61D0E7`) dispatch on object fields, not on bytes fetched from a code stream. **No YSC-style VM loop identified.**
+- Call context (24 bytes): `u64* args, u64* results, i32 argc, i32 retc`; arguments and results are 8-byte
+  cells, an entity is a 16-byte script reference (two cells) and a vector is two cells (x and y, then z).
+- Natives must be called inside a game script thread: many entity flags are keyed by the calling script thread.
+  The SDK runs mods inside the `PLAYER_PED_ID` handler (id `0x6471F11FF69D8A77`, called by nearly every script
+  every frame), in one elected script thread.
+- Names, ids and parameter types: the GTA VI NativeDB of ScriptHook VI (CC BY 4.0, `crates/larp-mod-api/data`).
+- Spawning goes through `VI_CREATE_{PED,VEHICLE,OBJECT}_ASYNC`, which return a task; see ViceHook
+  `docs/SPAWNING.md` and `larp-hle/src/modhost/spawn.rs`. Model keys are 64-bit (MurmurHash3 x64_128, low half).
+- Entities (VIper, GPL-3.0+): the position is packed at `+0x70` (`f32 x rem, f32 y rem, f32 z, i16 cell x,
+  i16 cell y`, world = rem + 32 * cell); `Pool* [32]` per entity type at `0xABBE7C0`; script handle to entity
+  at `+0x350170`.
 
-Leads for the next session (string xrefs in code):
-- `AMBIENT_SCRIPT_SLOT_%d` (`0x678521A`) used at `+0x196D31A`; `AMBIENT_SCRIPT_SLOT_SMALL_%d` (`0x67852D7`) at `+0x196D39A`.
-- `ScriptSaveBlock` (`0x67806E0`) used at `+0x28ADB5B`, `+0x28AF2F0`, `+0x28AFAA5` — the script save system; a likely path to script globals.
-- `ScriptStore` (`0x67820C5`) used at `+0x5CD9BAC`.
-- `ScriptTimeoutError` (`0x677D2FD`).
-- The `scriptevents` state machine (`StateDispatchScriptEvent`) and `uiConditionStore`.
-
-Conclusion: a **native-call bridge is not reachable yet**. The SDK is designed so that one
-can be added behind the same `native_call` entry later (it returns `LARP_ERR_UNAVAILABLE`
-now). Until then the levers are: direct state reads/writes through the safe memory API,
-prologue-checked calls of title functions (the weather fix pattern), pad injection, and
-larp's own overlay.
+Why the first pass missed them: it looked for registration calls, `{hash, handler}` tables and a byte-code
+dispatch loop. None exist in this shape.
 
 ## 8. Not in this tree
 

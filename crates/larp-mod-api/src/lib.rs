@@ -3,8 +3,13 @@
 //! Rust wrapper for mods (`guest`). See `docs/mod-sdk/design.md`.
 
 pub mod abi;
+pub mod hash;
+#[cfg(feature = "guest")]
+pub mod call;
 #[cfg(feature = "guest")]
 pub mod guest;
+#[cfg(feature = "guest")]
+pub mod natives;
 pub mod host;
 
 /// The C header, for tools that write it out beside a mod's sources.

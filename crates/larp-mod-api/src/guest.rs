@@ -15,7 +15,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::abi::{self, Camera, Entity, Pad, PadOverride, Tick, Vec3};
+use crate::abi::{self, Camera, Entity, Pad, PadOverride, Ref, Tick, Vec3};
 
 /// The host's functions, bound to this mod.
 pub struct Api {
@@ -228,19 +228,50 @@ impl Api {
         unsafe { (self.api().storage_set)(self.me, k.as_ptr(), vp) == abi::OK }
     }
 
-    /// Calls a script native; `Err(ERR_UNAVAILABLE)` until larp finds them.
-    pub fn native(&self, hash: u64, args: &[u64]) -> Result<[u64; 4], i32> {
-        if args.len() > 32 {
-            return Err(abi::ERR_INVALID);
+    /// Calls a script native by id with raw cells (see [`crate::natives`]
+    /// for typed wrappers). Only from callbacks.
+    pub fn native(&self, hash: u64, args: &[u64]) -> Result<[u64; 16], i32> {
+        crate::call::raw(self.api(), hash, args)
+    }
+
+    pub fn native_exists(&self, hash: u64) -> bool {
+        // SAFETY: a plain host entry.
+        unsafe { (self.api().native_exists)(hash) != 0 }
+    }
+
+    /// The handle of the entity a native's reference names.
+    pub fn entity_of_ref(&self, r: Ref) -> Option<Entity> {
+        let mut e = 0;
+        // SAFETY: host entry with one reference in and one handle out.
+        (unsafe { (self.api().entity_of_ref)(&r, &mut e) } == abi::OK).then_some(e)
+    }
+
+    /// Asks for a vehicle, ped or object (`abi::SPAWN_*`) of `model` (a
+    /// [`crate::hash::model_key`]): the request id, then
+    /// [`Event::Spawned`] and [`Api::spawn_result`].
+    pub fn spawn(&self, kind: u32, model: u64, at: Vec3, heading: f32) -> Result<i32, i32> {
+        // SAFETY: host entry reading one `Vec3`.
+        match unsafe { (self.api().spawn)(self.me, kind, model, &at, heading) } {
+            n if n > 0 => Ok(n),
+            e => Err(e),
         }
-        let mut call = abi::NativeCall {
-            arg_count: args.len() as u32,
-            ..Default::default()
-        };
-        call.args[..args.len()].copy_from_slice(args);
-        // SAFETY: a host entry with one call context.
-        match unsafe { (self.api().native_call)(hash, &mut call) } {
-            abi::OK => Ok(call.results),
+    }
+
+    /// Gives a weapon (its joaat key) to a ped, as the game's own cheats do.
+    pub fn give_weapon(&self, ped: Ref, weapon: u32) -> Result<i32, i32> {
+        // SAFETY: host entry reading one `Ref`.
+        match unsafe { (self.api().give_weapon)(self.me, &ped, weapon) } {
+            n if n > 0 => Ok(n),
+            e => Err(e),
+        }
+    }
+
+    /// What a request made: `Err(ERR_PENDING)` until it is done.
+    pub fn spawn_result(&self, request: i32) -> Result<Ref, i32> {
+        let mut r = Ref::NONE;
+        // SAFETY: host entry writing one `Ref`.
+        match unsafe { (self.api().spawn_result)(self.me, request, &mut r) } {
+            abi::OK => Ok(r),
             e => Err(e),
         }
     }
@@ -256,6 +287,7 @@ pub enum Event {
     GameSaved(String),
     GameLoaded(String),
     Reloaded,
+    Spawned { request: i32, ok: bool },
     Other(u32),
 }
 
@@ -284,6 +316,10 @@ impl Event {
             abi::EVENT_GAME_SAVED => Event::GameSaved(text()),
             abi::EVENT_GAME_LOADED => Event::GameLoaded(text()),
             abi::EVENT_RELOADED => Event::Reloaded,
+            abi::EVENT_SPAWNED => Event::Spawned {
+                request: raw.a as i32,
+                ok: raw.b != 0,
+            },
             other => Event::Other(other),
         }
     }
@@ -346,7 +382,11 @@ pub unsafe fn init<M: Mod>(
         return abi::ERR_INVALID;
     }
     // SAFETY: the host's table and record.
-    let api = unsafe { Api::new(api, me) };
+    let api = {
+        crate::call::set_table(api);
+        // SAFETY: the host's table and record.
+        unsafe { Api::new(api, me) }
+    };
     let Ok(m) = catch_unwind(AssertUnwindSafe(|| M::init(&api))) else {
         panicked(&api, "init");
         return abi::ERR_INVALID;
