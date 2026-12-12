@@ -286,6 +286,12 @@ impl App {
 
     fn refresh(&mut self) {
         if self.checks_at.elapsed() > Duration::from_secs(3) {
+            // The desktop size, live: setting Windows to a DSR / DLDSR resolution needs no restart.
+            let display = hw::display();
+            if display != self.hw.display && display.0 > 0 {
+                self.hw.display = display;
+                self.plan = plan_for(&self.hw, &self.baseline, &self.cfg);
+            }
             let heap = self.heap.lock().unwrap().clone();
             self.checks = checks::run(
                 &self.paths,
@@ -853,12 +859,21 @@ impl App {
             let mut on = self.cfg.ultrawide_on(self.hw.display);
             if ui
                 .checkbox(&mut on, RichText::new("Ultrawide (VI-Ultrawide by outcome)").strong())
-                .on_hover_text("Renders at your monitor's own size (21:9, 32:9, 16:10…) with the HUD, menus, map and loading art laid out for it, and the field of view widened to the real shape. Options (FOV, HUD size, safe zone) are in ultrawide\\uw-options.ini.")
+                .on_hover_text("Renders at your desktop's own size (21:9, 32:9, 16:10…, and any DSR / DLDSR size, which the game cannot output by itself) with the HUD, menus, map and loading art laid out for it, and the field of view widened to the real shape. Options (FOV, HUD size, safe zone) are in ultrawide\\uw-options.ini.")
                 .changed()
             {
                 self.cfg.ultrawide = Some(on);
                 self.cfg.save(&self.paths.config_file());
                 self.plan = plan_for(&self.hw, &self.baseline, &self.cfg);
+            }
+            let dsr = tune::is_dsr(self.hw.display);
+            if dsr && !on {
+                ui.colored_label(
+                    ORANGE,
+                    format!("Your desktop is a DSR / DLDSR size ({}x{}) the game cannot output by itself: turn Ultrawide on to play at it.", self.hw.display.0, self.hw.display.1),
+                );
+            } else if dsr && self.cfg.ultrawide_size.is_none() {
+                ui.label(RichText::new(format!("DSR / DLDSR desktop found: the game outputs at {}x{}. Keep Windows at this resolution when you start the game (the game takes the desktop's size at start).", self.hw.display.0, self.hw.display.1)).weak());
             }
             if on {
                 // The output size: the desktop's (a DSR/DLDSR mode included) or the monitor-shaped game size.

@@ -713,6 +713,26 @@ mod tests {
     }
 
     #[test]
+    fn dsr_desktops_turn_ultrawide_on_by_default() {
+        let cfg = crate::config::Config::default();
+        // DLDSR sizes the game cannot output itself: on, so VI-Ultrawide outputs them.
+        for d in [(3413, 1920), (2880, 1620), (4587, 1920), (5160, 2160)] {
+            assert!(cfg.ultrawide_on(d), "{d:?}");
+        }
+        // Standard screens, and DLDSR sizes the game lists (1080p at 1.78x, 1440p at 2.25x): as before.
+        for d in [
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (1920, 1200),
+            (1366, 768),
+        ] {
+            assert!(!cfg.ultrawide_on(d), "{d:?}");
+        }
+        assert!(cfg.ultrawide_on((3440, 1440)));
+    }
+
+    #[test]
     fn slower_cards_and_smaller_memories_are_lowered() {
         let b = Baseline::built_in();
         let fast = plan(

@@ -66,10 +66,13 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Whether VI-Ultrawide is on: the player's choice, else on for a screen wider than 16:9.
+    /// Whether VI-Ultrawide is on: the player's choice, else on for a screen wider than 16:9 and
+    /// for a DSR / DLDSR desktop (the game outputs only its own few sizes; VI-Ultrawide any).
     pub fn ultrawide_on(&self, display: (u32, u32)) -> bool {
-        self.ultrawide
-            .unwrap_or(f64::from(display.0) / f64::from(display.1.max(1)) > 1.9)
+        self.ultrawide.unwrap_or(
+            f64::from(display.0) / f64::from(display.1.max(1)) > 1.9
+                || crate::tune::is_dsr(display),
+        )
     }
 
     pub fn load(path: &Path) -> Config {

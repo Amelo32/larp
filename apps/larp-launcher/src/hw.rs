@@ -146,7 +146,7 @@ fn cpu_name() -> String {
 }
 
 /// The main display's current mode, in real pixels whatever the scaling.
-fn display() -> (u32, u32) {
+pub fn display() -> (u32, u32) {
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     let mut mode = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
