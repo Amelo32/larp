@@ -822,18 +822,17 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
 /// (`larp_game::hooks::FrameBatchTake`, issue #2989): the take's breakpoint
 /// is caught and the take sent back to its test once a context is back
 /// (`larp_loader::frame_batch_take`). Call before the title runs.
-/// Registration adds a process-wide exception callback, so keep it on
-/// Wine while native Windows lacks a reproducer for this stall.
+/// Registration adds a process-wide exception callback, so it is placed only
+/// where the image's own code matches the table byte for byte, and the
+/// handler acts on that one breakpoint with the pool reading empty: every
+/// other exception goes on to the search as it would, including a debugger's
+/// breakpoint anywhere else.
 pub fn frame_batch_take(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "a take that finds the frame batch pool empty breaks the title (#2989)";
     let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_batch_take.as_ref()) else {
         tracing::debug!("hook: none for this build (frame batch take): {WITHOUT}");
         return;
     };
-    if !larp_gpu::on_wine() {
-        tracing::debug!("hook: frame batch take left as the title has it (not under Wine)");
-        return;
-    }
     let (retest, breaks) = (base + t.retest.rva, base + t.breaks);
     // SAFETY: the table is for this exact image (its hash), mapped at `base`;
     // the test's bytes and the int3 lie in its code.
@@ -887,12 +886,16 @@ mod frame_batch_take_tests {
         // mov rcx, [rip+disp32]: the pointer to the pool.
         assert_eq!(&code[..3], &[0x48, 0x8B, 0x0D]);
         assert_eq!(t.retest.rva as i64 + 7 + rel(3), t.pool as i64);
-        // mov rax, [rcx+disp8]: the head.
+        // mov rax, [rcx+disp8]: the head. disp8 is signed, not a byte value.
         assert_eq!(&code[7..10], &[0x48, 0x8B, 0x41]);
-        assert_eq!(code[10] as usize, t.free_head);
-        // cmp eax, imm32: the empty index, inside the index bits.
+        assert_eq!(code[10] as i8 as i64, t.free_head as i64);
+        // cmp eax, imm32: the empty index, inside the index bits. imm32 is an
+        // unsigned immediate, not a sign-extended number.
         assert_eq!(code[11], 0x3D);
-        assert_eq!(rel(12) as u64, t.free_none);
+        assert_eq!(
+            u32::from_le_bytes(code[12..16].try_into().unwrap()) as u64,
+            t.free_none
+        );
         assert_eq!(t.free_none & t.free_index, t.free_none);
         // je rel32 to the int3.
         assert_eq!(&code[16..18], &[0x0F, 0x84]);

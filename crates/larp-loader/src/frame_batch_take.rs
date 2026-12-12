@@ -5,9 +5,11 @@
 //! pool (three on the Series S profile). The take pops the pool's lock-free
 //! free list and, when the list reads empty, jumps to an `int3`
 //! (`0x80000003`, fatal without a debugger): the console's timing never gets
-//! there. Under Proton it does. The pool is at capacity most seconds of play,
-//! and a batch begun in a hitch finds it empty while the contexts held come
-//! back within a few milliseconds.
+//! there. The runs that reached it so far are under Proton, with fsync and
+//! ntsync both off, so no Wine-specific mechanism is named as the cause and
+//! the handler is installed wherever the image's code matches the table.
+//! The pool is at capacity most seconds of play, and a batch begun in a hitch
+//! finds it empty while the contexts held come back within a few milliseconds.
 //!
 //! The handler here catches that one breakpoint: the take's own test reached
 //! it (its address, the free list's empty index in `eax`, and `rsi` as the
@@ -20,10 +22,11 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{EXCEPTION_BREAKPOINT, NTSTATUS};
+use windows_sys::Win32::Foundation::{EXCEPTION_BREAKPOINT, GetLastError, NTSTATUS, SetLastError};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
     EXCEPTION_POINTERS, PVECTORED_EXCEPTION_HANDLER,
@@ -71,20 +74,30 @@ impl EmptyTake {
     /// Whether the pool's free list holds a context.
     ///
     /// # Safety
-    /// `pool` is a readable pointer to the pool, or to 0, and a non-null
-    /// pool is readable at `free_head` (an aligned u64). The pointer is read
-    /// anew on every call, so a pool the title made again would be followed;
-    /// the title makes it once and keeps it.
+    /// `pool` is an aligned (8-byte) readable pointer to the pool's pointer,
+    /// holding the pool or null, and a non-null pool is readable at
+    /// `free_head` (an aligned u64). The pointer slot is read anew on every
+    /// call, as an atomic word with Acquire ordering, so a pool another
+    /// thread published is followed with the pool's own writes already
+    /// visible; the title makes it once and keeps it.
     unsafe fn free(&self) -> bool {
-        // SAFETY: as the contract; the title changes the head with `lock
-        // cmpxchg`. Acquire pairs with that publishing RMW (the release
-        // store in the hand-off test), ordering prior writes before resume.
+        // SAFETY: as the contract. The slot is read atomically because the
+        // title may publish the pool from another thread, and a plain read of
+        // that slot would be a data race. Acquire pairs with the publishing
+        // store (and with the head's `lock cmpxchg`), ordering prior writes
+        // before the resume.
         unsafe {
-            let pool = (self.pool as *const usize).read_volatile();
-            pool != 0
-                && (*((pool + self.free_head) as *const AtomicU64)).load(Ordering::Acquire)
-                    & self.free_index
-                    != self.free_none
+            let pool = (*(self.pool as *const AtomicUsize)).load(Ordering::Acquire);
+            if pool == 0 {
+                return false;
+            }
+            let Some(head) = pool.checked_add(self.free_head) else {
+                return false;
+            };
+            // SAFETY: as the contract; the head is inside the pool the title
+            // keeps committed.
+            (*(head as *const AtomicU64)).load(Ordering::Acquire) & self.free_index
+                != self.free_none
         }
     }
 }
@@ -129,9 +142,13 @@ unsafe extern "system" fn on_break(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// # Safety
 /// `info` is an exception being dispatched, as a handler is given it.
 unsafe fn on_break_within(info: *mut EXCEPTION_POINTERS, most: Duration) -> i32 {
-    // SAFETY: the system passes the exception being dispatched and the
-    // context of the thread that raised it.
-    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    // SAFETY: the system passes the exception being dispatched. The record
+    // comes first: an exception that is not a breakpoint never reads the
+    // context, the take or the pool.
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT as NTSTATUS {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     let take = TAKE.load(Ordering::Acquire);
     if take.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -139,16 +156,25 @@ unsafe fn on_break_within(info: *mut EXCEPTION_POINTERS, most: Duration) -> i32 
     // SAFETY: a take stored in TAKE is never freed while a handler is
     // registered (`install_with` frees it only when the registration failed).
     let take = unsafe { &*take };
-    if record.ExceptionCode != EXCEPTION_BREAKPOINT as NTSTATUS
-        || !take.is_empty_take(record.ExceptionAddress as usize, context.Rax, context.Rsi)
-    {
+    // SAFETY: the system gives the context of the thread that raised the
+    // exception being dispatched.
+    let context = unsafe { &mut *(*info).ContextRecord };
+    if !take.is_empty_take(record.ExceptionAddress as usize, context.Rax, context.Rsi) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     // SAFETY: the pool's pointer is in the image and the pool object stays
     // committed (`install`'s contract).
+    //
+    // The wait and the log lines run between any two of the title's
+    // instructions, so the thread's last error is put back as it was (as in
+    // `tls_watch.rs`): sleep and tracing must not clobber `TEB->LastErrorValue`.
+    // SAFETY: plain reads and writes of the calling thread's own value.
+    let last_error = unsafe { GetLastError() };
     let (waited, came_back) = wait_for_free(|| unsafe { take.free() }, most);
     // The batch's kind is still in r8 (the take's third argument).
     let kind = context.R8 as u32;
+    // SAFETY: restoring the value read above.
+    unsafe { SetLastError(last_error) };
     if !came_back {
         tracing::error!(
             "frame batch pool: a take (kind {kind:#x}) found it empty and no context came back in {} ms; \
@@ -202,10 +228,24 @@ pub unsafe fn install(take: EmptyTake) -> Install {
 
 /// [`install`] with the registration passed in: `register` registers the
 /// handler it is given and returns the system's cookie, null on failure.
+///
+/// Serialized: the take is published before the system registers the handler,
+/// and a registration that fails takes it back. Without the lock, a second
+/// install can see the first's speculative pointer and report
+/// `AlreadyInstalled` while the first clears `TAKE`, leaving no handler
+/// registered at all. The exception path never takes this lock, so a break
+/// stays lock-free.
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
 fn install_with(
     take: EmptyTake,
     register: impl FnOnce(PVECTORED_EXCEPTION_HANDLER) -> *mut c_void,
 ) -> Install {
+    // A lock poisoned by an earlier install that panicked still holds valid
+    // state, so it is taken rather than ending this install.
+    let _guard = INSTALL_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let fresh = Box::into_raw(Box::new(take));
     if TAKE
         .compare_exchange(null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire)
@@ -228,6 +268,20 @@ fn install_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lock the tests of the process-wide `TAKE` share: Rust runs tests
+    /// in parallel threads, and these ones both start from an empty global.
+    /// Resetting it leaks the take rather than freeing it, so a handler an
+    /// earlier test registered cannot read a freed box.
+    static TEST_TAKE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn serial_take() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_TAKE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        TAKE.store(null_mut(), Ordering::Release);
+        guard
+    }
 
     const AT: usize = 0x1_408F_67E7;
     const EMPTY_RSI: u64 = 0xFFFF_FFFF_0000_0000;
@@ -365,9 +419,12 @@ mod tests {
     }
 
     /// The registration and the handler, in one test: both use the one
-    /// global the handler reads.
+    /// global the handler reads. Held under a lock and started from a fresh
+    /// global, because Rust runs tests in parallel threads and `TAKE` is
+    /// process-wide (`docs/agents/testing.md`).
     #[test]
     fn a_failed_registration_installs_nothing_and_the_handler_resumes_only_the_empty_take() {
+        let _serial = serial_take();
         // A pool whose free list holds context 2, and the image's pointer to it.
         let pool: &'static [AtomicU64; 8] = Box::leak(Box::default());
         pool[4].store(0x7_0000_0000 | 0x2, Ordering::Release);
@@ -396,14 +453,24 @@ mod tests {
             }),
             Install::Done
         );
-        assert!(
-            registered.is_some(),
+        assert_eq!(
+            registered.map(|handler| handler as *const c_void),
+            Some(on_break as *const c_void),
             "the handler itself is what is registered"
         );
+
+        // Already in place: nothing is registered a second time. Passing a
+        // closure that counts its calls is what proves the check runs before
+        // the registration, not after it.
+        let mut again = 0;
         assert_eq!(
-            install_with(t, |_| std::ptr::dangling_mut::<c_void>()),
+            install_with(t, |_handler| {
+                again += 1;
+                std::ptr::dangling_mut::<c_void>()
+            }),
             Install::AlreadyInstalled
         );
+        assert_eq!(again, 0, "an install already in place registers nothing");
 
         // Anything but the empty take: the search goes on, rip unchanged.
         let other = windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION as NTSTATUS;
@@ -466,6 +533,69 @@ mod tests {
             CAUGHT.load(Ordering::Relaxed),
             caught,
             "a take that breaks is not counted as caught"
+        );
+    }
+
+    /// Installs at once must not leave no handler in place: the take is
+    /// published before the registration and taken back when a registration
+    /// fails, so an unserialized install can report `AlreadyInstalled` on
+    /// another's speculative pointer while that one clears the take.
+    #[test]
+    fn installs_at_once_register_exactly_one_handler() {
+        let _serial = serial_take();
+        // A pool whose free list holds context 2, and the image's pointer to it.
+        let pool: &'static [AtomicU64; 8] = Box::leak(Box::default());
+        pool[4].store(0x7_0000_0000 | 0x2, Ordering::Release);
+        let pointer: &'static usize = Box::leak(Box::new(pool.as_ptr() as usize));
+        let t = take(pointer as *const usize as usize);
+        let registered = std::sync::Arc::new(AtomicUsize::new(0));
+        let done = std::sync::Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let registered = registered.clone();
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let got = install_with(t, |handler| {
+                        assert_eq!(
+                            handler.map(|h| h as *const c_void),
+                            Some(on_break as *const c_void),
+                            "what is registered is this module's handler"
+                        );
+                        registered.fetch_add(1, Ordering::Relaxed);
+                        std::ptr::dangling_mut::<c_void>()
+                    });
+                    if got == Install::Done {
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }
+                    got
+                })
+            })
+            .collect();
+        let results: Vec<Install> = threads
+            .into_iter()
+            .map(|thread| thread.join().expect("install threads do not panic"))
+            .collect();
+
+        assert_eq!(registered.load(Ordering::Relaxed), 1, "one handler registered");
+        assert_eq!(done.load(Ordering::Relaxed), 1, "one install reports Done");
+        assert_eq!(
+            results
+                .iter()
+                .filter(|got| *got == &Install::AlreadyInstalled)
+                .count(),
+            5,
+            "the rest find the install already in place"
+        );
+        assert!(
+            !TAKE.load(Ordering::Acquire).is_null(),
+            "a take is in place after the racing installs"
+        );
+
+        // And the handler that is registered does resume the empty take.
+        let empty = 0x513B_0000_0000 | 0x1_FFFE;
+        assert_eq!(
+            break_with(EXCEPTION_BREAKPOINT as NTSTATUS, AT, empty, EMPTY_RSI),
+            (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64)
         );
     }
 
