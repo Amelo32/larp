@@ -252,7 +252,7 @@ fn why(key: &str) -> &'static str {
         "motion_blur" => "blur smears upscaling and frame generation",
         "film_grain" => "grain fights the denoiser and the upscaler",
         "vignette" => "clean picture edges",
-        "rr_preset" => "NVIDIA's default Ray Reconstruction model",
+        "rr_preset" => "the newer Ray Reconstruction model: cleaner car reflections in motion",
         "reflex" => "lower input lag",
         "weather_fix" => "the fork's weather fix",
         "rt_local_shadows" => "keep at low: medium or higher makes shadows indoors blocky for now",
@@ -405,6 +405,9 @@ pub fn plan(hw: &Hardware, base: &Baseline, adjusted: Option<u32>) -> Plan {
         }
         put("rt_lod_light_shadows", "off", why_short);
         put("rt_local_shadows", "default", why_short);
+        if matches!(base.value("ssro_sample_count"), Some("8")) {
+            put("ssro_sample_count", "4", why_short);
+        }
     }
     if very_short {
         let why_short = "lowered: this card is well short of 30 fps at the default render size";
@@ -648,6 +651,9 @@ mod tests {
         assert_eq!(value(&slow, "frame_generation"), "off");
         assert_eq!(value(&slow, "texture_distance_all"), "2");
         assert_eq!(value(&slow, "reflection_quality"), "medium");
+        assert_eq!(value(&slow, "lighting_quality"), "medium");
+        assert_eq!(value(&slow, "rt_local_shadows"), "default");
+        assert_ne!(value(&slow, "ssro_sample_count"), "8");
         let amd = plan(
             &hw("AMD Radeon RX 7800 XT", Vendor::Amd, 16, (2560, 1440)),
             &b,

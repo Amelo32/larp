@@ -46,7 +46,7 @@ These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](
 | `frame_rate` | **30** | 30 |
 | `upscaler` | **dlss** | DLSS where ready |
 | `weather_fix` | **on** | off |
-| `rr_preset` | **F** | F |
+| `rr_preset` | **E** | F |
 | `frame_generation` | **3x** | off |
 | `frame_generator` | **dlss** | DLSS where it can |
 | `reflex` | **on** | on |
@@ -55,9 +55,9 @@ These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](
 | `ray_reconstruction` | **on** | off |
 | `film_grain` | **off** | on |
 | `vignette` | **off** | on |
-| `lighting_quality` | **medium** | medium |
-| `reflection_quality` | **high** | low |
-| `directional_screen_space_shadow_quality` | **0** | 0 |
+| `lighting_quality` | **high** | medium |
+| `reflection_quality` | **ultra** | low |
+| `directional_screen_space_shadow_quality` | **3** | 0 |
 | `hair_gpu_memory_budget` | **ultra** | high |
 | `object_detail_distance` | **1** | 1 |
 | `texture_distance_all` | **4** | 1 |
@@ -68,7 +68,7 @@ These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](
 | `rt_directional_shadows` | **medium** | low |
 | `rt_local_shadows` | **low** | low |
 | `rt_lod_light_shadows` | **off** | off |
-| `ssro_sample_count` | **2** | 2 |
+| `ssro_sample_count` | **8** | 2 |
 | `imposter_quality` | **ultra** | medium |
 | `volumetrics_raymarch_resolution_unclamped` | **off** | off |
 | `water_reflection_res_x` | **1024** | 512 |
