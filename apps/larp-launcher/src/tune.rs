@@ -716,7 +716,8 @@ mod tests {
     fn dsr_desktops_turn_ultrawide_on_by_default() {
         let cfg = crate::config::Config::default();
         // DLDSR sizes the game cannot output itself: on, so VI-Ultrawide outputs them.
-        for d in [(3413, 1920), (2880, 1620), (4587, 1920), (5160, 2160)] {
+        // On a 4K screen (issue #1): 1.78x is 5120x2880, 2.25x 5760x3240; 1.78x of 2560x1600 is 3413x2133.
+        for d in [(3413, 1920), (2880, 1620), (4587, 1920), (5160, 2160), (5120, 2880), (5760, 3240), (3413, 2133)] {
             assert!(cfg.ultrawide_on(d), "{d:?}");
         }
         // Standard screens, and DLDSR sizes the game lists (1080p at 1.78x, 1440p at 2.25x): as before.
@@ -725,6 +726,8 @@ mod tests {
             (2560, 1440),
             (3840, 2160),
             (1920, 1200),
+            (2560, 1600),
+            (3840, 2400),
             (1366, 768),
         ] {
             assert!(!cfg.ultrawide_on(d), "{d:?}");
