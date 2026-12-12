@@ -1549,7 +1549,8 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 /// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
 /// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
 /// the driver's sleep with the start of a frame's simulation and that
-/// simulation's end (`larp_gpu::reflex`).
+/// simulation's end (`larp_gpu::reflex`); the SDK mods' frame
+/// (`larp_hle::modhost`) runs at the start of the simulation.
 ///
 /// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
 /// before the input is read. The two are never on together on one card (a
@@ -1561,6 +1562,8 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(windows)]
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
+    // SDK mods' frame, on this (the update) thread, before the title's.
+    larp_hle::modhost::tick();
     let result = original(state);
     larp_hle::reflex::tick_end();
     result

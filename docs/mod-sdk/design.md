@@ -119,7 +119,7 @@ Delivered through `on_event(user, const LarpEvent*)`:
 | `PLAYER_CHANGED` | a = old handle, b = new handle (death and respawn, character switch, load) |
 | `VEHICLE_ENTERED` / `VEHICLE_EXITED` | a = vehicle handle |
 | `GAME_SAVED` | text = save container name (`SARC…`) |
-| `GAME_LOADED` | text = save container name |
+| `GAME_LOADED` | text = save container the title read: a load, but the load menu's slot details read containers too, so take the last one before play resumes |
 | `RELOADED` | sent to a mod after its own hot reload |
 
 Area enter/leave is computed mod-side by the guest helper (`guest::Area`), because each

@@ -503,6 +503,42 @@ fn lifted(t: f32, lift: f32) -> f32 {
 }
 
 /// Lifts the pads' triggers in a driver's or pilot's seat.
+/// Hands the pads and keys read to the SDK mods (`crate::modhost`), then
+/// applies their override: held buttons kept from every pad, pressed
+/// buttons and driven sticks or triggers on the first pad there is.
+fn mod_pads(pads: &mut [Option<PadState>; PADS], keys: &[KeyState]) {
+    const _: () = assert!(PADS == crate::modhost::PADS);
+    let read = pads.map(|p| {
+        p.map(|p| larp_mod_api::abi::Pad {
+            buttons: p.buttons,
+            left_trigger: p.left_trigger,
+            right_trigger: p.right_trigger,
+            left_x: p.left_x,
+            left_y: p.left_y,
+            right_x: p.right_x,
+            right_y: p.right_y,
+        })
+    });
+    crate::modhost::input(read, keys.iter().map(|k| k.virtual_key));
+    let Some(over) = crate::modhost::pad_override() else { return };
+    for (i, pad) in pads.iter_mut().flatten().enumerate() {
+        pad.buttons &= !over.hold;
+        if i > 0 {
+            continue;
+        }
+        pad.buttons |= over.press;
+        if over.analog & 1 != 0 {
+            (pad.left_x, pad.left_y) = (over.left_x, over.left_y);
+        }
+        if over.analog & 2 != 0 {
+            (pad.right_x, pad.right_y) = (over.right_x, over.right_y);
+        }
+        if over.analog & 4 != 0 {
+            (pad.left_trigger, pad.right_trigger) = (over.left_trigger, over.right_trigger);
+        }
+    }
+}
+
 fn trigger_lift(pads: &mut [Option<PadState>; PADS]) {
     let lift = trigger_lift_amount();
     if lift <= 0.0 {
@@ -1171,6 +1207,8 @@ impl Hub {
             flightstick::apply(&mut pads);
             let typed = Instant::now();
             let keys = source.keys();
+            // SDK mods read the pads and keys, and force what they ask for.
+            mod_pads(&mut pads, &keys);
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
