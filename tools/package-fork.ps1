@@ -51,6 +51,9 @@ Get-ChildItem -LiteralPath $launchers -File | Where-Object { $_.Extension -in '.
 Copy-Item -Path (Join-Path $launchers 'profile\*') -Destination (Join-Path $root 'profile')
 Copy-Item -LiteralPath (Join-Path $repo 'docs\controls.example.ini') -Destination $root
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $root 'LICENSE.txt')
+$advisor = Join-Path $root 'tools\perf-advisor'
+New-Item -ItemType Directory -Force $advisor | Out-Null
+Copy-Item -Path (Join-Path $repo 'tools\perf-advisor\*') -Include '*.py', '*.md' -Destination $advisor
 @"
 LarpCity fork (local-131) $Version - for higher-end NVIDIA PCs.
 
@@ -60,6 +63,7 @@ LarpCity fork (local-131) $Version - for higher-end NVIDIA PCs.
 4. NVIDIA App settings for bin\larp.exe: see https://github.com/Amelo32/larp (required: add larp.exe, force Frame Generation preset B under DLSS Override - Model Presets, V-Sync On)
 5. Play-TUNED-SeriesX-Gamepad-Xbox.bat        the tuned settings (change only the upscaler %, aim for ~90% GPU busy in F9)
    Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat   LarpCity's defaults
+6. 8-Perf-Advisor.bat                 optional: a window beside the game that says which setting to change (needs Python 3)
 
 No game files are included: you need your own copy of the game.
 "@ | Set-Content -Encoding ascii (Join-Path $root 'START-HERE.txt')
@@ -88,6 +92,13 @@ Remove-Item -Recurse -Force -LiteralPath $upStage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force (Join-Path $upStage 'Larp\bin') | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $upStage 'Larp\bin')
 Copy-Item -Recurse -LiteralPath $replace -Destination (Join-Path $upStage 'Larp\bin\shader-replace')
+# The update also carries the launchers, the tuned profile and the advisor (not game-dir.txt or
+# anything under data\: the tuned launcher replaces settings-tuned.ini itself when the profile changes).
+Get-ChildItem -LiteralPath $launchers -File | Where-Object { $_.Extension -in '.bat', '.ps1' } |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $upStage 'Larp') }
+New-Item -ItemType Directory -Force (Join-Path $upStage 'Larp\profile'), (Join-Path $upStage 'Larp\tools\perf-advisor') | Out-Null
+Copy-Item -Path (Join-Path $launchers 'profile\*') -Destination (Join-Path $upStage 'Larp\profile')
+Copy-Item -Path (Join-Path $repo 'tools\perf-advisor\*') -Include '*.py', '*.md' -Destination (Join-Path $upStage 'Larp\tools\perf-advisor')
 [IO.Compression.ZipFile]::CreateFromDirectory($upStage, $update, [IO.Compression.CompressionLevel]::Optimal, $false)
 Remove-Item -Recurse -Force -LiteralPath $stage, $upStage
 

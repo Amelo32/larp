@@ -48,6 +48,24 @@ rem TUNED: the settings this fork was tuned with (profile\settings.ini), kept in
 rem Change only the upscaler percentage in F10. NVIDIA App settings: see the README.
 set "LARP_SETTINGS_SET=tuned"
 set "LARP_PROFILE_DIR=%LARP_ROOT%\profile"
+rem The game copies the profile only when settings-tuned.ini does not exist yet. When this fork's
+rem profile changes (a new version below), the old tuned file is kept as a backup and replaced.
+set "LARP_PROFILE_VERSION=2026-12-11"
+set "LARP_TUNED_DIR=%LARP_DATA_DIR%\7952987A"
+set "LARP_TUNED_INI=%LARP_TUNED_DIR%\settings-tuned.ini"
+set "LARP_OLD_PROFILE="
+set "LARP_PROFILE_UPDATED="
+if exist "%LARP_TUNED_DIR%\profile-version.txt" set /p "LARP_OLD_PROFILE="<"%LARP_TUNED_DIR%\profile-version.txt"
+if not "%LARP_OLD_PROFILE%"=="%LARP_PROFILE_VERSION%" (
+    if not exist "%LARP_TUNED_DIR%" mkdir "%LARP_TUNED_DIR%"
+    if exist "%LARP_TUNED_INI%" (
+        copy /y "%LARP_TUNED_INI%" "%LARP_TUNED_INI%.before-%LARP_PROFILE_VERSION%" >nul
+        del "%LARP_TUNED_INI%"
+        set "LARP_PROFILE_UPDATED=1"
+    )
+    >"%LARP_TUNED_DIR%\profile-version.txt" echo %LARP_PROFILE_VERSION%
+)
+if defined LARP_PROFILE_UPDATED echo Tuned settings updated to the %LARP_PROFILE_VERSION% profile. Your previous ones: "%LARP_TUNED_INI%.before-%LARP_PROFILE_VERSION%"
 set "LARP_FG_BACKEND=streamline"
 set "LARP_DLSS_PRESET=L"
 set "LARP_TRIGGER_LIFT=0.15"

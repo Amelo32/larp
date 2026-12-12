@@ -1,6 +1,6 @@
 # LarpCity fork: tuned for high-end PCs
 
-**LarpCity v1.3.1 with the rickster fork's DLSS Ray Reconstruction.** Settings optimized for **NVIDIA RTX 40 / 50 series or higher with at least 12 GB of VRAM**, focused on image clarity for a cleaner DLSS experience.
+**LarpCity (latest `main`, past v1.3.1) with the rickster fork's DLSS Ray Reconstruction and zeldapkmn's ray-traced sun shadow fixes.** Settings optimized for **NVIDIA RTX 40 / 50 series or higher with at least 12 GB of VRAM**, focused on image clarity for a cleaner DLSS experience.
 
 > [!IMPORTANT]
 > **Two settings must be forced in the NVIDIA App, on `larp.exe`.** Open the NVIDIA App > **Graphics** > **Program settings** > **Add** > pick `Larp\bin\larp.exe`, then set:
@@ -23,25 +23,65 @@
 
 ## The tuned settings (F10 menu)
 
-These are the exact settings the tuned launcher starts with (`docs/launchers/profile/settings.ini`). Lock the game at 30 fps and change only the upscaler percentage, so the graphics card stays about 90% busy (F9 overlay).
+`Play-TUNED-SeriesX-Gamepad-Xbox.bat` starts with exactly these values (`docs/launchers/profile/settings.ini`). This is every setting it changes from the default. Anything not listed stays at **default**. To set them by hand in another launcher, press **F10** in game.
 
-<p><b>Display</b><br><img src="docs/screenshots/01-display-in-game.webp" width="900" alt="Display"></p>
-<p><b>Display</b><br><img src="docs/screenshots/02-display.webp" width="900" alt="Display"></p>
-<p><b>Upscaling: DLSS, Ray Reconstruction model F</b><br><img src="docs/screenshots/03-upscaling.webp" width="900" alt="Upscaling: DLSS, Ray Reconstruction model F"></p>
-<p><b>Upscaling: temporal anti-aliasing</b><br><img src="docs/screenshots/04-upscaling-taa.webp" width="900" alt="Upscaling: temporal anti-aliasing"></p>
-<p><b>Upscaling: detail</b><br><img src="docs/screenshots/05-upscaling-detail.png" width="900" alt="Upscaling: detail"></p>
-<p><b>Frames: 3x frame generation through Streamline, Reflex on</b><br><img src="docs/screenshots/06-frames.webp" width="900" alt="Frames: 3x frame generation through Streamline, Reflex on"></p>
-<p><b>Frames: motion blur off</b><br><img src="docs/screenshots/07-frames-motion-blur.webp" width="900" alt="Frames: motion blur off"></p>
-<p><b>Quality</b><br><img src="docs/screenshots/08-quality-in-game.webp" width="900" alt="Quality"></p>
-<p><b>Quality</b><br><img src="docs/screenshots/09-quality.webp" width="900" alt="Quality"></p>
-<p><b>Quality</b><br><img src="docs/screenshots/10-quality-2.webp" width="900" alt="Quality"></p>
-<p><b>Quality</b><br><img src="docs/screenshots/11-quality-3.webp" width="900" alt="Quality"></p>
-<p><b>Quality</b><br><img src="docs/screenshots/12-quality-4.webp" width="900" alt="Quality"></p>
-<p><b>Shadows</b><br><img src="docs/screenshots/13-shadows.webp" width="900" alt="Shadows"></p>
-<p><b>Shadows</b><br><img src="docs/screenshots/14-shadows-2.webp" width="900" alt="Shadows"></p>
-<p><b>Textures</b><br><img src="docs/screenshots/15-textures.webp" width="900" alt="Textures"></p>
-<p><b>Textures</b><br><img src="docs/screenshots/16-textures-2.webp" width="900" alt="Textures"></p>
-<p><b>Textures</b><br><img src="docs/screenshots/17-textures-3.webp" width="900" alt="Textures"></p>
+**Picture and frames**
+
+| F10 setting | Tuned | Default | Why |
+|---|---|---|---|
+| Upscaler | **DLSS** | DLSS where ready | Needed for Ray Reconstruction and frame generation |
+| Upscaler mode | **67%** | 50% | Render size is the biggest clarity gain with Ray Reconstruction. The only setting to adjust for your card (see below) |
+| Ray Reconstruction | **on** | off | Cleaner ray-traced reflections and shadows. Needs `nvngx_dlssd.dll` |
+| Ray Reconstruction model | **F** | F | NVIDIA's default model |
+| Upscaler sharpening | **0.4** | off | Some crispness back after upscaling. Lower it (0.2 to 0.3) if you see halos on edges |
+| HDR10 output | **on** | off | Only with Windows HDR on. Set it off on an SDR screen |
+| Film grain | **off** | on | Grain fights the denoiser and the upscaler |
+| Vignette | **off** | on | Clean picture edges |
+| Frame generation | **3x** | off | 30 game fps shown as 90. RTX 40 cards: **2x** |
+| Frame generator | **DLSS** | DLSS where it can | Through Streamline (set by the launcher) |
+| NVIDIA Reflex | **on** | on | Lower input lag with frame generation |
+| Motion blur | **off** | on | Blur smears frame generation and upscaling |
+| Sync interval | **1** | 2 | The frame-rate cap paces the frames, not the refresh |
+| Frame-rate cap | **30** | 30 | Keep 30. The game clock follows the cap, and 30 leaves room for steady frames |
+
+**Quality, shadows and textures** (the game's own settings)
+
+| F10 setting | Tuned | Default | Why |
+|---|---|---|---|
+| Lighting quality | **high** | medium | Richer lighting |
+| Reflection quality | **high** | low | Sharper reflections on glass and wet roads |
+| Ray-traced sun shadows | **medium** | low | Ray-traced sun shadows; medium leaves room for 67% render size. Use **high** if your card is under 80% busy in the city |
+| Sun screen-space shadows | **1** | 0 | A little contact shadow; higher adds cost but no visible gain over the ray-traced shadows |
+| Screen-space samples | **4** | 2 | Less noisy screen-space reflections and occlusion |
+| Texture distance, all | **4** | 1 | Sharp textures much farther away (video memory, not GPU time) |
+| Texture upgrades a frame | **40** | 5 | Sharp textures load in faster |
+| Texture streaming quality | **high** | medium | Sharper streamed textures |
+| Water reflection height | **512** | 256 | Sharper water reflections |
+| Weapon texture limit | **ultra** | medium | Sharper guns up close (memory only) |
+| Hair memory budget | **ultra** | high | More detailed hair at a distance (memory only) |
+| Imposter quality | **high** | medium | Sharper flat stand-ins for far buildings and trees (memory only) |
+
+**Leave at default:** Temporal anti-aliasing (DLSS replaces it; 0 gains nothing) and Sharpening strength (adv.) (the game never reads it).
+
+**16 GB cards** can also set Texture streaming quality **ultra** and Texture distance, high mat. **0.5**. Both use memory only.
+
+**Set by the launcher** (not in F10):
+
+| Variable | Value | What it does |
+|---|---|---|
+| `LARP_FG_BACKEND` | `streamline` | Frame generation through NVIDIA Streamline (paced by the driver) |
+| `LARP_DLSS_PRESET` | `L` | DLSS upscaling model L |
+| `LARP_DEPTH_OF_FIELD` | `0` | Depth of field off (it blurs under DLSS) |
+| `LARP_MIP_BIAS` | `auto-soft` | Sharper textures at the render size (NVIDIA App: allow negative LOD bias) |
+| `LARP_QUAD_PREWARM` | `1` | Prepares the fade-in pipelines in advance (fewer pop-in hitches) |
+| `LARP_EVEN_PACING` | `1` | Frames start evenly spaced, so a late frame is not followed by a rushed one (less frame generation judder) |
+| `LARP_PRELOAD_THREADS` | `high` | More threads compile pipelines before the menu |
+| `LARP_TRIGGER_LIFT` | `0.15` | Light trigger presses register in vehicles |
+| `LARP_DISPLAY_MODE` | `borderless` | Borderless window |
+
+When the fork's profile changes, the tuned launcher replaces `settings-tuned.ini` once and keeps your previous file as `settings-tuned.ini.before-<date>`.
+
+**Performance advisor:** `8-Perf-Advisor.bat` opens a small window beside the game. It shows fps, GPU load, video memory and stutter, and says which of these settings to raise or lower for the scene you are in. It only reads the log and does not slow the game; it needs Python 3. See [tools/perf-advisor](tools/perf-advisor/README.md).
 
 ---
 
@@ -79,7 +119,7 @@ developer or publisher.
 
 ## This fork: tuned for high-end PCs (branch `local-131`)
 
-**Made for higher-end setups** (tuned on an RTX 5080 16 GB, 3440x1440, Series X profile). It is LarpCity v1.3.1-rc.3 plus extra fixes, and its in-game settings are tuned for **DLSS with as few artifacts as possible**: DLSS Ray Reconstruction, Streamline frame generation, no depth of field, motion blur, film grain or vignette. Weaker cards should use the LarpCity defaults launcher, or LarpCity itself.
+**Made for higher-end setups** (tuned on an RTX 5080 16 GB, 3440x1440, Series X profile). It is LarpCity's latest `main` (past v1.3.1) plus extra fixes, and its in-game settings are tuned for **DLSS with as few artifacts as possible**: DLSS Ray Reconstruction, Streamline frame generation, no depth of field, motion blur, film grain or vignette. Weaker cards should use the LarpCity defaults launcher, or LarpCity itself.
 
 ### Setup, in order
 
@@ -106,13 +146,13 @@ developer or publisher.
 | **Anisotropic Filtering** | **Application-controlled** | The driver override does not apply to DirectX 12 |
 | **Image Scaling, RTX HDR, RTX Dynamic Vibrance** | **Off** | No second processing layer on top of DLSS |
 
-7. **HDR:** the tuned profile has **HDR10 output on** (paper white 203). Turn HDR on in Windows, or set **HDR10 output** off in F10 if your screen has no HDR.
+7. **HDR:** the tuned profile has **HDR10 output on**. Turn HDR on in Windows, or set **HDR10 output** off in F10 if your screen has no HDR.
 
 ### Two launchers
 
 | Launcher | Settings |
 |---|---|
-| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (DLSS + Ray Reconstruction model F, **frame-rate cap 30**, **3x frame generation**, render scale 67%, reflections ultra, texture distance 4, HDR on, ...) to `data\<title>\settings-tuned.ini`. Also sets Streamline, DLSS preset L, depth of field off, sharper textures, light trigger presses in vehicles. |
+| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (every value is in [the table above](#the-tuned-settings-f10-menu)) to `data\<title>\settings-tuned.ini`. Also sets Streamline, DLSS preset L, depth of field off, sharper textures, even frame pacing, light trigger presses in vehicles. |
 | **`Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat`** | LarpCity's own defaults, kept in `data\<title>\settings-larpcity.ini`; only Streamline pacing is set. |
 
 Both use the same saves. Delete `settings-tuned.ini` to start from the profile again.
@@ -124,7 +164,10 @@ In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30 i
 ### What else is in it
 
 - **Ray Reconstruction** with the guides of the bandaid / larp-rr fork (rickestrickster; DropItLikeItsHot's work): G-buffer decode, GPU camera, reflection hit distance and motion, colour before transparency; the game's own reflection denoisers stay on. `LARP_RR_IMPL=ours` switches back to LarpCity's.
-- Picture fixes: depth of field off, native/DLAA smearing fix (#1663), reflection squares fix (#4059), shadow and grass fixes (#4426, #3854), GI-ultra reflections (#5225), faster RT shadow passes (#3765), merged LarpCity fixes after rc.3.
+- LarpCity `main` past v1.3.1: faster ray-traced shaders, the RTX 50 sun shadow pass, geometry kept in video memory on 14 GB+ cards, shader translator speedups, the Streamline black bars fix.
+- **Ray-traced sun shadows (zeldapkmn/larp-RT):** leaves cast leaf-shaped shadows instead of solid blocks, and road markings and tire marks no longer shadow the road under them. Applies above the game's own (low) setting.
+- **Even frame pacing** (`LARP_EVEN_PACING=1`) and the **performance advisor** (`8-Perf-Advisor.bat`).
+- Picture fixes: depth of field off, native/DLAA smearing fix (#1663), reflection squares fix (#4059), shadow and grass fixes (#4426, #3854), GI-ultra reflections (#5225), faster RT shadow passes (#3765), merged LarpCity fixes.
 - Upscaler as a percentage, applied only on Enter / A; the new F10 menu by default; clearer F10 help; yoke and throttle quadrant flight (`flight.example.ini` > `Larp\flight.ini`).
 - Found while tuning: in busy streets the number of objects, not the upscaler, limits the card; the game runs fast whenever real frames exceed the frame-rate cap; with the card near 100% busy, frame generation feels slower than its counter.
 
