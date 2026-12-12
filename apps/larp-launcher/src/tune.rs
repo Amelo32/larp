@@ -18,7 +18,12 @@ use crate::hw::{Hardware, Vendor};
 pub const BUILT_IN: &str = include_str!("../../../docs/tuning/baseline.ini");
 /// The share of the frame that scales with the render size (the rest with the output).
 const RENDER_SHARE: f64 = 0.75;
-pub const LADDER: [u32; 11] = [50, 53, 55, 58, 61, 63, 65, 67, 71, 77, 85];
+/// The render sizes the tuning steps through (the game takes 33% to 100% by 1%). Below 50%
+/// only for a DSR / DLDSR output, where a lower percentage of a large output still renders as many
+/// pixels; never below 38%: under that DLSS has too little to work from.
+pub const LADDER: [u32; 16] = [
+    38, 40, 42, 45, 48, 50, 53, 55, 58, 61, 63, 65, 67, 71, 77, 85,
+];
 
 /// Settings the baseline never carries: the player's or the screen's own.
 pub const NOT_FROM_BASELINE: [&str; 6] = [
@@ -277,9 +282,49 @@ fn why(key: &str) -> &'static str {
 
 /// The settings for this PC from `base`. `adjusted` is a render size the player took from
 /// play, which then is the tuned one; else the baseline's default.
-pub fn plan(hw: &Hardware, base: &Baseline, adjusted: Option<u32>) -> Plan {
+/// The start render size for an output: the baseline's default, or for an output larger than
+/// the standard size of its shape (a DSR / DLDSR desktop, as VI-Ultrawide outputs at) the
+/// percentage that renders about as many pixels as the default does at that standard size. The
+/// larger output then comes from DLSS: a sharper picture for a similar render cost, plus the
+/// output's own work (post-processing, DLSS, frame generation), which the model counts.
+pub fn start_upscale(default_upscale: u32, output: (u32, u32)) -> u32 {
+    let shape = resolution_for(output);
+    let (out, std) = (
+        f64::from(output.0) * f64::from(output.1),
+        f64::from(shape.0) * f64::from(shape.1),
+    );
+    if out <= std * 1.2 {
+        return default_upscale;
+    }
+    let pct = f64::from(default_upscale) * (std / out).sqrt();
+    let nearest = LADDER
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            (f64::from(*a) - pct)
+                .abs()
+                .total_cmp(&(f64::from(*b) - pct).abs())
+        })
+        .unwrap_or(LADDER[0]);
+    nearest.min(default_upscale)
+}
+
+/// Whether `output` is larger than the standard size of its shape: a DSR / DLDSR desktop.
+pub fn is_dsr(output: (u32, u32)) -> bool {
+    let shape = resolution_for(output);
+    f64::from(output.0) * f64::from(output.1) > f64::from(shape.0) * f64::from(shape.1) * 1.2
+}
+
+/// `output`: the game's real output size when known (VI-Ultrawide at the desktop size, a DSR /
+/// DLDSR one included), else the standard size that fits the display.
+pub fn plan(
+    hw: &Hardware,
+    base: &Baseline,
+    adjusted: Option<u32>,
+    output: Option<(u32, u32)>,
+) -> Plan {
     let mut p = Plan::default();
-    let res = resolution_for(hw.display);
+    let res = output.unwrap_or_else(|| resolution_for(hw.display));
     let out_mp = f64::from(res.0) * f64::from(res.1) / 1e6;
     let known = base.gpu_score(hw);
     // Unknown card: guess from its memory (more memory, faster card, roughly).
@@ -301,9 +346,16 @@ pub fn plan(hw: &Hardware, base: &Baseline, adjusted: Option<u32>) -> Plan {
         _ => "off",
     };
     let speed = score * fg_cost(fg);
-    let default_upscale = base.default_upscale;
+    let default_upscale = start_upscale(base.default_upscale, res);
     let raw = base.pct_for(speed, out_mp, 1.0, base.target_busy);
     p.estimate = step_down(raw.clamp(f64::from(LADDER[0]), 85.0));
+    if is_dsr(res) {
+        let shape = resolution_for(res);
+        p.notes.push(format!(
+            "DSR / DLDSR output {}x{}: {:.1}x the pixels of {}x{}. The render size starts at {default_upscale}% (about the render of {}% at {}x{}), and DLSS makes the larger picture, usually sharper than the standard size at a higher percentage. The output itself costs more (post-processing, DLSS, frame generation): if the card cannot hold it, lowering other settings is worth it.",
+            res.0, res.1, f64::from(res.0 * res.1) / f64::from(shape.0 * shape.1), shape.0, shape.1, base.default_upscale, shape.0, shape.1
+        ));
+    }
     let upscale = adjusted
         .filter(|a| (33..=100).contains(a))
         .unwrap_or(default_upscale);
@@ -620,7 +672,7 @@ mod tests {
     fn the_reference_pc_gets_the_baseline_with_the_default_render_size() {
         let b = Baseline::built_in();
         let rtx5080 = hw("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 16, (3440, 1440));
-        let p = plan(&rtx5080, &b, None);
+        let p = plan(&rtx5080, &b, None, None);
         assert_eq!(value(&p, "resolution"), "3440x1440");
         assert_eq!(value(&p, "upscaler_mode"), "50%");
         assert_eq!(value(&p, "upscaler_sharpening"), "0.2");
@@ -629,8 +681,35 @@ mod tests {
         }
         assert_eq!(p.estimate, 61);
         // A size the player took is the tuned one.
-        let adjusted = plan(&rtx5080, &b, Some(58));
+        let adjusted = plan(&rtx5080, &b, Some(58), None);
         assert_eq!(value(&adjusted, "upscaler_mode"), "58%");
+    }
+
+    #[test]
+    fn a_dldsr_output_starts_lower_and_counts_the_larger_picture() {
+        assert_eq!(start_upscale(50, (3440, 1440)), 50);
+        assert_eq!(start_upscale(50, (3840, 2160)), 50);
+        assert!(is_dsr((4587, 1920)) && !is_dsr((3440, 1440)));
+        // 4587x1920 (DLDSR 1.78x of 3440x1440): about the render of 50% at 3440x1440.
+        assert_eq!(start_upscale(50, (4587, 1920)), 38);
+        let b = Baseline::built_in();
+        let rtx5080 = hw("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 16, (4587, 1920));
+        let p = plan(&rtx5080, &b, None, Some((4587, 1920)));
+        assert_eq!(p.resolution, (4587, 1920));
+        assert_eq!(value(&p, "upscaler_mode"), "38%");
+        // The reference card holds it: the baseline's settings stay.
+        for (k, v) in &b.settings {
+            assert_eq!(value(&p, k), v, "{k}");
+        }
+        assert!(
+            p.notes
+                .iter()
+                .any(|n| n.starts_with("DSR / DLDSR output 4587x1920"))
+        );
+        // A slower card at the same output: the larger picture's cost lowers other settings.
+        let rtx5070 = hw("NVIDIA GeForce RTX 5070", Vendor::Nvidia, 12, (4587, 1920));
+        let slow = plan(&rtx5070, &b, None, Some((4587, 1920)));
+        assert_eq!(value(&slow, "reflection_quality"), "medium");
     }
 
     #[test]
@@ -640,12 +719,14 @@ mod tests {
             &hw("NVIDIA GeForce RTX 4090", Vendor::Nvidia, 24, (2560, 1440)),
             &b,
             None,
+            None,
         );
         assert_eq!(value(&fast, "frame_generation"), "2x");
         assert_eq!(value(&fast, "rt_directional_shadows"), "medium");
         let slow = plan(
             &hw("NVIDIA GeForce RTX 3060", Vendor::Nvidia, 12, (1920, 1080)),
             &b,
+            None,
             None,
         );
         assert_eq!(value(&slow, "frame_generation"), "off");
@@ -658,6 +739,7 @@ mod tests {
         let amd = plan(
             &hw("AMD Radeon RX 7800 XT", Vendor::Amd, 16, (2560, 1440)),
             &b,
+            None,
             None,
         );
         assert_eq!(value(&amd, "upscaler"), "fsr");

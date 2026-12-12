@@ -45,6 +45,7 @@
 
 - Settings tuned to your card, video memory, processor, RAM and screen from the **tuning baseline** ([`docs/tuning/baseline.ini`](docs/tuning/baseline.ini), the settings of an RTX 5080 16 GB at 3440x1440; [the table below](#the-tuned-settings-game-settings-menu) lists them), for a steady 30 fps with the clearest picture. Every other card goes up or down from that one PC.
 - **Render size:** the upscaler starts at **50%** and you pick your own; the tab suggests a percentage after you play. The model starts from a measured point (on the RTX 5080 in the city, 67% render size reached 89% GPU busy, with drops) and aims for about **78% GPU busy in the city**, scaled by your card's speed and screen. After each session it can adjust the render size by itself, one step at a time, from your city GPU load (you can turn this off).
+- **DSR / DLDSR:** with ultrawide at the desktop size, the model sizes for the real output (a DLDSR desktop such as 4587x1920 included): the render size starts lower (38% there, never below 38%), and the larger output's cost is counted, so a card that cannot hold it gets other settings lowered. See [DLDSR](#dldsr-a-sharper-picture-optional-costs-gpu).
 - **Slower cards** get the heavy settings lowered automatically: reflections and lighting to medium, distant-light shadows off and fewer screen-space samples when the card cannot hold 30 fps; ray-traced sun shadows, screen-space samples and sun screen-space shadows back to the game's defaults when it is well short. Textures follow your video memory.
 - Each row shows the current value, the tuned value and why; you tick what to apply, and your own changes stay unticked.
 - **Ray-traced local shadows stay at Low:** Medium or higher currently makes shadows indoors blocky. The in-game settings say so too.
@@ -186,6 +187,19 @@ developer or publisher.
 | **Texture Filtering - Quality** | **Quality** (or High quality) | |
 | **Anisotropic Filtering** | **Application-controlled** | The driver override does not apply to DirectX 12 |
 | **Image Scaling, RTX HDR, RTX Dynamic Vibrance** | **Off** | No second processing layer on top of DLSS |
+
+### DLDSR: a sharper picture (optional, costs GPU)
+
+**What it is:** NVIDIA's DLDSR (Deep Learning Dynamic Super Resolution) lets Windows and the game use a resolution **larger than your monitor's**, then shrinks the picture to your screen with an AI filter. The result is sharper, with less shimmer on fine detail (wires, fences, foliage, car edges). With this fork it pairs with DLSS: DLSS builds the large picture from a low render size, and DLDSR shrinks it to your screen.
+
+**Set it up (once):**
+1. **NVIDIA App** > Graphics > **Global settings** > **DSR - Factors**: tick **1.78x (DL)** (or 2.25x (DL), which is heavier). In the older NVIDIA Control Panel: Manage 3D settings > Global Settings > DSR - Factors. Leave **DSR - Smoothness** at its default; lower it for a sharper picture, raise it if edges look over-sharpened.
+2. **Windows** Settings > System > Display > **Display resolution**: pick the new, larger resolution, for example **4587x1920** on a 3440x1440 monitor (1.78x) or 3413x1920 on a 2560x1440 one. If the DL factors are missing, your monitor's connection may not support DSR.
+3. **LarpLauncher** > Play > Ultrawide > Output: **Desktop size** (the default). The game then outputs at the DLDSR size, and the Graphics tab sees it: the render size starts lower (**38%** at 4587x1920, about the same render as 50% at 3440x1440) and the model counts the larger output's cost.
+
+**It is expensive.** The render size can stay about the same, but everything done on the output (DLSS itself, post-processing, frame generation, the HUD) works on 1.78x the pixels, so the card is clearly busier than at your monitor's own size.
+
+**But it is often the better picture:** a **higher output resolution with a lower render percentage** usually looks sharper and steadier than the monitor's own resolution at a higher percentage, for a similar render cost. It is **worth turning other settings down for it** (reflections, lighting, ray-traced sun shadows, distant-light shadows) if your card cannot hold 30 fps at the DLDSR size. The launcher never goes below **38%**: under that DLSS has too little to work from.
 
 7. **HDR:** the tuned profile has **HDR10 output on**. Turn HDR on in Windows, or set **HDR10 output** off in F10 if your screen has no HDR.
 

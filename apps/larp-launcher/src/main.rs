@@ -1603,7 +1603,12 @@ impl eframe::App for App {
 /// With VI-Ultrawide on, the resolution is left to it (`default`): larp's own ultrawide output
 /// would take over otherwise.
 fn plan_for(hw: &hw::Hardware, base: &tune::Baseline, cfg: &Config) -> tune::Plan {
-    let mut plan = tune::plan(hw, base, cfg.tuned_upscale);
+    // The real output: VI-Ultrawide renders at the chosen size, the desktop's (a DSR / DLDSR one
+    // included) unless another is picked; without it the game takes the standard size.
+    let output = cfg
+        .ultrawide_on(hw.display)
+        .then(|| cfg.ultrawide_size.unwrap_or(hw.display));
+    let mut plan = tune::plan(hw, base, cfg.tuned_upscale, output);
     if cfg.ultrawide_on(hw.display) {
         if let Some(l) = plan.lines.iter_mut().find(|l| l.key == "resolution") {
             l.value = "default".into();
