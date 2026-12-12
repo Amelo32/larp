@@ -70,7 +70,6 @@
 | Variable | Value | What it does |
 |---|---|---|
 | `LARP_FG_BACKEND` | `streamline` | Frame generation through NVIDIA Streamline (paced by the driver) |
-| `LARP_DLSS_PRESET` | `L` | DLSS upscaling model L |
 | `LARP_DEPTH_OF_FIELD` | `0` | Depth of field off (it blurs under DLSS) |
 | `LARP_MIP_BIAS` | `auto-soft` | Sharper textures at the render size (NVIDIA App: allow negative LOD bias) |
 | `LARP_QUAD_PREWARM` | `1` | Prepares the fade-in pipelines in advance (fewer pop-in hitches) |
@@ -152,7 +151,7 @@ developer or publisher.
 
 | Launcher | Settings |
 |---|---|
-| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (every value is in [the table above](#the-tuned-settings-f10-menu)) to `data\<title>\settings-tuned.ini`. Also sets Streamline, DLSS preset L, depth of field off, sharper textures, even frame pacing, light trigger presses in vehicles. |
+| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (every value is in [the table above](#the-tuned-settings-f10-menu)) to `data\<title>\settings-tuned.ini`. Also sets Streamline, depth of field off, sharper textures, even frame pacing, light trigger presses in vehicles. |
 | **`Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat`** | LarpCity's own defaults, kept in `data\<title>\settings-larpcity.ini`; only Streamline pacing is set. |
 
 Both use the same saves. Delete `settings-tuned.ini` to start from the profile again.

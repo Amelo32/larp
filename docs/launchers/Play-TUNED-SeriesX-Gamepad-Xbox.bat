@@ -67,7 +67,6 @@ if not "%LARP_OLD_PROFILE%"=="%LARP_PROFILE_VERSION%" (
 )
 if defined LARP_PROFILE_UPDATED echo Tuned settings updated to the %LARP_PROFILE_VERSION% profile. Your previous ones: "%LARP_TUNED_INI%.before-%LARP_PROFILE_VERSION%"
 set "LARP_FG_BACKEND=streamline"
-set "LARP_DLSS_PRESET=L"
 set "LARP_TRIGGER_LIFT=0.15"
 set "LARP_DEPTH_OF_FIELD=0"
 set "LARP_QUAD_PREWARM=1"
