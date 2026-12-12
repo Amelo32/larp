@@ -178,10 +178,79 @@ pub fn install(root: &Path, rel: &Release, progress: &dyn Fn(String)) -> Result<
         ));
     }
     progress("Checksum OK. Installing…".into());
+    extract(root, zip, &rel.tag)
+}
+
+/// The release tag a zip's name gives (`larp-fork-v1.3.0-windows-nvidia-UPDATE.zip` → `fork-v1.3.0`).
+pub fn tag_of_zip(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("larp-fork-")?;
+    let version = rest.split("-windows").next()?;
+    (version.starts_with('v')
+        && version[1..]
+            .split('.')
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())))
+    .then(|| format!("fork-{version}"))
+}
+
+/// How a zip the player chose was checked.
+pub enum ZipCheck {
+    /// Its SHA-256 is the one the release's signed checksums give.
+    Signed,
+    /// Its SHA-256 is the one the release's (unsigned) checksums give.
+    Listed,
+}
+
+/// Installs an UPDATE zip the player downloaded and chose: only when its SHA-256 is the one the
+/// fork's GitHub release of that version publishes in `SHA256SUMS.txt` (and that file's
+/// signature, where the release has one, checks). The preferred way: the player gets the file
+/// from the release page themselves and the launcher checks it before writing anything.
+pub fn install_zip(root: &Path, path: &Path, progress: &dyn Fn(String)) -> Result<String, String> {
+    if crate::util::process_running("larp.exe") {
+        return Err("close the game first".into());
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tag = tag_of_zip(&name).ok_or(
+        "not a fork UPDATE or FULL zip by its name (larp-fork-v…-windows-nvidia-UPDATE.zip)",
+    )?;
+    let zip = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let got = crate::util::hex(&Sha256::digest(&zip));
+    progress(format!(
+        "Checking {name} against the checksums of release {tag}…"
+    ));
+    let base = format!("https://github.com/{REPO}/releases/download/{tag}");
+    let sums = get(&format!("{base}/SHA256SUMS.txt"), 1 << 20).map_err(|e| {
+        format!("the release's checksums could not be read ({e}): nothing installed")
+    })?;
+    let check = match get(&format!("{base}/SHA256SUMS.txt.sig"), 4096) {
+        Ok(sig) => {
+            verify_signature(&sums, &String::from_utf8_lossy(&sig))?;
+            ZipCheck::Signed
+        }
+        Err(_) => ZipCheck::Listed,
+    };
+    let want = sum_for(&String::from_utf8_lossy(&sums), &name)
+        .ok_or("the release's checksums do not name this file: nothing installed")?;
+    if got != want {
+        return Err(format!(
+            "this file's SHA-256 {got} is not the release's {want}: nothing installed (download it again from the release page)"
+        ));
+    }
+    progress(match check {
+        ZipCheck::Signed => "Checksum matches the release's signed checksums. Installing…".to_owned(),
+        ZipCheck::Listed => "Checksum matches the release's published checksums (that release is not signed). Installing…".to_owned(),
+    });
+    extract(root, zip, &tag)
+}
+
+/// Writes the files under the zip's `Larp/` into `root`, keeping the replaced ones.
+fn extract(root: &Path, zip: Vec<u8>, tag: &str) -> Result<String, String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| e.to_string())?;
     let backup = root
         .join("backups")
-        .join(format!("before-{}-{}", rel.tag, crate::util::stamp()));
+        .join(format!("before-{}-{}", tag, crate::util::stamp()));
     let own_exe = std::env::current_exe().ok();
     let mut written = 0;
     for i in 0..archive.len() {
@@ -227,15 +296,12 @@ pub fn install(root: &Path, rel: &Release, progress: &dyn Fn(String)) -> Result<
         std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
         written += 1;
     }
-    std::fs::write(
-        root.join("VERSION.txt"),
-        rel.tag.trim_start_matches("fork-"),
-    )
-    .map_err(|e| e.to_string())?;
+    std::fs::write(root.join("VERSION.txt"), tag.trim_start_matches("fork-"))
+        .map_err(|e| e.to_string())?;
     Ok(format!(
         "{} files updated to {}. The old ones are in {}. Restart the launcher.",
         written,
-        rel.tag,
+        tag,
         backup.display()
     ))
 }
@@ -248,6 +314,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_names_give_their_release() {
+        assert_eq!(
+            tag_of_zip("larp-fork-v1.3.0-windows-nvidia-UPDATE.zip").as_deref(),
+            Some("fork-v1.3.0")
+        );
+        assert_eq!(
+            tag_of_zip("larp-fork-v1.10.2-windows-nvidia-FULL.zip").as_deref(),
+            Some("fork-v1.10.2")
+        );
+        assert_eq!(
+            tag_of_zip("larp-fork-20261212-abc-windows-nvidia-UPDATE.zip"),
+            None
+        );
+        assert_eq!(tag_of_zip("vodka-win64.zip"), None);
+    }
 
     #[test]
     fn versions_compare() {

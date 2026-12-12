@@ -34,6 +34,10 @@ pub struct Config {
     pub mods_sdk: bool,
     /// VI-Ultrawide (`LARP_ULTRAWIDE`): unset = on for a screen wider than 16:9.
     pub ultrawide: Option<bool>,
+    /// Send each session's performance report to the fork's Discord (the player agreed).
+    pub discord_reports: bool,
+    /// VI-Ultrawide's output size; `None`: the desktop's (a DSR/DLDSR mode when one is set).
+    pub ultrawide_size: Option<(u32, u32)>,
 }
 
 impl Default for Config {
@@ -49,6 +53,8 @@ impl Default for Config {
             tuned_upscale: None,
             mods_sdk: false,
             ultrawide: None,
+            discord_reports: false,
+            ultrawide_size: None,
         }
     }
 }
@@ -91,6 +97,12 @@ impl Config {
                 "on_top_while_playing" => c.on_top_while_playing = v == "yes",
                 "auto_adjust" => c.auto_adjust = v == "yes",
                 "mods_sdk" => c.mods_sdk = v == "yes",
+                "discord_reports" => c.discord_reports = v == "yes",
+                "ultrawide_size" => {
+                    c.ultrawide_size = v
+                        .split_once('x')
+                        .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+                }
                 "ultrawide" => {
                     c.ultrawide = match v {
                         "yes" => Some(true),
@@ -117,7 +129,7 @@ impl Config {
         };
         let yes = |b: bool| if b { "yes" } else { "no" };
         let text = format!(
-            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\n",
+            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\n",
             if self.updates { "on" } else { "off" },
             self.last_update_check,
             yes(self.nvidia_app_done),
@@ -127,6 +139,9 @@ impl Config {
                 .map_or("none".to_owned(), |u| format!("{u}%")),
             yes(self.mods_sdk),
             self.ultrawide.map_or("auto", yes),
+            yes(self.discord_reports),
+            self.ultrawide_size
+                .map_or("desktop".to_owned(), |(w, h)| format!("{w}x{h}")),
         );
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);

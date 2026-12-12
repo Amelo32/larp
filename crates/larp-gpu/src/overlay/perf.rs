@@ -264,6 +264,8 @@ mod sampler {
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
         columns: u16,
+        /// When the panel was last written to the log (`LARP_PERF_LOG`).
+        logged: Option<Instant>,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -277,17 +279,20 @@ mod sampler {
     pub(crate) fn frame() {
         super::poll_key();
         let size = Size::of(toggles());
-        if size == Size::Off {
+        let log = logging();
+        if size == Size::Off && !log {
             return;
         }
         if size == Size::Small {
             // (The small panel is painted: its record is `painted`'s.)
             super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
-            return;
+            if !log {
+                return;
+            }
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if Size::of(t) != Size::Medium {
+        if Size::of(t) != Size::Medium && !log {
             return;
         }
         let now = Instant::now();
@@ -301,6 +306,7 @@ mod sampler {
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 columns: COLUMNS,
+                logged: None,
             });
         }
         let s = held.as_mut().expect("made above");
@@ -327,7 +333,39 @@ mod sampler {
         }
         let panel = s.panel().fit(s.columns);
         s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+        if log && s.logged.is_none_or(|at| now.duration_since(at) >= LOG_EVERY) {
+            s.logged = Some(now);
+            tracing::info!("perf panel: {}", text_of(&panel));
+        }
+        if Size::of(t) == Size::Medium {
+            super::super::show_in_corner(panel);
+        }
+    }
+
+    /// How often the panel goes to the log with `LARP_PERF_LOG`.
+    const LOG_EVERY: Duration = Duration::from_secs(2);
+
+    /// `LARP_PERF_LOG=1` (LarpLauncher sets it): the medium panel's figures are kept whether it
+    /// shows or not, and written to the log every 2 s as one `perf panel:` line, so a launcher
+    /// can show what F9 shows. Off: nothing is kept while the panel is hidden, as before.
+    fn logging() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| larp_core::switch::on("LARP_PERF_LOG"))
+    }
+
+    /// The panel as one line: each row's texts by column, rows parted by ` | `.
+    fn text_of(panel: &Panel) -> String {
+        panel
+            .rows
+            .iter()
+            .map(|row| {
+                let mut spans: Vec<&Span> = row.spans.iter().collect();
+                spans.sort_by_key(|sp| sp.column);
+                spans.iter().map(|sp| sp.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("  ")
+            })
+            .filter(|r| !r.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ")
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {

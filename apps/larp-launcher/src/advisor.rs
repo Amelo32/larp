@@ -10,10 +10,16 @@ use std::path::{Path, PathBuf};
 
 pub const MENU_DRAWS: u32 = 1000;
 pub const HEAVY_DRAWS: u32 = 7000;
-const WINDOW_S: f64 = 90.0;
-const CITY_S: f64 = 180.0;
-const MIN_JUDGE_S: f64 = 40.0;
+/// Seconds of play a verdict is made from (the most recent ones).
+const WINDOW_S: f64 = 300.0;
+const CITY_S: f64 = 300.0;
+/// Seconds of play after a start or a setting change before any verdict: fps take minutes to
+/// settle (streaming, pipelines). Samples are recorded from the start all the same.
+pub const MIN_JUDGE_S: f64 = 240.0;
 const SETTLE_S: f64 = 10.0;
+/// Samples older than this (log time) no longer count: a problem that has not come back in this
+/// long drops its advice.
+const MAX_AGE_S: f64 = 900.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
@@ -54,6 +60,8 @@ pub struct Tail {
     pub segments: Vec<Vec<(String, String)>>,
     /// The mod SDK's summary line of this run ("off (…)" or "N loaded, M failed, …").
     pub mod_status: Option<String>,
+    /// The game's F9 panel as larp last logged it (`LARP_PERF_LOG`): its rows.
+    pub panel: Vec<String>,
     /// Samples kept (0: the live advisor's 3000; a report keeps them all).
     limit: usize,
 }
@@ -266,6 +274,14 @@ impl Tail {
             self.segments.push(self.settings.clone());
             return;
         }
+        if let Some(p) = after(rec, "perf panel: ") {
+            self.panel = p
+                .split(" | ")
+                .map(|r| r.trim().to_owned())
+                .filter(|r| !r.is_empty())
+                .collect();
+            return;
+        }
         if let Some(rest) = after(rec, "mod sdk ") {
             let rest = rest.trim_start();
             let end = if rest.starts_with("off") {
@@ -354,10 +370,11 @@ impl Tail {
     /// Gameplay samples of the last `seconds` of play since the last setting change (settled).
     pub fn window(&self, seconds: f64, keep: impl Fn(&Sample) -> bool) -> Vec<Sample> {
         let since = self.changed_t.map(|t| t + SETTLE_S);
+        let oldest = self.samples.back().map_or(f64::MIN, |s| s.t - MAX_AGE_S);
         let mut out = Vec::new();
         let mut total = 0.0;
         for s in self.samples.iter().rev() {
-            if since.is_some_and(|since| s.t < since) {
+            if since.is_some_and(|since| s.t < since) || s.t < oldest {
                 break;
             }
             if s.draws < MENU_DRAWS || !keep(s) {
@@ -653,7 +670,7 @@ pub fn judge(t: &Tail) -> Report {
     let all = Stats::of(&win);
     let heavy = Stats::of(&t.window(CITY_S, |s| s.draws >= HEAVY_DRAWS));
     if win.is_empty() {
-        out.push(adv(Level::Info, "Waiting for gameplay", "Advice starts after about 40 s of play (menus, loading and the 10 s after a setting change are not counted)."));
+        out.push(adv(Level::Info, "Waiting for gameplay", "Advice starts after 4 minutes of play, so fps can settle (menus, loading and the 10 s after a setting change are not counted). Everything is recorded from the start."));
         return Report {
             scene,
             now,
@@ -672,8 +689,9 @@ pub fn judge(t: &Tail) -> Report {
         None => out.push(adv(
             Level::Info,
             format!(
-                "Measuring… {:.0} s of {MIN_JUDGE_S:.0} s",
-                all.map_or(0.0, |a| a.secs)
+                "Settling… {:.1} of {:.0} min of play recorded",
+                all.map_or(0.0, |a| a.secs) / 60.0,
+                MIN_JUDGE_S / 60.0
             ),
             "Play normally; drive through the city for the most useful advice.",
         )),
@@ -823,7 +841,7 @@ mod tests {
         let mut log = String::from(
             "2026-12-11T23:33:37.0Z  INFO larp: settings       x\\settings.ini: 30 of 116 options set: frame_rate=30, upscaler_mode=59%, rt_directional_shadows=high, reflection_quality=high, lighting_quality=high, directional_screen_space_shadow_quality=2, ssro_sample_count=4\n",
         );
-        for i in 0..40 {
+        for i in 0..60 {
             let s = 10 + i * 5;
             log += &format!(
                 "2026-12-11T23:{:02}:{:02}.1Z  INFO larp_gpu::host: times between presents over 150  frames: shortest 32.5 ms, median 33.3, 95th percentile 33.7, 99th 33.9, longest 34.0; change\n",
@@ -844,7 +862,7 @@ mod tests {
         std::fs::write(dir.join("a.log"), log).unwrap();
         let mut t = Tail::default();
         t.poll(&dir);
-        assert_eq!(t.samples.len(), 40); // the last record (a memory line) waits for the next one
+        assert_eq!(t.samples.len(), 60); // the last record (a memory line) waits for the next one
         assert_eq!(t.vram, Some((11000, 15000)));
         let r = judge(&t);
         assert_eq!(r.scene, "city / driving");

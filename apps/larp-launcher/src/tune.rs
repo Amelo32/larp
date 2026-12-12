@@ -42,6 +42,8 @@ pub struct Baseline {
     pub sharpening: String,
     pub settings: Vec<(String, String)>,
     pub speed: Vec<(String, f64)>,
+    /// The fork's Discord webhook for performance reports (empty: not set up).
+    pub report_webhook: String,
 }
 
 impl Baseline {
@@ -117,6 +119,7 @@ impl Baseline {
             sharpening: get("sharpening").unwrap_or_else(|| "0.2".into()),
             settings,
             speed,
+            report_webhook: get("report_webhook").unwrap_or_default(),
         })
     }
 
@@ -466,7 +469,7 @@ pub fn refine(
 ) -> Option<(u32, String)> {
     let cur = current_upscale?;
     let gpu = city.gpu?;
-    if city.secs < 40.0 {
+    if city.secs < crate::advisor::MIN_JUDGE_S {
         return None;
     }
     let est = |pct: u32| {
@@ -674,7 +677,7 @@ mod tests {
     #[test]
     fn refine_suggests_toward_the_target() {
         let city = |gpu: f64, holds: bool| CityVerdict {
-            secs: 120.0,
+            secs: 300.0,
             gpu: Some(gpu),
             holds,
         };

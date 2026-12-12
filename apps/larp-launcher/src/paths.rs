@@ -60,6 +60,10 @@ impl Paths {
     pub fn baseline_file(&self) -> PathBuf {
         self.data().join("tuning-baseline.ini")
     }
+    /// Performance reports and their history.
+    pub fn reports(&self) -> PathBuf {
+        self.root.join("reports")
+    }
     pub fn scripts(&self) -> PathBuf {
         self.root.join("scripts")
     }

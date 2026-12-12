@@ -25,6 +25,8 @@ pub fn environment(p: &Paths, cfg: &Config, hw: &Hardware) -> Vec<(&'static str,
         ("LARP_MIP_BIAS", "auto-soft".into()),
         ("LARP_QUAD_PREWARM", "1".into()),
         ("LARP_EVEN_PACING", "1".into()),
+        // The F9 panel's figures to the log every 2 s, for the launcher's live panel.
+        ("LARP_PERF_LOG", "1".into()),
         // Pipeline compiling threads: each takes about 0.5 GB while it works.
         (
             "LARP_PRELOAD_THREADS",
@@ -81,6 +83,36 @@ pub fn environment(p: &Paths, cfg: &Config, hw: &Hardware) -> Vec<(&'static str,
     env
 }
 
+/// VI-Ultrawide's output size: `Some` writes `res_x`/`res_y` into `ultrawide\uw-options.ini`
+/// (any size, a DSR/DLDSR one included), `None` empties them so its automatic resolution takes
+/// the desktop's size. The rest of the file is left as it is (VI-Ultrawide fills in what is missing).
+pub fn set_ultrawide_size(p: &Paths, size: Option<(u32, u32)>) {
+    let ini = p.root.join("ultrawide").join("uw-options.ini");
+    let text = std::fs::read_to_string(&ini).unwrap_or_default();
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|l| {
+            !l.split_once('=')
+                .is_some_and(|(k, _)| matches!(k.trim(), "res_x" | "res_y"))
+        })
+        .map(str::to_owned)
+        .collect();
+    match size {
+        Some((w, h)) => {
+            lines.push(format!("res_x = {w}"));
+            lines.push(format!("res_y = {h}"));
+        }
+        None => {
+            lines.push("res_x =".into());
+            lines.push("res_y =".into());
+        }
+    }
+    if let Some(dir) = ini.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&ini, lines.join("\r\n") + "\r\n");
+}
+
 /// Starts the game; returns the child and its log file.
 pub fn start(
     p: &Paths,
@@ -121,6 +153,9 @@ pub fn start(
         .creation_flags(crate::util::CREATE_NO_WINDOW | crate::util::NORMAL_PRIORITY_CLASS);
     for (k, v) in environment(p, cfg, hw) {
         cmd.env(k, v);
+    }
+    if cfg.ultrawide_on(hw.display) {
+        set_ultrawide_size(p, cfg.ultrawide_size);
     }
     let child = cmd
         .spawn()

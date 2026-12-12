@@ -9,6 +9,7 @@ mod config;
 mod hw;
 mod paths;
 mod play;
+mod report;
 mod tune;
 mod update;
 mod util;
@@ -79,6 +80,10 @@ struct App {
     plan: tune::Plan,
     baseline: tune::Baseline,
     /// Where the baseline came from (built-in, imported, GitHub).
+    last_report: Option<(std::path::PathBuf, String)>,
+    confirm_github: bool,
+    ctx: Option<egui::Context>,
+    confirm_discord: bool,
     baseline_source: String,
     tab: Tab,
     heap: Arc<Mutex<Option<Check>>>,
@@ -123,6 +128,10 @@ impl App {
             plan,
             baseline,
             baseline_source,
+            last_report: None,
+            confirm_github: false,
+            ctx: Some(ctx.clone()),
+            confirm_discord: false,
             tab: Tab::Play,
             heap: Arc::new(Mutex::new(None)),
             checks: Vec::new(),
@@ -319,6 +328,7 @@ impl App {
         }
         self.report = Some(advisor::judge(&self.tail));
         self.settings_text = std::fs::read_to_string(self.paths.settings_ini()).unwrap_or_default();
+        self.make_report(None, true);
         if !self.cfg.auto_adjust {
             return;
         }
@@ -328,6 +338,156 @@ impl App {
                 Ok(s) => (true, format!("Adjusted automatically: {s}")),
                 Err(e) => (false, format!("Automatic adjustment not made: {e}")),
             });
+        }
+    }
+
+    /// The newest log other than one still being written by a running game.
+    fn last_session_log(&self) -> Option<std::path::PathBuf> {
+        let mut logs: Vec<(std::time::SystemTime, std::path::PathBuf)> =
+            std::fs::read_dir(self.paths.logs())
+                .ok()?
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+                .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+                .collect();
+        logs.sort();
+        let newest = logs.pop()?;
+        if self.game_running && logs.last().is_some() {
+            return logs.pop().map(|l| l.1);
+        }
+        Some(newest.1)
+    }
+
+    /// Makes (and saves) the report of `log` or the last session; after a session (`auto`) only
+    /// for two minutes of gameplay or more, and then sent to Discord when the player agreed.
+    fn make_report(&mut self, log: Option<std::path::PathBuf>, auto: bool) {
+        let Some(log) = log.or_else(|| self.last_session_log()) else {
+            if !auto {
+                self.message = Some((false, "No session log yet.".into()));
+            }
+            return;
+        };
+        let version = update::installed(&self.paths.root);
+        let r = report::build(&log, &self.hw, &self.baseline, &version);
+        if auto && r.minutes < 2.0 {
+            return;
+        }
+        match report::save(&self.paths.reports(), &log, &r) {
+            Ok(file) => {
+                if !auto {
+                    self.message = Some((true, format!("Report saved: {}", file.display())));
+                }
+                if auto && self.cfg.discord_reports && self.job.is_none() {
+                    let (hook, f, rr) = (
+                        self.baseline.report_webhook.clone(),
+                        file.clone(),
+                        report::Report {
+                            title: r.title.clone(),
+                            text: r.text.clone(),
+                            minutes: r.minutes,
+                            csv: Vec::new(),
+                        },
+                    );
+                    if let Some(ctx) = self.ctx.clone() {
+                        self.job = Some(Job::spawn(&ctx, "Report to Discord", move |_| {
+                            report::send_discord(&hook, &f, &rr)
+                        }));
+                    }
+                }
+                self.last_report = Some((file, r.title));
+            }
+            Err(e) => self.message = Some((false, format!("Report not saved: {e}"))),
+        }
+    }
+
+    fn reports_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.group(|ui| {
+            ui.label(RichText::new("Performance reports").strong());
+            ui.label(RichText::new("A text file per session with your PC, the settings of each part you played and its fps, GPU load, video memory and hitches in the city and on foot, the log's warnings (paths and names removed), and a data block. Kept in reports\\ with a running history.csv. They feed the tuning model, so every kind of PC can get a steady 30 fps at its best picture.").weak());
+            ui.horizontal(|ui| {
+                if ui.button("Make a report of the last session").clicked() {
+                    self.make_report(None, false);
+                }
+                if ui.button("Open the reports folder").clicked() {
+                    let _ = std::fs::create_dir_all(self.paths.reports());
+                    util::open(&self.paths.reports().display().to_string());
+                }
+            });
+            if let Some((file, _)) = &self.last_report {
+                ui.label(RichText::new(format!("Last report: {}", file.display())).weak().small());
+            }
+            ui.add_space(4.0);
+            let gh = report::gh_status();
+            ui.horizontal(|ui| {
+                let can = gh.is_ok() && self.last_report.is_some() && self.job.is_none();
+                if ui.add_enabled(can, egui::Button::new("Send the last report to GitHub…")).clicked() {
+                    self.confirm_github = true;
+                }
+                ui.label(RichText::new(match &gh {
+                    Ok(account) => format!("GitHub CLI: logged in as {account}"),
+                    Err(e) => format!("{e} (cli.github.com)"),
+                }).weak().small());
+            });
+            let hook_set = !self.baseline.report_webhook.is_empty();
+            let mut on = self.cfg.discord_reports;
+            let resp = ui.add_enabled(hook_set, egui::Checkbox::new(&mut on, "Send each session's report to the fork's Discord automatically"));
+            if resp.changed() {
+                if on {
+                    self.confirm_discord = true;
+                } else {
+                    self.cfg.discord_reports = false;
+                    self.cfg.save(&self.paths.config_file());
+                }
+            }
+            if !hook_set {
+                ui.label(RichText::new("(not set up yet: a tuning baseline with the fork's report address turns it on)").weak().small());
+            }
+        });
+        if self.confirm_github {
+            let title = self
+                .last_report
+                .as_ref()
+                .map(|r| r.1.clone())
+                .unwrap_or_default();
+            let modal = egui::Modal::new(egui::Id::unique("github-report")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.heading("Send the report to GitHub?");
+                ui.label(format!("The GitHub CLI opens a public issue in {} under your GitHub account, titled \"{title}\", with the report file as its text: your graphics card, processor, RAM, display size, driver, the settings and the performance numbers of the session, and the log's warnings with paths and names removed. Nothing else is sent. Anyone can read the issue; you can close or delete it on GitHub.", update::REPO));
+                ui.horizontal(|ui| {
+                    let send = ui.button("Send").clicked();
+                    let cancel = ui.button("Cancel").clicked();
+                    if send { Some(true) } else if cancel { Some(false) } else { None }
+                })
+                .inner
+            });
+            if let Some(yes) = modal.inner {
+                self.confirm_github = false;
+                if yes {
+                    if let Some((file, title)) = self.last_report.clone() {
+                        self.job = Some(Job::spawn(ctx, "Report to GitHub", move |_| {
+                            report::send_github(&file, &title)
+                        }));
+                    }
+                }
+            }
+        }
+        if self.confirm_discord {
+            let modal = egui::Modal::new(egui::Id::unique("discord-report")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.heading("Send reports to the fork's Discord?");
+                ui.label("After each session of two minutes or more, the launcher posts that session's report to a channel of the fork's Discord server (through a Discord webhook): your graphics card, processor, RAM, display size, driver, the settings and the performance numbers, and the log's warnings with paths and names removed. Your name, your files and your game data are not sent. Discord sees the connection's internet address, as for any web request. The reports are used to tune the automatic settings for every kind of PC. You can turn this off here at any time.");
+                ui.horizontal(|ui| {
+                    let yes = ui.button("Send them").clicked();
+                    let no = ui.button("Keep off").clicked();
+                    if yes { Some(true) } else if no { Some(false) } else { None }
+                })
+                .inner
+            });
+            if let Some(yes) = modal.inner {
+                self.confirm_discord = false;
+                self.cfg.discord_reports = yes;
+                self.cfg.save(&self.paths.config_file());
+            }
         }
     }
 
@@ -576,6 +736,27 @@ impl App {
                 self.plan = plan_for(&self.hw, &self.baseline, &self.cfg);
             }
             if on {
+                // The output size: the desktop's (a DSR/DLDSR mode included) or the monitor-shaped game size.
+                let desk = self.hw.display;
+                let game = tune::resolution_for(desk);
+                let cost = |s: (u32, u32)| (f64::from(s.0) * f64::from(s.1)) / (f64::from(game.0) * f64::from(game.1));
+                ui.horizontal(|ui| {
+                    ui.label("Output:");
+                    let label = |s: Option<(u32, u32)>| match s {
+                        None => format!("Desktop size {}x{}{}", desk.0, desk.1, if desk != game { format!(" (DSR/DLDSR, about {:.0}% more GPU work than {}x{})", (cost(desk) * 0.85 + 0.15 - 1.0) * 100.0, game.0, game.1) } else { String::new() }),
+                        Some((w, h)) => format!("{w}x{h}"),
+                    };
+                    let before = self.cfg.ultrawide_size;
+                    egui::ComboBox::from_id_salt("uw-size").selected_text(label(self.cfg.ultrawide_size)).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.cfg.ultrawide_size, None, label(None));
+                        if game != desk {
+                            ui.selectable_value(&mut self.cfg.ultrawide_size, Some(game), format!("{}x{} (monitor shape, lighter)", game.0, game.1));
+                        }
+                    });
+                    if before != self.cfg.ultrawide_size {
+                        self.cfg.save(&self.paths.config_file());
+                    }
+                });
                 let res = tune::read_value(&self.settings_text, "resolution").unwrap_or_else(|| "default".into());
                 if res != "default" {
                     ui.horizontal(|ui| {
@@ -781,10 +962,7 @@ impl App {
                 let now = current(l.key);
                 if now != l.value
                     && now != "default"
-                    && !matches!(
-                        l.key,
-                        "resolution" | "upscaler" | "frame_generation"
-                    )
+                    && !matches!(l.key, "resolution" | "upscaler" | "frame_generation")
                 {
                     self.skip.insert(l.key);
                 }
@@ -976,6 +1154,17 @@ impl App {
             ));
             painter.add(egui::Shape::line(fps, egui::Stroke::new(2.0, GREEN)));
         }
+        if !self.tail.panel.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("The game's F9 panel (live, the same figures as in game: last second, 1% and 0.1% lows of the last minute)").weak().small());
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                for row in &self.tail.panel {
+                    ui.monospace(row);
+                }
+            });
+        } else if self.tail.live() {
+            ui.label(RichText::new("The game's F9 panel appears here when the game was started from this launcher.").weak().small());
+        }
         ui.label(
             RichText::new("last 5 min of play: green fps against the cap, purple GPU busy")
                 .weak()
@@ -1012,6 +1201,23 @@ impl App {
         self.baseline_section(ui, ctx);
         ui.add_space(8.0);
         ui.label(RichText::new("Program updates").strong());
+        ui.group(|ui| {
+            ui.label(RichText::new("Preferred for security: install a zip you downloaded yourself").strong());
+            ui.label(RichText::new("Download the UPDATE zip from the fork's GitHub release page, then choose it here. Before writing anything, the launcher checks the file against the SHA-256 checksums that release publishes (and their signature, when the release is signed). A file that does not match is refused. Your settings, saves, cache and game folder are never touched, and the replaced files are kept in backups\\.").weak());
+            ui.horizontal(|ui| {
+                if ui.button("Open the releases page").clicked() {
+                    util::open(&format!("https://github.com/{}/releases", update::REPO));
+                }
+                if ui.add_enabled(self.job.is_none() && !self.game_running, egui::Button::new("Install an update zip…")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Fork update zip", &["zip"]).pick_file() {
+                        let root = self.paths.root.clone();
+                        self.job = Some(Job::spawn(ctx, "Update from zip", move |say| update::install_zip(&root, &path, say)));
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("Or let the launcher check GitHub itself:").weak());
         let have = update::installed(&self.paths.root);
         ui.label(format!(
             "Installed: {}",
@@ -1157,6 +1363,8 @@ impl eframe::App for App {
             Tab::Graphics => self.tab_graphics(ui),
             Tab::Performance => {
                 ui.heading("Performance advisor");
+                self.reports_section(ui, &ctx);
+                ui.add_space(6.0);
                 egui::ScrollArea::vertical().show(ui, |ui| self.performance_panel(ui, false));
             }
             Tab::Updates => self.tab_updates(ui, &ctx),
@@ -1286,6 +1494,30 @@ fn report() {
 }
 
 fn main() -> eframe::Result {
+    if let Some(i) = std::env::args().position(|a| a == "--perf-report") {
+        // `LarpLauncher --perf-report [log]`: the report of a session (the newest by default).
+        let p = paths::Paths::find();
+        let log = std::env::args()
+            .nth(i + 1)
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let mut logs: Vec<_> = std::fs::read_dir(p.logs())
+                    .ok()?
+                    .flatten()
+                    .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+                    .collect();
+                logs.sort();
+                logs.pop().map(|l| l.1)
+            });
+        if let Some(log) = log {
+            let (b, _) = load_baseline(&p);
+            print!(
+                "{}",
+                report::build(&log, &hw::detect(), &b, &update::installed(&p.root)).text
+            );
+        }
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--report") {
         report();
         return Ok(());
