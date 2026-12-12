@@ -100,7 +100,7 @@ const KNOWN_ENDS: &[KnownEnd] = &[
     KnownEnd {
         rvas: &[0x8f67e7],
         cause: "a parallel batch of the title's job system found its small pool of contexts empty and broke at once instead of waiting; under Proton the pool is full most seconds of play, and a batch started during a hitch can find it empty a few milliseconds before a context comes back",
-        what_helps: "under Wine/Proton larp catches this and waits up to 5 s for a context (play.log: `frame batch pool: a take ... found it empty`); if it still ends here, play.log says `no context came back in 5000 ms`: add your zip-logs to issue #2989",
+        what_helps: "larp catches this and waits up to 5 s for a context (play.log: `frame batch pool: a take ... found it empty`); if it still ends here, play.log says `no context came back in 5000 ms`: add your zip-logs to issue #2989",
     },
     KnownEnd {
         rvas: &[0x2279daa],
