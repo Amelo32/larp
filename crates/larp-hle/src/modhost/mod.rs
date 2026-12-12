@@ -154,10 +154,27 @@ fn now() -> f64 {
 /// `base` is the mapped title image of `size` bytes; no title thread runs.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize, data_dir: PathBuf) {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+        summary(Summary::Off("LARP_NO_MODS=1"));
         return;
     }
     let files = loader::files();
+    if !larp_core::switch::on(SWITCH) {
+        if !files.is_empty() {
+            tracing::info!(
+                found = files.len(),
+                "mod host: {SWITCH} is off: SDK mods not loaded"
+            );
+        }
+        summary(Summary::Off("LARP_MOD_SDK off"));
+        return;
+    }
     if files.is_empty() {
+        summary(Summary::Loaded {
+            loaded: 0,
+            failed: 0,
+            natives: 0,
+            script: false,
+        });
         return;
     }
     if larp_game::hooks::hooks(blake3_hex).is_none()
@@ -167,6 +184,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize, data_dir: Path
             "mod host: unknown build, {} SDK mod(s) not loaded",
             files.len()
         );
+        summary(Summary::Off("unknown game build"));
         return;
     }
     let _ = START.get_or_init(Instant::now);
@@ -186,6 +204,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize, data_dir: Path
         "mod host: natives bound"
     );
     let mut mods = lock(&MODS);
+    let mut failed = 0;
     for file in files {
         match loader::load(&file) {
             Ok(m) => {
@@ -193,12 +212,57 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize, data_dir: Path
                 mods.push(m);
             }
             Err(why) => {
+                failed += 1;
                 tracing::warn!(path = %file.display(), why, "mod host: SDK mod not loaded");
                 notify_host(&format!("Mod {} not loaded: {why}", loader::stem(&file)));
             }
         }
     }
     INSTALLED.store(!mods.is_empty(), Ordering::Release);
+    summary(Summary::Loaded {
+        loaded: mods.len(),
+        failed,
+        natives: bound,
+        script,
+    });
+}
+
+/// The switch for the whole mod host (off by default): `LarpLauncher`'s
+/// Mods checkbox sets it.
+pub const SWITCH: &str = "LARP_MOD_SDK";
+
+enum Summary {
+    Off(&'static str),
+    Loaded {
+        loaded: usize,
+        failed: usize,
+        natives: usize,
+        script: bool,
+    },
+}
+
+/// The one line a launcher reads (stdout, which the launchers log, and the
+/// log): `mod sdk        off (<why>)` or
+/// `mod sdk        <n> loaded, <m> failed, <k> natives, script thread yes|no`.
+fn summary(s: Summary) {
+    let line = summary_line(&s);
+    println!("mod sdk        {line}");
+    tracing::info!("mod host: {line}");
+}
+
+fn summary_line(s: &Summary) -> String {
+    match s {
+        Summary::Off(why) => format!("off ({why})"),
+        Summary::Loaded {
+            loaded,
+            failed,
+            natives,
+            script,
+        } => format!(
+            "{loaded} loaded, {failed} failed, {natives} natives, script thread {}",
+            if *script { "yes" } else { "no" }
+        ),
+    }
 }
 
 /// A notification from larp itself.
@@ -842,6 +906,24 @@ pub(crate) static API: abi::Api = abi::Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_summary_line_is_what_the_launcher_reads() {
+        assert_eq!(
+            summary_line(&Summary::Off("LARP_MOD_SDK off")),
+            "off (LARP_MOD_SDK off)"
+        );
+        let s = Summary::Loaded {
+            loaded: 2,
+            failed: 1,
+            natives: 6820,
+            script: true,
+        };
+        assert_eq!(
+            summary_line(&s),
+            "2 loaded, 1 failed, 6820 natives, script thread yes"
+        );
+    }
 
     #[test]
     fn overrides_merge() {

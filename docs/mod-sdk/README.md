@@ -97,10 +97,15 @@ LARP_EXPORT int32_t larp_mod_init(const LarpApi* a, LarpMod* mod, LarpModDesc* d
 
 ## Installing
 
-Put the DLL in `mods\sdk\` (beside larp's `mods\`, i.e. `<larp root>\mods\sdk`,
-`<larp bin>\mods\sdk` or `%LOCALAPPDATA%\larp\mods\sdk`). The file name (without `.dll`) is the
+Put the DLL in **`<Larp folder>\mods\sdk\`** (the folder `LarpLauncher.exe` and `bin\` are in; the launcher
+lists it). larp also looks in `<bin>\mods\sdk` and `%LOCALAPPDATA%\larp\mods\sdk`. Not in `mods\` itself: larp's
+plain loader loads every DLL there at start. The file name (without `.dll`) is the
 mod's storage folder and must be 1-48 of `A-Z a-z 0-9 _ -`. Rebuilding the DLL while the game
-runs reloads it within a second. `LARP_NO_MODS=1` turns all mods off.
+runs reloads it within a second.
+
+**Turn the SDK on** with `LARP_MOD_SDK=1` (LarpLauncher's Mods checkbox sets it); it is off by default.
+`LARP_NO_MODS=1` turns all mods off. larp prints one summary line (also in the log):
+`mod sdk        2 loaded, 0 failed, 6820 natives, script thread yes`, or `mod sdk        off (...)`.
 
 Storage: `<LARP_DATA_DIR>\<title id>\mods\<file name>\store.kv`.
 

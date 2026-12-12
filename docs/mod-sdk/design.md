@@ -48,7 +48,9 @@ the title exposes today.
 
   The mod fills `desc` (its ABI version, name, version, `user` pointer and callbacks
   `on_tick`, `on_event`, `on_unload`) and returns `LARP_OK`. A mod built for a newer major
-  ABI than the host, or a `desc` too small, is refused with a log line. `LARP_NO_MODS=1`
+  ABI than the host, or a `desc` too small, is refused with a log line. The whole host is off
+  unless `LARP_MOD_SDK` is on (LarpLauncher's Mods checkbox); then one summary line on stdout and in
+  the log gives the counts. `LARP_NO_MODS=1`
   disables SDK mods too.
 
 ### Why native DLLs first, scripting later

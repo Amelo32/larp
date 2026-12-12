@@ -22,11 +22,15 @@ const PIN: usize = 0x381_A110;
 const UNPIN: usize = 0x205_D410;
 /// Both helpers' first bytes on 1.0.2.1 (`push r15; push r14; push r12;
 /// push rsi; push rdi; push rbx; sub rsp, ..`): checked before any call.
-const HELPER_CODE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec];
+const HELPER_CODE: [u8; 12] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec,
+];
 
 /// Whether the engine helpers are the ones this was written for.
 fn helpers_ok() -> bool {
-    [PIN, UNPIN].iter().all(|&rva| read::<[u8; 12]>((base() + rva) as u64) == Some(HELPER_CODE))
+    [PIN, UNPIN]
+        .iter()
+        .all(|&rva| read::<[u8; 12]>((base() + rva) as u64) == Some(HELPER_CODE))
 }
 /// The task types' record hashes (the same in every program; tokens differ).
 const OBJECT_TASK: u64 = 0x5A67_CA80_1EB4_3EC7;
