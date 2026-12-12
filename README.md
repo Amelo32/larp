@@ -67,10 +67,11 @@ These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](
 | `texture_streaming_quality` | **ultra** | medium |
 | `rt_directional_shadows` | **medium** | low |
 | `rt_local_shadows` | **low** | low |
-| `rt_lod_light_shadows` | **on** | off |
+| `rt_lod_light_shadows` | **off** | off |
 | `ssro_sample_count` | **2** | 2 |
 | `imposter_quality` | **ultra** | medium |
 | `volumetrics_raymarch_resolution_unclamped` | **off** | off |
+| `water_reflection_res_x` | **1024** | 512 |
 | `water_reflection_res_y` | **512** | 256 |
 | `texture_level_bias` | **0** | 0 |
 

@@ -52,7 +52,7 @@ set "LARP_SETTINGS_SET=tuned"
 set "LARP_PROFILE_DIR=%LARP_ROOT%\profile"
 rem The game copies the profile only when settings-tuned.ini does not exist yet. When this fork's
 rem profile changes (a new version below), the old tuned file is kept as a backup and replaced.
-set "LARP_PROFILE_VERSION=2026-12-12b"
+set "LARP_PROFILE_VERSION=2026-12-12c"
 set "LARP_TUNED_DIR=%LARP_DATA_DIR%\7952987A"
 set "LARP_TUNED_INI=%LARP_TUNED_DIR%\settings-tuned.ini"
 set "LARP_OLD_PROFILE="
