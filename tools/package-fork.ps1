@@ -26,11 +26,13 @@ if (-not $Version) {
 
 if (-not $SkipBuild) {
     Write-Host 'Building larp.exe (release)'
-    cargo build --release -p larp
+    cargo build --release -p larp -p larp-launcher
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 }
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
 $exe = Join-Path $targetDir 'release\larp.exe'
+$launcher = Join-Path $targetDir 'release\LarpLauncher.exe'
+if (-not (Test-Path -LiteralPath $launcher)) { throw "no $launcher" }
 $replace = Join-Path $repo 'target\shader-replace'
 if (-not (Test-Path -LiteralPath $exe)) { throw "no $exe" }
 if (-not (Get-ChildItem -LiteralPath $replace -File -ErrorAction SilentlyContinue)) { throw "no compiled replacement shaders in $replace (the build writes them)" }
@@ -40,13 +42,20 @@ $stage = Join-Path $dist 'stage'
 Remove-Item -Recurse -Force -LiteralPath $stage -ErrorAction SilentlyContinue
 $root = Join-Path $stage 'Larp'
 $bin = Join-Path $root 'bin'
-New-Item -ItemType Directory -Force $bin, (Join-Path $root 'profile') | Out-Null
+$scripts = Join-Path $root 'scripts'
+New-Item -ItemType Directory -Force $bin, (Join-Path $root 'profile'), $scripts | Out-Null
 
 Copy-Item -LiteralPath $exe -Destination $bin
 Copy-Item -Recurse -LiteralPath $replace -Destination (Join-Path $bin 'shader-replace')
 
+# One program to start: LarpLauncher.exe. The batch launchers and the setup script are kept
+# in scripts\ (they find the Larp folder above them) for those who prefer them.
+Copy-Item -LiteralPath $launcher -Destination $root
+$Version | Set-Content -Encoding ascii -NoNewline (Join-Path $root 'VERSION.txt')
 $launchers = Join-Path $repo 'docs\launchers'
-Get-ChildItem -LiteralPath $launchers -File | Where-Object { $_.Extension -in '.bat', '.ps1', '.ini' } |
+Get-ChildItem -LiteralPath $launchers -File | Where-Object { $_.Extension -in '.bat', '.ps1' } |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $scripts }
+Get-ChildItem -LiteralPath $launchers -File | Where-Object { $_.Extension -eq '.ini' } |
     ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $root }
 Copy-Item -Path (Join-Path $launchers 'profile\*') -Destination (Join-Path $root 'profile')
 Copy-Item -LiteralPath (Join-Path $repo 'docs\controls.example.ini') -Destination $root
@@ -57,14 +66,18 @@ Copy-Item -Path (Join-Path $repo 'tools\perf-advisor\*') -Include '*.py', '*.md'
 @"
 LarpCity fork (local-131) $Version - for higher-end NVIDIA PCs.
 
-1. 0-Setup-Required-Files.bat        downloads NVIDIA DLSS, NVIDIA Streamline and the DirectX 12 Agility SDK
-2. 1-Select-Game-Folder.bat          pick the folder with game_scarlett_master.exe
-3. 2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat   once, as Administrator
-4. NVIDIA App settings for bin\larp.exe: see https://github.com/Amelo32/larp (required: add larp.exe, force Frame Generation preset B under DLSS Override - Model Presets, V-Sync On)
-5. Play-TUNED-SeriesX-Gamepad-Xbox.bat        the tuned settings (change only the upscaler %, aim for ~90% GPU busy in F9)
-   Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat   LarpCity's defaults
-6. 8-Perf-Advisor.bat                 optional: a window beside the game that says which setting to change (needs Python 3)
+Start LarpLauncher.exe. It does the rest:
+  Setup        picks the game folder, downloads NVIDIA DLSS, Streamline and the DirectX 12 Agility SDK
+               from their official sources (signatures checked), sets the NVIDIA shader heap
+  Graphics     settings tuned to your card, memory and screen for a steady 30 fps with the clearest picture
+  Play         starts the game (gamepad or keyboard and mouse)
+  Performance  live fps, GPU load, video memory and stutter, with which setting to change
+  Updates      signed updates from the fork's GitHub releases (off unless you turn them on)
 
+One thing it cannot set: in the NVIDIA App, add bin\larp.exe and set DLSS Override - Model Presets >
+Frame Generation preset B, and Vertical Sync On. See https://github.com/Amelo32/larp
+
+The old batch launchers are in scripts\.
 No game files are included: you need your own copy of the game.
 "@ | Set-Content -Encoding ascii (Join-Path $root 'START-HERE.txt')
 
@@ -92,17 +105,20 @@ Remove-Item -Recurse -Force -LiteralPath $upStage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force (Join-Path $upStage 'Larp\bin') | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $upStage 'Larp\bin')
 Copy-Item -Recurse -LiteralPath $replace -Destination (Join-Path $upStage 'Larp\bin\shader-replace')
-# The update also carries the launchers, the tuned profile and the advisor (not game-dir.txt or
-# anything under data\: the tuned launcher replaces settings-tuned.ini itself when the profile changes).
+# The update also carries the launcher, the scripts, the tuned profile and the advisor (not
+# game-dir.txt or anything under data\: the tuned launcher replaces settings-tuned.ini itself when
+# the profile changes).
+New-Item -ItemType Directory -Force (Join-Path $upStage 'Larp\profile'), (Join-Path $upStage 'Larp\tools\perf-advisor'), (Join-Path $upStage 'Larp\scripts') | Out-Null
+Copy-Item -LiteralPath $launcher -Destination (Join-Path $upStage 'Larp')
+$Version | Set-Content -Encoding ascii -NoNewline (Join-Path $upStage 'Larp\VERSION.txt')
 Get-ChildItem -LiteralPath $launchers -File | Where-Object { $_.Extension -in '.bat', '.ps1' } |
-    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $upStage 'Larp') }
-New-Item -ItemType Directory -Force (Join-Path $upStage 'Larp\profile'), (Join-Path $upStage 'Larp\tools\perf-advisor') | Out-Null
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $upStage 'Larp\scripts') }
 Copy-Item -Path (Join-Path $launchers 'profile\*') -Destination (Join-Path $upStage 'Larp\profile')
 Copy-Item -Path (Join-Path $repo 'tools\perf-advisor\*') -Include '*.py', '*.md' -Destination (Join-Path $upStage 'Larp\tools\perf-advisor')
 [IO.Compression.ZipFile]::CreateFromDirectory($upStage, $update, [IO.Compression.CompressionLevel]::Optimal, $false)
 Remove-Item -Recurse -Force -LiteralPath $stage, $upStage
 
-$sums = foreach ($f in @($full, $update, $exe)) { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash, [IO.Path]::GetFileName($f) }
+$sums = foreach ($f in @($full, $update, $exe, $launcher)) { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash, [IO.Path]::GetFileName($f) }
 $sums | Set-Content -Encoding ascii (Join-Path $dist 'SHA256SUMS.txt')
 $sums | ForEach-Object { Write-Host $_ }
 Write-Host "Packed into $dist" -ForegroundColor Green

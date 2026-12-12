@@ -3,6 +3,8 @@ setlocal
 title Larp - Optional: exclude the pipeline cache from Windows Defender (Run as Administrator)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
+rem Started from the scripts folder: the Larp folder is the one above.
+if not exist "%LARP_ROOT%\bin\larp.exe" if exist "%LARP_ROOT%\..\bin\larp.exe" for %%I in ("%LARP_ROOT%\..") do set "LARP_ROOT=%%~fI"
 set "PIPELINES=%LARP_ROOT%\cache\pipelines"
 if not "%LARP_PIPELINE_CACHE_DIR%"=="" set "PIPELINES=%LARP_PIPELINE_CACHE_DIR%"
 
