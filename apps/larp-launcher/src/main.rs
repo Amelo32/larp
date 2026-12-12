@@ -10,6 +10,7 @@ mod hw;
 mod paths;
 mod play;
 mod report;
+mod saves;
 mod tune;
 mod update;
 mod util;
@@ -106,6 +107,16 @@ struct App {
     /// Tuned rows the player keeps out of Apply (their own choice stays).
     skip: std::collections::BTreeSet<&'static str>,
     skip_seeded: bool,
+    /// The Setup tab's saves: this build's and other builds' found, as text (refreshed now and then).
+    saves_view: Option<SavesView>,
+    saves_at: Instant,
+    /// Saves the player chose to import, waiting for the yes: the folder and what it holds.
+    confirm_import: Option<(std::path::PathBuf, String)>,
+}
+
+struct SavesView {
+    own: String,
+    others: Vec<(String, std::path::PathBuf, String)>,
 }
 
 fn long_ago() -> Instant {
@@ -153,6 +164,9 @@ impl App {
             game_running: false,
             skip: std::collections::BTreeSet::new(),
             skip_seeded: false,
+            saves_view: None,
+            saves_at: long_ago(),
+            confirm_import: None,
         };
         app.check_heap(ctx);
         if app.cfg.updates && app.cfg.last_update_check != util::day_number() {
@@ -533,6 +547,38 @@ impl App {
                 self.cfg.save(&self.paths.config_file());
             }
         }
+        if let Some((from, what)) = self.confirm_import.clone() {
+            let modal = egui::Modal::new(egui::Id::unique("import-saves")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.heading("Import these saves?");
+                ui.label(format!("{what}, from {}.", from.display()));
+                ui.label(format!("They take the place of this build's saves, with the storage folder beside them (a save needs both). Your current saves and storage are not deleted: they move to {} under the date and time, so you can go back. The other build's folders are only read.", self.paths.data().join("save-backups").display()));
+                ui.horizontal(|ui| {
+                    let yes = ui.add_enabled(!self.game_running, egui::Button::new("Import")).clicked();
+                    let no = ui.button("Cancel").clicked();
+                    if self.game_running {
+                        ui.colored_label(ORANGE, "Close the game first.");
+                    }
+                    if yes { Some(true) } else if no { Some(false) } else { None }
+                })
+                .inner
+            });
+            if let Some(yes) = modal.inner {
+                self.confirm_import = None;
+                if yes {
+                    let to = self.paths.title_data();
+                    let backups = self.paths.data().join("save-backups");
+                    self.saves_at = long_ago();
+                    self.job = Some(Job::spawn(ctx, "Import saves", move |say| {
+                        say(format!(
+                            "Copying the saves and storage from {}",
+                            from.display()
+                        ));
+                        saves::import(&from, &to, &backups, &util::stamp())
+                    }));
+                }
+            }
+        }
     }
 
     fn blocking_problems(&self) -> Vec<&Check> {
@@ -704,6 +750,14 @@ impl App {
                 self.cfg.save(&self.paths.config_file());
             }
         });
+        if self.cfg.controls != Controls::Keyboard {
+            ui.label(
+                RichText::new(
+                    "Tip for a gamepad: in the game's own controller settings, lower the stick dead zone and set the stick response to linear. The camera and the character then react to a smaller push and follow the stick one to one, which makes the controls feel less delayed.",
+                )
+                .weak(),
+            );
+        }
         ui.add_space(10.0);
         let can_play = problems.is_empty() && !running;
         let label = if running { "Game running" } else { "▶  Play" };
@@ -925,6 +979,8 @@ impl App {
                 self.check_heap(ctx);
             }
         });
+        ui.separator();
+        self.saves_section(ui);
         if let Some(job) = &self.job {
             ui.separator();
             ui.label(RichText::new(format!("{}…", job.title)).strong());
@@ -936,6 +992,80 @@ impl App {
                         ui.monospace(l);
                     }
                 });
+        }
+    }
+
+    /// Saves from other builds: what this build has, what was found elsewhere, and the import.
+    fn saves_section(&mut self, ui: &mut egui::Ui) {
+        let own = self.paths.title_data().join("saves");
+        if self.job.is_none() && self.saves_at.elapsed() > Duration::from_secs(10) {
+            self.saves_at = Instant::now();
+            self.saves_view = Some(SavesView {
+                own: saves::summary(&own).text(),
+                others: saves::other_builds(&self.paths.root, &own)
+                    .into_iter()
+                    .map(|(label, dir)| {
+                        let what = saves::summary(&dir).text();
+                        (label, dir, what)
+                    })
+                    .collect(),
+            });
+        }
+        let can = self.job.is_none() && !self.game_running;
+        ui.label(RichText::new("Saves").strong());
+        let Some(view) = &self.saves_view else {
+            return;
+        };
+        ui.label(RichText::new(format!("This build: {}.", view.own)).weak());
+        let mut chosen = None;
+        for (label, dir, what) in &view.others {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width() - 170.0);
+                    ui.label(label);
+                    ui.label(RichText::new(format!("{what}: {}", dir.display())).weak());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(can, egui::Button::new("Import…")).clicked() {
+                        chosen = Some((dir.clone(), what.clone()));
+                    }
+                });
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(can, egui::Button::new("Import saves from another build…"))
+                .on_hover_text("Pick the other build's folder (the one with bin\\larp.exe), its data folder or its saves folder.")
+                .clicked()
+            {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("The other build's folder (or its data or saves folder)")
+                    .pick_folder()
+                {
+                    match saves::find_in(&dir) {
+                        Some(found) => {
+                            let what = saves::summary(&found).text();
+                            chosen = Some((found, what));
+                        }
+                        None => {
+                            self.message = Some((
+                                false,
+                                format!("No saves found in {} (looked for {}\\saves).", dir.display(), paths::TITLE),
+                            ));
+                        }
+                    }
+                }
+            }
+            if ui.button("Open the saves folder").clicked() {
+                let _ = std::fs::create_dir_all(&own);
+                util::open(&own.display().to_string());
+            }
+        });
+        if self.game_running {
+            ui.label(RichText::new("Close the game to import saves.").weak());
+        }
+        if let Some(pick) = chosen {
+            self.confirm_import = Some(pick);
         }
     }
 
