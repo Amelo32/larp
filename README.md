@@ -7,7 +7,7 @@
 > 1. **DLSS Override - Model Presets** > **Custom** > **Frame Generation: Preset B** (leave Super Resolution and Ray Reconstruction on "Use 3D app setting"). larp cannot pick the frame generation preset itself; it has to be forced here.
 > 2. **Vertical Sync: On** (not Fast). Frame generation goes through **NVIDIA Streamline**, and without V-Sync its generated frames tear (lines across the picture that look out of sync).
 >
-> **NVIDIA's files are not included and must be downloaded.** The easy way: run **`0-Setup-Required-Files.bat`** (in the `Larp` folder of the zip) once. It downloads them from NVIDIA's official GitHub, checks their signatures and puts each file in the right folder. Without them there is no DLSS, no Ray Reconstruction and no frame generation. To place them by hand, put them here, inside the `Larp` folder:
+> **NVIDIA's files are not included and must be downloaded.** The easy way: **LarpLauncher.exe > Setup > Download** (or `scripts\0-Setup-Required-Files.bat`) once. It downloads them from NVIDIA's official GitHub, checks their signatures and puts each file in the right folder. Without them there is no DLSS, no Ray Reconstruction and no frame generation. To place them by hand, put them here, inside the `Larp` folder:
 >
 > | Folder | Files | From |
 > |---|---|---|
@@ -19,7 +19,19 @@
 
 <p><img src="docs/screenshots/00-nvidia-app-larp-exe.webp" width="900" alt="NVIDIA App, Program settings for larp.exe: DLSS Override - Model Presets Custom with Frame Generation preset B, Vertical Sync On"></p>
 
-**Download:** [latest release](https://github.com/Amelo32/larp/releases/latest) (FULL zip for a first install, then `START-HERE.txt`).
+**Download:** [latest release](https://github.com/Amelo32/larp/releases/latest). Extract the FULL zip and start **`LarpLauncher.exe`**: it is the only thing to launch.
+
+## LarpLauncher.exe
+
+| Tab | What it does |
+|---|---|
+| **Play** | Starts the game with the fork's settings, for a gamepad (Xbox or PlayStation buttons) or keyboard and mouse, Series X or S profile. While the game runs it shows the performance panel and can stay on top |
+| **Setup** | Checks everything and fixes it with one click: the game folder, NVIDIA DLSS, Streamline and the DirectX 12 Agility SDK (downloaded from NVIDIA's GitHub and nuget.org, signatures checked), and the NVIDIA shader heap (one Administrator prompt). The NVIDIA App step (frame generation preset B, V-Sync On) is shown as a reminder: it cannot be set from outside |
+| **Graphics** | Settings tuned to your card, video memory, processor, RAM and screen, for a steady 30 fps with the clearest picture. It starts from a measured point (an RTX 5080 at 3440x1440 in the city: 67% render size reached 89% GPU busy with drops) and aims conservatively for about 78% GPU busy in the city, which is 61% on that PC, scales the render size by your card's speed and screen, and moves ray-traced shadows, reflections and lighting with the room left. Textures follow your video memory. Each row shows now, tuned and why, and you tick what to apply (your own changes stay unticked). After each session it adjusts the render size by itself, one step at a time, from your city GPU load (the tuned value follows; you can turn this off) |
+| **Performance** | The performance advisor: live fps, worst 5%, GPU busy, video memory, longest frame and fps on screen, a 5-minute graph, and which setting to raise or lower for the scene you are in. It only reads the log: no effect on the game |
+| **Updates** | **Off by default**, with a warning when you turn it on. Once a day it looks at this fork's latest release. **Install** works only if the release's `SHA256SUMS.txt` is signed with the fork's Ed25519 key (built into the launcher) and the download matches it. Your settings, saves, cache and game folder are never touched, and the replaced files are kept in `backups\` |
+
+The launcher runs at below-normal priority and repaints every 2 s at most (about 0.2% of one CPU core). It starts the game at normal priority. The old batch launchers are in `scripts\` and still work from there.
 
 ## The tuned settings (F10 menu)
 
@@ -30,7 +42,7 @@
 | F10 setting | Tuned | Default | Why |
 |---|---|---|---|
 | Upscaler | **DLSS** | DLSS where ready | Needed for Ray Reconstruction and frame generation |
-| Upscaler mode | **67%** | 50% | Render size is the biggest clarity gain with Ray Reconstruction. The only setting to adjust for your card (see below) |
+| Upscaler mode | **61%** | 50% | Render size is the biggest clarity gain with Ray Reconstruction. The only setting to adjust for your card (see below) |
 | Ray Reconstruction | **on** | off | Cleaner ray-traced reflections and shadows. Needs `nvngx_dlssd.dll` |
 | Ray Reconstruction model | **F** | F | NVIDIA's default model |
 | Upscaler sharpening | **0.4** | off | Some crispness back after upscaling. Lower it (0.2 to 0.3) if you see halos on edges |
@@ -50,7 +62,7 @@
 |---|---|---|---|
 | Lighting quality | **high** | medium | Richer lighting |
 | Reflection quality | **high** | low | Sharper reflections on glass and wet roads |
-| Ray-traced sun shadows | **medium** | low | Ray-traced sun shadows; medium leaves room for 67% render size. Use **high** if your card is under 80% busy in the city |
+| Ray-traced sun shadows | **medium** | low | Ray-traced sun shadows; medium leaves room for 61% render size. Use **high** if your card is under 80% busy in the city |
 | Sun screen-space shadows | **1** | 0 | A little contact shadow; higher adds cost but no visible gain over the ray-traced shadows |
 | Screen-space samples | **4** | 2 | Less noisy screen-space reflections and occlusion |
 | Texture distance, all | **4** | 1 | Sharp textures much farther away (video memory, not GPU time) |
@@ -71,6 +83,7 @@
 |---|---|---|
 | `LARP_FG_BACKEND` | `streamline` | Frame generation through NVIDIA Streamline (paced by the driver) |
 | `LARP_DEPTH_OF_FIELD` | `0` | Depth of field off (it blurs under DLSS) |
+| `LARP_HEAT_HAZE` | `0` | Heat haze off (from VODKA): the shimmer the game lays over hot air and the distance, which the upscaler and frame generation smear into blur. The game's own no-haze path is used |
 | `LARP_MIP_BIAS` | `auto-soft` | Sharper textures at the render size (NVIDIA App: allow negative LOD bias) |
 | `LARP_QUAD_PREWARM` | `1` | Prepares the fade-in pipelines in advance (fewer pop-in hitches) |
 | `LARP_EVEN_PACING` | `1` | Frames start evenly spaced, so a late frame is not followed by a rushed one (less frame generation judder) |
@@ -123,7 +136,7 @@ developer or publisher.
 ### Setup, in order
 
 1. **Build `larp.exe`** (see [Building from Source](#building-from-source)) and make the usual `Larp\` folder: `larp.exe` and `SDL3.dll` in `Larp\bin\`.
-2. Copy everything in [`docs/launchers/`](docs/launchers/) into `Larp\`, including the `profile` folder.
+2. Build `LarpLauncher.exe` too (`cargo build --release -p larp-launcher`) and put it in `Larp\`. Copy the `.bat` and `.ps1` files of [`docs/launchers/`](docs/launchers/) into `Larp\scripts\` and the `profile` folder into `Larp\`. From here on, the launcher's Setup tab does steps 3 to 5 for you.
 3. **`0-Setup-Required-Files.bat`**: downloads the files larp cannot ship, from the official sources only, checks their signatures and puts them in `bin\` (about 410 MB):
    - NVIDIA **DLSS 310.9.16** (`nvngx_dlss.dll`, `nvngx_dlssd.dll` for Ray Reconstruction, `nvngx_dlssg.dll`) from github.com/NVIDIA/DLSS;
    - NVIDIA **Streamline 2.14.16** (`sl.interposer`, `sl.common`, `sl.dlss_g`, `sl.reflex`, `sl.pcl`) from github.com/NVIDIA-RTX/Streamline. **Streamline is required**: this build's frame generation is paced by Streamline (larp's own pacer is uneven on a busy card);
@@ -151,7 +164,7 @@ developer or publisher.
 
 | Launcher | Settings |
 |---|---|
-| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (every value is in [the table above](#the-tuned-settings-f10-menu)) to `data\<title>\settings-tuned.ini`. Also sets Streamline, depth of field off, sharper textures, even frame pacing, light trigger presses in vehicles. |
+| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (every value is in [the table above](#the-tuned-settings-f10-menu)) to `data\<title>\settings-tuned.ini`. Also sets Streamline, depth of field and heat haze off, sharper textures, even frame pacing, light trigger presses in vehicles. |
 | **`Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat`** | LarpCity's own defaults, kept in `data\<title>\settings-larpcity.ini`; only Streamline pacing is set. |
 
 Both use the same saves. Delete `settings-tuned.ini` to start from the profile again.
@@ -165,6 +178,7 @@ In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30 i
 - **Ray Reconstruction** with the guides of the bandaid / larp-rr fork (rickestrickster; DropItLikeItsHot's work): G-buffer decode, GPU camera, reflection hit distance and motion, colour before transparency; the game's own reflection denoisers stay on. `LARP_RR_IMPL=ours` switches back to LarpCity's.
 - LarpCity `main` past v1.3.1: faster ray-traced shaders, the RTX 50 sun shadow pass, geometry kept in video memory on 14 GB+ cards, shader translator speedups, the Streamline black bars fix.
 - **Ray-traced sun shadows (zeldapkmn/larp-RT):** leaves cast leaf-shaped shadows instead of solid blocks, and road markings and tire marks no longer shadow the road under them. Applies above the game's own (low) setting.
+- **Heat haze off** (`LARP_HEAT_HAZE=0`, ported from VODKA v0.5.5): sharper distance in hot weather.
 - **Even frame pacing** (`LARP_EVEN_PACING=1`) and the **performance advisor** (`8-Perf-Advisor.bat`).
 - Picture fixes: depth of field off, native/DLAA smearing fix (#1663), reflection squares fix (#4059), shadow and grass fixes (#4426, #3854), GI-ultra reflections (#5225), faster RT shadow passes (#3765), merged LarpCity fixes.
 - Upscaler as a percentage, applied only on Enter / A; the new F10 menu by default; clearer F10 help; yoke and throttle quadrant flight (`flight.example.ini` > `Larp\flight.ini`).

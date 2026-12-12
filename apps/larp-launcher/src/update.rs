@@ -1,0 +1,272 @@
+//! Signed updates from the fork's GitHub releases, off unless the player turns them on.
+//!
+//! A release carries the UPDATE zip, `SHA256SUMS.txt` and `SHA256SUMS.txt.sig`: the release
+//! workflow signs the sums with the fork's Ed25519 key (a GitHub Actions secret) and this
+//! launcher holds the public key ([`PUBLIC_KEY`]). An update is installed only when the
+//! signature checks and the zip's SHA-256 is the one the signed sums name: a changed file,
+//! a changed sums file or a release made without the key is refused. Only files under the
+//! zip's `Larp/` folder are written, never the data, cache, logs or `game-dir.txt`, and the
+//! files replaced are kept in `backups\<version>\` first.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use ed25519_dalek::{Signature, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+pub const REPO: &str = "Amelo32/larp";
+/// The fork's update signing key (Ed25519, public half).
+pub const PUBLIC_KEY: &str = "d4cbf04c6725ce790cbaa67ccb6ca13cbca01d8e7ace0bf10472bab356b56510";
+
+#[derive(Clone, Debug)]
+pub struct Release {
+    pub tag: String,
+    pub zip_name: String,
+    pub zip_url: String,
+    pub sums_url: String,
+    pub sig_url: Option<String>,
+    pub notes: String,
+}
+
+/// The installed version: `VERSION.txt` beside the launcher (the package writes it).
+pub fn installed(root: &Path) -> String {
+    std::fs::read_to_string(root.join("VERSION.txt"))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(600)))
+        .https_only(true)
+        .build()
+        .into()
+}
+
+fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let mut resp = agent()
+        .get(url)
+        .header("User-Agent", "LarpLauncher")
+        .header(
+            "Accept",
+            "application/vnd.github+json, application/octet-stream",
+        )
+        .call()
+        .map_err(|e| format!("{url}: {e}"))?;
+    let mut out = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{url}: {e}"))?;
+    Ok(out)
+}
+
+/// The latest release of the fork.
+pub fn latest() -> Result<Release, String> {
+    let body = get(
+        &format!("https://api.github.com/repos/{REPO}/releases/latest"),
+        4 << 20,
+    )?;
+    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let tag = v["tag_name"]
+        .as_str()
+        .ok_or("no tag in the release")?
+        .to_owned();
+    let assets = v["assets"].as_array().ok_or("no assets")?;
+    let find = |pred: &dyn Fn(&str) -> bool| {
+        assets.iter().find_map(|a| {
+            let name = a["name"].as_str()?;
+            if pred(name) {
+                Some((
+                    name.to_owned(),
+                    a["browser_download_url"].as_str()?.to_owned(),
+                ))
+            } else {
+                None
+            }
+        })
+    };
+    let (zip_name, zip_url) =
+        find(&|n| n.ends_with("-UPDATE.zip")).ok_or("the release has no UPDATE zip")?;
+    let (_, sums_url) =
+        find(&|n| n == "SHA256SUMS.txt").ok_or("the release has no SHA256SUMS.txt")?;
+    let sig_url = find(&|n| n == "SHA256SUMS.txt.sig").map(|(_, u)| u);
+    let notes = v["body"]
+        .as_str()
+        .unwrap_or("")
+        .lines()
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Release {
+        tag,
+        zip_name,
+        zip_url,
+        sums_url,
+        sig_url,
+        notes,
+    })
+}
+
+/// Whether `tag` (fork-v1.3.0) is newer than `have` (v1.2.0 / fork-v1.2.0 / empty).
+pub fn newer(tag: &str, have: &str) -> bool {
+    let parse = |s: &str| -> Vec<u32> {
+        s.trim_start_matches("fork-")
+            .trim_start_matches('v')
+            .split(['.', '-'])
+            .map_while(|p| p.parse().ok())
+            .collect()
+    };
+    let (a, b) = (parse(tag), parse(have));
+    !a.is_empty() && (b.is_empty() || a > b)
+}
+
+/// Checks `sums` against its signature with the fork's key.
+pub fn verify_signature(sums: &[u8], sig_hex: &str) -> Result<(), String> {
+    let key = crate::util::hex_bytes::<32>(PUBLIC_KEY).ok_or("bad built-in key")?;
+    let key = VerifyingKey::from_bytes(&key).map_err(|e| e.to_string())?;
+    let sig =
+        crate::util::hex_bytes::<64>(sig_hex).ok_or("the signature file is not a signature")?;
+    key.verify_strict(sums, &Signature::from_bytes(&sig))
+        .map_err(|_| "the signature does not match: update refused".to_owned())
+}
+
+/// The SHA-256 the signed sums give for `name`.
+pub fn sum_for(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let mut parts = l.split_whitespace();
+        let (hash, file) = (parts.next()?, parts.next()?);
+        (file == name).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Downloads, verifies and installs `rel` into `root`. `progress` gets status lines.
+pub fn install(root: &Path, rel: &Release, progress: &dyn Fn(String)) -> Result<String, String> {
+    if crate::util::process_running("larp.exe") {
+        return Err("close the game first".into());
+    }
+    let sig_url = rel
+        .sig_url
+        .as_ref()
+        .ok_or("this release is not signed: update refused")?;
+    progress("Downloading the signed checksums…".into());
+    let sums = get(&rel.sums_url, 1 << 20)?;
+    let sig = get(sig_url, 4096)?;
+    verify_signature(&sums, &String::from_utf8_lossy(&sig))?;
+    let sums_text = String::from_utf8_lossy(&sums).into_owned();
+    let want = sum_for(&sums_text, &rel.zip_name)
+        .ok_or("the signed checksums do not name the UPDATE zip")?;
+    progress(format!("Signature OK. Downloading {}…", rel.zip_name));
+    let zip = get(&rel.zip_url, 512 << 20)?;
+    let got = crate::util::hex(&Sha256::digest(&zip));
+    if got != want {
+        return Err(format!(
+            "the download's SHA-256 {got} is not the signed {want}: update refused"
+        ));
+    }
+    progress("Checksum OK. Installing…".into());
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| e.to_string())?;
+    let backup = root
+        .join("backups")
+        .join(format!("before-{}-{}", rel.tag, crate::util::stamp()));
+    let own_exe = std::env::current_exe().ok();
+    let mut written = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        // Only what lies under `Larp/`, by a name that stays inside it.
+        let Some(name) = entry.enclosed_name() else {
+            continue;
+        };
+        let Ok(rel_path) = name.strip_prefix("Larp") else {
+            continue;
+        };
+        let first = rel_path
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
+        if matches!(
+            first.as_deref(),
+            Some("data" | "cache" | "logs" | "backups" | "game-dir.txt") | None
+        ) {
+            continue;
+        }
+        let dest = root.join(rel_path);
+        if dest.is_file() {
+            let keep = backup.join(rel_path);
+            if let Some(dir) = keep.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            // The running launcher cannot be overwritten, but it can be moved aside.
+            if own_exe.as_deref().is_some_and(|own| same_file(own, &dest)) {
+                std::fs::rename(&dest, &keep).map_err(|e| format!("{}: {e}", dest.display()))?;
+            } else {
+                std::fs::copy(&dest, &keep).map_err(|e| format!("{}: {e}", dest.display()))?;
+            }
+        }
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
+        written += 1;
+    }
+    std::fs::write(
+        root.join("VERSION.txt"),
+        rel.tag.trim_start_matches("fork-"),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{} files updated to {}. The old ones are in {}. Restart the launcher.",
+        written,
+        rel.tag,
+        backup.display()
+    ))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| PathBuf::from(p));
+    canon(a) == canon(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare() {
+        assert!(newer("fork-v1.3.0", "v1.2.0"));
+        assert!(newer("fork-v1.10.0", "fork-v1.9.3"));
+        assert!(!newer("fork-v1.2.0", "v1.2.0"));
+        assert!(!newer("fork-v1.1.0", "v1.2.0"));
+        assert!(newer("fork-v1.2.0", ""));
+    }
+
+    #[test]
+    fn a_signature_by_another_key_or_of_other_bytes_is_refused() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let other = SigningKey::from_bytes(&[7; 32]);
+        let sums = b"abc  larp-fork-v9-UPDATE.zip\n";
+        let sig = crate::util::hex(&other.sign(sums).to_bytes());
+        assert!(verify_signature(sums, &sig).is_err());
+        assert!(verify_signature(sums, "zz").is_err());
+        assert_eq!(
+            sum_for("ABC  x.zip\ndef  y.zip\n", "y.zip").as_deref(),
+            Some("def")
+        );
+    }
+
+    /// A message signed with the fork's private key by `larp-sign`: the built-in public key is
+    /// its pair, and one changed byte is refused.
+    #[test]
+    fn the_forks_own_signature_checks() {
+        let msg = b"larp-launcher signature test\n";
+        let sig = "2cd9ff0753f5cb3536b650218c1099187c20857f36bbc6b58cd94f1eed6481807718c10683f70d1d6e5a4adc77d6927c657f0b6b2c0587ee1f1098da08eea509";
+        assert_eq!(verify_signature(msg, sig), Ok(()));
+        assert!(verify_signature(b"larp-launcher signature test!", sig).is_err());
+    }
+}

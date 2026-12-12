@@ -3,6 +3,8 @@ setlocal
 title LarpCity - Series X (Xbox Gamepad, TUNED profile)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
+rem Started from the scripts folder: the Larp folder is the one above.
+if not exist "%LARP_ROOT%\bin\larp.exe" if exist "%LARP_ROOT%\..\bin\larp.exe" for %%I in ("%LARP_ROOT%\..") do set "LARP_ROOT=%%~fI"
 
 if not exist "%LARP_ROOT%\game-dir.txt" (
     echo ERROR: game-dir.txt not found!
@@ -50,7 +52,7 @@ set "LARP_SETTINGS_SET=tuned"
 set "LARP_PROFILE_DIR=%LARP_ROOT%\profile"
 rem The game copies the profile only when settings-tuned.ini does not exist yet. When this fork's
 rem profile changes (a new version below), the old tuned file is kept as a backup and replaced.
-set "LARP_PROFILE_VERSION=2026-12-11"
+set "LARP_PROFILE_VERSION=2026-12-12"
 set "LARP_TUNED_DIR=%LARP_DATA_DIR%\7952987A"
 set "LARP_TUNED_INI=%LARP_TUNED_DIR%\settings-tuned.ini"
 set "LARP_OLD_PROFILE="
@@ -69,6 +71,7 @@ if defined LARP_PROFILE_UPDATED echo Tuned settings updated to the %LARP_PROFILE
 set "LARP_FG_BACKEND=streamline"
 set "LARP_TRIGGER_LIFT=0.15"
 set "LARP_DEPTH_OF_FIELD=0"
+set "LARP_HEAT_HAZE=0"
 set "LARP_QUAD_PREWARM=1"
 set "LARP_MIP_BIAS=auto-soft"
 set "LARP_EVEN_PACING=1"

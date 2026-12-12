@@ -174,15 +174,24 @@ fn translation(
 }
 
 /// The screen effects left out, read once at the first translation from
-/// `LARP_DEPTH_OF_FIELD` (`0`, `off`, `false`, `no`: depth of field left out). Only depth of
-/// field: the vignette and dark-edge strips of larpcity/larp#591 are not ported and stay off.
+/// `LARP_DEPTH_OF_FIELD` and `LARP_HEAT_HAZE` (`0`, `off`, `false`, `no`: left out). The
+/// vignette and dark-edge strips of larpcity/larp#591 are not ported and stay off. The heat
+/// haze strip is VODKA v0.5.5's: the shaders' own no-haze path is taken.
 fn postfx_asked() -> Strips {
     static ASKED: OnceLock<Strips> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        let off = std::env::var("LARP_DEPTH_OF_FIELD")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        let asked = Strips { dof: off, ..Strips::default() };
-        if asked.any() {
+        let off = |name: &str| {
+            std::env::var(name)
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        };
+        let asked = Strips { dof: off("LARP_DEPTH_OF_FIELD"), heat_haze: off("LARP_HEAT_HAZE"), ..Strips::default() };
+        if asked.heat_haze {
+            tracing::info!(
+                "screen effects: heat haze left out (LARP_HEAT_HAZE=0): the early composites and the \
+                 in-scattering passes take their own no-haze path"
+            );
+        }
+        if asked.dof {
             tracing::info!(
                 "screen effects: depth of field left out (LARP_DEPTH_OF_FIELD=0): the programs that                  work out a circle of confusion are translated with it 0"
             );
@@ -212,6 +221,10 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
     hasher.update(&rules);
     hasher.update(b"postfx strips");
     hasher.update(&[u8::from(strips.vignette), u8::from(strips.gradient), u8::from(strips.dof)]);
+    if strips.heat_haze {
+        // (only when set, so the keys of programs stripped of depth of field alone stay as they were)
+        hasher.update(b"heat haze");
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -228,7 +241,7 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
             error = %e,
             "screen effects left out: the program does not translate without them"
         ),
-        Ok(_) => tracing::info!(hash, entry = id, ?strips, "screen effects: depth of field left out of this program"),
+        Ok(_) => tracing::info!(hash, entry = id, ?strips, "screen effects: left out of this program"),
     }
 }
 
@@ -243,6 +256,10 @@ mod postfx_key_tests {
         let dof = postfx_key([7; 32], Strips { dof: true, ..none });
         assert_ne!(dof, [7; 32]);
         assert_ne!(postfx_key([8; 32], Strips { dof: true, ..none }), dof);
+        let haze = postfx_key([7; 32], Strips { heat_haze: true, ..none });
+        assert_ne!(haze, [7; 32]);
+        assert_ne!(haze, dof);
+        assert_ne!(postfx_key([7; 32], Strips { dof: true, heat_haze: true, ..none }), dof);
     }
 }
 

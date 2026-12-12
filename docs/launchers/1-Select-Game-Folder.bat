@@ -3,6 +3,8 @@ setlocal
 title Larp - Step 1: Select Game Folder
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
+rem Started from the scripts folder: the Larp folder is the one above.
+if not exist "%LARP_ROOT%\bin\larp.exe" if exist "%LARP_ROOT%\..\bin\larp.exe" for %%I in ("%LARP_ROOT%\..") do set "LARP_ROOT=%%~fI"
 
 echo ====================================================================
 echo  STEP 1: Select the folder containing game_scarlett_master.exe

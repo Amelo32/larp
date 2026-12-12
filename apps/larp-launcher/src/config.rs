@@ -1,0 +1,114 @@
+//! The launcher's own choices, kept in `data\launcher.ini` as `key = value` lines.
+
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Controls {
+    Xbox,
+    PlayStation,
+    Keyboard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Console {
+    SeriesX,
+    SeriesS,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub controls: Controls,
+    pub console: Console,
+    /// Signed updates from the fork's GitHub releases: off unless the player turns them on.
+    pub updates: bool,
+    pub last_update_check: u64,
+    /// The player says the NVIDIA App settings are made (they cannot be checked from here).
+    pub nvidia_app_done: bool,
+    /// Keep the window on top while the game runs (the performance panel).
+    pub on_top_while_playing: bool,
+    /// After each session, move the render size one step toward the target load by itself.
+    pub auto_adjust: bool,
+    /// The render size corrected from play: the tuned one from then on.
+    pub tuned_upscale: Option<u32>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            controls: Controls::Xbox,
+            console: Console::SeriesX,
+            updates: false,
+            last_update_check: 0,
+            nvidia_app_done: false,
+            on_top_while_playing: false,
+            auto_adjust: true,
+            tuned_upscale: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Config {
+        let mut c = Config::default();
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return c;
+        };
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            match k {
+                "controls" => {
+                    c.controls = match v {
+                        "playstation" => Controls::PlayStation,
+                        "keyboard" => Controls::Keyboard,
+                        _ => Controls::Xbox,
+                    }
+                }
+                "console" => {
+                    c.console = if v == "series-s" {
+                        Console::SeriesS
+                    } else {
+                        Console::SeriesX
+                    }
+                }
+                "updates" => c.updates = v == "on",
+                "last_update_check" => c.last_update_check = v.parse().unwrap_or(0),
+                "nvidia_app_done" => c.nvidia_app_done = v == "yes",
+                "on_top_while_playing" => c.on_top_while_playing = v == "yes",
+                "auto_adjust" => c.auto_adjust = v != "no",
+                "tuned_upscale" => c.tuned_upscale = v.trim_end_matches('%').parse().ok(),
+                _ => {}
+            }
+        }
+        c
+    }
+
+    pub fn save(&self, path: &Path) {
+        let controls = match self.controls {
+            Controls::Xbox => "xbox",
+            Controls::PlayStation => "playstation",
+            Controls::Keyboard => "keyboard",
+        };
+        let console = match self.console {
+            Console::SeriesX => "series-x",
+            Console::SeriesS => "series-s",
+        };
+        let yes = |b: bool| if b { "yes" } else { "no" };
+        let text = format!(
+            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\n",
+            if self.updates { "on" } else { "off" },
+            self.last_update_check,
+            yes(self.nvidia_app_done),
+            yes(self.on_top_while_playing),
+            yes(self.auto_adjust),
+            self.tuned_upscale
+                .map_or("none".to_owned(), |u| format!("{u}%")),
+        );
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, text);
+    }
+}
