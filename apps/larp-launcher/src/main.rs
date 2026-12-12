@@ -84,6 +84,7 @@ struct App {
     confirm_github: bool,
     ctx: Option<egui::Context>,
     confirm_discord: bool,
+    confirm_github_auto: bool,
     baseline_source: String,
     tab: Tab,
     heap: Arc<Mutex<Option<Check>>>,
@@ -132,6 +133,7 @@ impl App {
             confirm_github: false,
             ctx: Some(ctx.clone()),
             confirm_discord: false,
+            confirm_github_auto: false,
             tab: Tab::Play,
             heap: Arc::new(Mutex::new(None)),
             checks: Vec::new(),
@@ -377,6 +379,18 @@ impl App {
                 if !auto {
                     self.message = Some((true, format!("Report saved: {}", file.display())));
                 }
+                if auto
+                    && self.cfg.github_reports
+                    && self.job.is_none()
+                    && report::gh_status().is_ok()
+                {
+                    let (f, t) = (file.clone(), r.title.clone());
+                    if let Some(ctx) = self.ctx.clone() {
+                        self.job = Some(Job::spawn(&ctx, "Report to GitHub", move |_| {
+                            report::send_github(&f, &t)
+                        }));
+                    }
+                }
                 if auto && self.cfg.discord_reports && self.job.is_none() {
                     let (hook, f, rr) = (
                         self.baseline.report_webhook.clone(),
@@ -420,7 +434,7 @@ impl App {
             let gh = report::gh_status();
             ui.horizontal(|ui| {
                 let can = gh.is_ok() && self.last_report.is_some() && self.job.is_none();
-                if ui.add_enabled(can, egui::Button::new("Send the last report to GitHub…")).clicked() {
+                if ui.add_enabled(can, egui::Button::new("Send the last report to GitHub now…")).clicked() {
                     self.confirm_github = true;
                 }
                 ui.label(RichText::new(match &gh {
@@ -428,6 +442,18 @@ impl App {
                     Err(e) => format!("{e} (cli.github.com)"),
                 }).weak().small());
             });
+            let mut gh_auto = self.cfg.github_reports;
+            if ui
+                .add_enabled(gh.is_ok() || gh_auto, egui::Checkbox::new(&mut gh_auto, "Send each session's report to GitHub automatically (your issue for this PC)"))
+                .changed()
+            {
+                if gh_auto {
+                    self.confirm_github_auto = true;
+                } else {
+                    self.cfg.github_reports = false;
+                    self.cfg.save(&self.paths.config_file());
+                }
+            }
             let hook_set = !self.baseline.report_webhook.is_empty();
             let mut on = self.cfg.discord_reports;
             let resp = ui.add_enabled(hook_set, egui::Checkbox::new(&mut on, "Send each session's report to the fork's Discord automatically"));
@@ -452,7 +478,7 @@ impl App {
             let modal = egui::Modal::new(egui::Id::unique("github-report")).show(ctx, |ui| {
                 ui.set_max_width(460.0);
                 ui.heading("Send the report to GitHub?");
-                ui.label(format!("The GitHub CLI opens a public issue in {} under your GitHub account, titled \"{title}\", with the report file as its text: your graphics card, processor, RAM, display size, driver, the settings and the performance numbers of the session, and the log's warnings with paths and names removed. Nothing else is sent. Anyone can read the issue; you can close or delete it on GitHub.", update::REPO));
+                ui.label(format!("The GitHub CLI adds the report to your public issue for this PC in {} (or opens it), under your GitHub account, titled \"{title}\", with the report file as its text: your graphics card, processor, RAM, display size, driver, the settings and the performance numbers of the session, and the log's warnings with paths and names removed. Nothing else is sent. Anyone can read the issue; you can close or delete it on GitHub.", update::REPO));
                 ui.horizontal(|ui| {
                     let send = ui.button("Send").clicked();
                     let cancel = ui.button("Cancel").clicked();
@@ -469,6 +495,24 @@ impl App {
                         }));
                     }
                 }
+            }
+        }
+        if self.confirm_github_auto {
+            let modal = egui::Modal::new(egui::Id::unique("github-auto")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.heading("Send reports to GitHub automatically?");
+                ui.label(format!("After each session of two minutes or more, the launcher uses the GitHub CLI to post that session's report to {} under your GitHub account: the first one opens an issue for this PC, the later ones are added to it as comments. A report holds your graphics card, processor, RAM, display size, driver, the settings and the performance numbers, and the log's warnings with paths and names removed; nothing else. Issues are public: anyone can read them, and you can close or delete them on GitHub. The reports are used to tune the automatic settings for every kind of PC. Turn this off here at any time.", update::REPO));
+                ui.horizontal(|ui| {
+                    let yes = ui.button("Send them").clicked();
+                    let no = ui.button("Keep off").clicked();
+                    if yes { Some(true) } else if no { Some(false) } else { None }
+                })
+                .inner
+            });
+            if let Some(yes) = modal.inner {
+                self.confirm_github_auto = false;
+                self.cfg.github_reports = yes;
+                self.cfg.save(&self.paths.config_file());
             }
         }
         if self.confirm_discord {

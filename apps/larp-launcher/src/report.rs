@@ -403,13 +403,17 @@ pub fn build(path: &Path, hw: &Hardware, base: &Baseline, launcher_version: &str
     out += "\nData (for the tuning model)\n";
     out += &serde_json::to_string(&data).unwrap_or_default();
     out += "\n";
+    // One issue per PC (the title has no session in it): later sessions go in as comments.
     let title = format!(
-        "[perf-report] {} {}GB · {}x{} · {:.0} min",
+        "[perf-report] {} {}GB · {} · {}x{}",
         hw.gpu.replace("NVIDIA GeForce ", ""),
         (hw.vram_mb as f64 / 1024.0).round(),
+        hw.cpu
+            .replace(" Processor", "")
+            .replace("AMD ", "")
+            .replace("Intel(R) Core(TM) ", ""),
         hw.display.0,
-        hw.display.1,
-        minutes
+        hw.display.1
     );
     Report {
         title,
@@ -463,31 +467,73 @@ pub fn gh_status() -> Result<String, String> {
 pub fn send_github(file: &Path, title: &str) -> Result<String, String> {
     let gh = std::path::Path::new("gh");
     let file_s = file.display().to_string();
-    let (ok, text) = crate::util::run_hidden(
+    // The player's own open issue for this PC, if there is one: the report goes in as a comment.
+    let search = format!("in:title \"{title}\"");
+    let (_, found) = crate::util::run_hidden(
         gh,
         &[
             "issue",
-            "create",
+            "list",
             "--repo",
             crate::update::REPO,
-            "--title",
-            title,
-            "--body-file",
-            &file_s,
+            "--author",
+            "@me",
+            "--state",
+            "open",
+            "--search",
+            &search,
+            "--json",
+            "number,title",
+            "--jq",
+            ".[] | \"\\(.number)\t\\(.title)\"",
         ],
     )
     .map_err(|e| format!("gh: {e}"))?;
-    if ok {
-        Ok(format!(
-            "issue opened: {}",
-            text.lines()
-                .rev()
-                .find(|l| l.starts_with("https://"))
-                .unwrap_or(text.trim())
-        ))
-    } else {
-        Err(text.trim().lines().last().unwrap_or("gh failed").to_owned())
+    let existing = found.lines().find_map(|l| {
+        let (n, t) = l.split_once('\t')?;
+        (t.trim() == title).then(|| n.trim().to_owned())
+    });
+    let (ok, text) = match &existing {
+        Some(n) => crate::util::run_hidden(
+            gh,
+            &[
+                "issue",
+                "comment",
+                n,
+                "--repo",
+                crate::update::REPO,
+                "--body-file",
+                &file_s,
+            ],
+        ),
+        None => crate::util::run_hidden(
+            gh,
+            &[
+                "issue",
+                "create",
+                "--repo",
+                crate::update::REPO,
+                "--title",
+                title,
+                "--body-file",
+                &file_s,
+            ],
+        ),
     }
+    .map_err(|e| format!("gh: {e}"))?;
+    if !ok {
+        return Err(text.trim().lines().last().unwrap_or("gh failed").to_owned());
+    }
+    let url = text
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("https://"))
+        .unwrap_or(text.trim())
+        .to_owned();
+    Ok(match existing {
+        Some(n) => format!("added to your issue #{n}: {url}"),
+        None => format!("issue opened: {url}"),
+    })
 }
 
 /// Posts the report to the fork's Discord webhook: a short summary and the report as a file.
