@@ -62,8 +62,12 @@ jobs:
             $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
             & (Join-Path $target 'release/larp-sign.exe') dist/SHA256SUMS.txt
             if ($LASTEXITCODE -ne 0) { throw 'signing failed' }
+          } elseif ('${{ github.ref_type }}' -eq 'tag') {
+            # Since v1.4.2 every release is signed: a tag build without the key stops here instead
+            # of publishing a release the launcher would refuse.
+            throw 'FORK_SIGNING_KEY is not set: a release must be signed. Add the secret, then push the tag again.'
           } else {
-            Write-Host 'FORK_SIGNING_KEY is not set: this release is not signed, and the launcher will not install it as an update.'
+            Write-Host 'FORK_SIGNING_KEY is not set: this test build is not signed.'
           }
 
       - name: Keep the zips as an artifact

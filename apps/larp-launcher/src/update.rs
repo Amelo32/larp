@@ -115,7 +115,9 @@ pub fn fetch_baseline() -> Result<String, String> {
     let base =
         format!("https://raw.githubusercontent.com/{REPO}/local-131/docs/tuning/baseline.ini");
     let text = get(&base, 1 << 20)?;
-    let sig = get(&format!("{base}.sig"), 4096)?;
+    let sig = get(&format!("{base}.sig"), 4096).map_err(|_| {
+        "the baseline on GitHub has no signature (baseline.ini.sig): not used. It is signed by the fork's workflow; a missing signature means that signing was turned off or removed".to_owned()
+    })?;
     verify_signature(&text, &String::from_utf8_lossy(&sig))
         .map_err(|_| "the baseline's signature does not match: not used".to_owned())?;
     String::from_utf8(text).map_err(|_| "the baseline is not text".to_owned())
@@ -161,7 +163,7 @@ pub fn install(root: &Path, rel: &Release, progress: &dyn Fn(String)) -> Result<
     let sig_url = rel
         .sig_url
         .as_ref()
-        .ok_or("this release is not signed: update refused")?;
+        .ok_or("this release is not signed (the fork's workflow signs every release since v1.4.2): update refused")?;
     progress("Downloading the signed checksums…".into());
     let sums = get(&rel.sums_url, 1 << 20)?;
     let sig = get(sig_url, 4096)?;
@@ -240,6 +242,7 @@ pub fn install_zip(root: &Path, path: &Path, progress: &dyn Fn(String)) -> Resul
     }
     progress(match check {
         ZipCheck::Signed => "Checksum matches the release's signed checksums. Installing…".to_owned(),
+        ZipCheck::Listed if newer(&tag, "fork-v1.4.1") => format!("WARNING: release {tag} is not signed, though the fork's workflow signs every release since v1.4.2 (signing was turned off or removed, or the release was not made by that workflow). The checksum matches its published list. Installing because you chose this file…"),
         ZipCheck::Listed => "Checksum matches the release's published checksums (that release is not signed). Installing…".to_owned(),
     });
     extract(root, zip, &tag)

@@ -1458,9 +1458,13 @@ impl App {
                         ui.label(RichText::new(&rel.notes).weak());
                         if rel.sig_url.is_none() {
                             ui.colored_label(
-                                ORANGE,
-                                "This release is not signed, so the launcher will not install it.",
+                                RED,
+                                RichText::new(
+                                    "⚠ This release is not signed: automatic update refused.",
+                                )
+                                .strong(),
                             );
+                            ui.label(RichText::new("Since v1.4.2 every release is signed by the fork's GitHub workflow. A release without a signature means that signing was turned off or removed, or the release was not made by that workflow. Do not install it unless the fork's page says why; to install it anyway, download the UPDATE zip from the releases page yourself and use \"Install an update zip…\" (it checks the zip against the release's checksums only).").weak());
                         } else if ui
                             .add_enabled(
                                 self.job.is_none() && !self.game_running,
