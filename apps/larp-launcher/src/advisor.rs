@@ -440,7 +440,9 @@ const QUALITY: [&str; 4] = ["low", "medium", "high", "ultra"];
 fn ladder(key: &str) -> Option<(&'static [&'static str], &'static str)> {
     Some(match key {
         "upscaler_mode" => (
-            &["50%", "55%", "59%", "63%", "67%", "71%", "77%"],
+            &[
+                "50%", "55%", "58%", "61%", "63%", "65%", "67%", "71%", "77%",
+            ],
             "Upscaler mode",
         ),
         "frame_generation" => (&["off", "2x", "3x", "4x"], "Frame generation"),

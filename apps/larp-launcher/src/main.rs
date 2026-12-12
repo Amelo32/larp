@@ -111,7 +111,7 @@ impl App {
         let paths = paths::Paths::find();
         let cfg = Config::load(&paths.config_file());
         let hw = hw::detect();
-        let plan = tune::plan(&hw);
+        let plan = tune::plan(&hw, cfg.tuned_upscale);
         let mut app = App {
             paths,
             cfg,
@@ -175,8 +175,12 @@ impl App {
                 &heap,
                 self.cfg.nvidia_app_done,
             );
+            let was_running = self.game_running;
             self.game_running = util::process_running("larp.exe");
             self.checks_at = Instant::now();
+            if was_running && !self.game_running && self.child.is_none() {
+                self.after_session();
+            }
         }
         if self.settings_at.elapsed() > Duration::from_secs(3) {
             self.settings_text =
@@ -201,6 +205,8 @@ impl App {
                 format!("The game ended ({status}). Log: {log}"),
             ));
             self.child = None;
+            self.game_running = false;
+            self.after_session();
         }
         if let Some(job) = &self.job
             && let Some(r) = job.finished()
@@ -212,6 +218,50 @@ impl App {
             self.job = None;
             self.checks_at = long_ago();
             self.settings_at = long_ago();
+        }
+    }
+
+    /// The render size correction from the last city play, if that play was at the render size
+    /// set now (so a correction is made once, not again from the same session).
+    fn suggestion(&self) -> Option<(u32, String)> {
+        let pct = |v: &str| v.trim().trim_end_matches('%').parse::<u32>().ok();
+        let now = tune::read_value(&self.settings_text, "upscaler_mode").and_then(|v| pct(&v))?;
+        let played = self.tail.setting("upscaler_mode").and_then(pct)?;
+        if now != played {
+            return None;
+        }
+        tune::refine(Some(now), &self.tail.city())
+    }
+
+    /// Sets the render size from play: in settings.ini, and as the tuned value.
+    fn set_upscale(&mut self, pct: u32, why: &str) -> Result<String, String> {
+        tune::apply(&self.paths, &[("upscaler_mode".into(), format!("{pct}%"))])?;
+        self.cfg.tuned_upscale = Some(pct);
+        self.cfg.save(&self.paths.config_file());
+        self.plan = tune::plan(&self.hw, self.cfg.tuned_upscale);
+        self.settings_text = std::fs::read_to_string(self.paths.settings_ini()).unwrap_or_default();
+        Ok(format!(
+            "Render size set to {pct}% ({why}); Graphics shows it as the tuned value."
+        ))
+    }
+
+    /// When the game ends: read the rest of its log and, with automatic adjustment on, move the
+    /// render size one step toward the target load.
+    fn after_session(&mut self) {
+        for _ in 0..8 {
+            self.tail.poll(&self.paths.logs());
+        }
+        self.report = Some(advisor::judge(&self.tail));
+        self.settings_text = std::fs::read_to_string(self.paths.settings_ini()).unwrap_or_default();
+        if !self.cfg.auto_adjust {
+            return;
+        }
+        if let Some((pct, why)) = self.suggestion() {
+            let r = self.set_upscale(pct, &why);
+            self.message = Some(match r {
+                Ok(s) => (true, format!("Adjusted automatically: {s}")),
+                Err(e) => (false, format!("Automatic adjustment not made: {e}")),
+            });
         }
     }
 
@@ -524,10 +574,29 @@ impl App {
         for n in &self.plan.notes {
             ui.colored_label(ORANGE, n);
         }
-        // The correction from the last city play.
-        let current_up = tune::read_value(&self.settings_text, "upscaler_mode")
-            .and_then(|v| v.trim_end_matches('%').parse::<u32>().ok());
-        if let Some((pct, why)) = tune::refine(current_up, &self.tail.city()) {
+        if self.plan.adjusted {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!(
+                    "Render size {}% was adjusted from your play (the estimate for this PC is {}%).",
+                    self.plan.upscale, self.plan.estimate
+                )).weak());
+                if ui.small_button("Use the estimate").clicked() {
+                    self.cfg.tuned_upscale = None;
+                    self.cfg.save(&self.paths.config_file());
+                    self.plan = tune::plan(&self.hw, None);
+                }
+            });
+        }
+        let mut auto = self.cfg.auto_adjust;
+        if ui
+            .checkbox(&mut auto, format!("Adjust the render size by itself after each session (one step at a time, toward about {:.0}% GPU busy in the city)", tune::TARGET_BUSY))
+            .changed()
+        {
+            self.cfg.auto_adjust = auto;
+            self.cfg.save(&self.paths.config_file());
+        }
+        // The correction from the last city play, when it is not made automatically.
+        if let Some((pct, why)) = self.suggestion() {
             ui.add_space(6.0);
             ui.group(|ui| {
                 ui.label(RichText::new("From your last play").strong());
@@ -539,16 +608,11 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.message = Some(
-                        match tune::apply(
-                            &self.paths,
-                            &[("upscaler_mode".into(), format!("{pct}%"))],
-                        ) {
-                            Ok(s) => (true, s),
-                            Err(e) => (false, e),
-                        },
-                    );
-                    self.settings_at = long_ago();
+                    let r = self.set_upscale(pct, &why);
+                    self.message = Some(match r {
+                        Ok(s) => (true, s),
+                        Err(e) => (false, e),
+                    });
                 }
             });
         }
@@ -961,7 +1025,7 @@ fn report() {
     ) {
         println!("check     {:?}  {}: {}", c.state, c.name, c.detail);
     }
-    let plan = tune::plan(&hw);
+    let plan = tune::plan(&hw, cfg.tuned_upscale);
     println!(
         "tuning    speed {:.2} of an RTX 5080, {}x{}, render {}%",
         plan.score, plan.resolution.0, plan.resolution.1, plan.upscale
@@ -1000,7 +1064,13 @@ fn report() {
         .and_then(|v| v.trim_end_matches('%').parse::<u32>().ok());
     println!(
         "refine    {:?} (city {:?})",
-        tune::refine(up, &tail.city()),
+        tune::refine(
+            up.filter(|u| Some(*u)
+                == tail
+                    .setting("upscaler_mode")
+                    .and_then(|v| v.trim_end_matches('%').parse().ok())),
+            &tail.city()
+        ),
         tail.city()
     );
     println!(

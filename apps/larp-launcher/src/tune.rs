@@ -1,21 +1,44 @@
 //! Settings tuned to this PC: a steady 30 fps (the frame-rate cap) with the clearest picture
 //! the card allows, and the edits to `settings.ini` that apply them.
 //!
-//! The model starts from a measured point: an RTX 5080 at 3440x1440 holds 30 fps in the city
-//! at about 85% GPU busy with the upscaler at 67%, ray-traced sun shadows medium, reflections
-//! and lighting high (the fork's tuned profile). A card's GPU time is taken as proportional to
-//! the pixels it renders, scaled by its speed against that card ([`gpu_score`]); the render size
-//! is the part the frame-rate target leaves, and what is left over or missing moves the
-//! ray-traced shadows, reflections and lighting first. Video memory picks the texture
-//! settings, the card's family the upscaler, Ray Reconstruction and frame generation.
-//! [`refine`] then corrects the render size from the player's own last session.
+//! The model starts from a measured point: an RTX 5080 at 3440x1440 in the city, with the
+//! upscaler at 67%, ray-traced sun shadows medium, reflections and lighting high, was 89% busy
+//! and dropped below 30 fps. About three quarters of the frame scales with the render size and
+//! the rest with the output; a card's time scales with its speed against that card
+//! ([`gpu_score`]). The render size is the largest that keeps the city at [`TARGET_BUSY`], a
+//! conservative load that leaves the heaviest streets room for a steady 30, and what is left
+//! over or missing moves the ray-traced shadows, reflections and lighting first. Video memory
+//! picks the texture settings, the card's family the upscaler, Ray Reconstruction and frame
+//! generation. [`refine`] then corrects the render size from the player's own city play, and
+//! the correction becomes the tuned value ([`plan`]'s `adjusted`).
 
 use crate::advisor::CityVerdict;
 use crate::hw::{Hardware, Vendor};
 
-/// Render megapixels the reference card renders at its target load (3440x1440 at 67%).
-const REFERENCE_RENDER_MP: f64 = 3440.0 * 1440.0 * 0.67 * 0.67 / 1e6;
-pub const LADDER: [u32; 7] = [50, 55, 59, 63, 67, 71, 77];
+/// The measured point: an RTX 5080, 3440x1440 output, 67% render size, 89% busy in the city.
+const REF_OUT_MP: f64 = 3440.0 * 1440.0 / 1e6;
+const REF_PCT: f64 = 0.67;
+const REF_BUSY: f64 = 89.0;
+/// The share of the frame that scales with the render size (the rest with the output).
+const RENDER_SHARE: f64 = 0.75;
+/// The GPU load the tuning aims for in the city: conservative, so the heaviest streets keep a
+/// steady 30 fps.
+pub const TARGET_BUSY: f64 = 78.0;
+pub const LADDER: [u32; 9] = [50, 55, 58, 61, 63, 65, 67, 71, 77];
+
+/// The render size (percent) at which a card of `speed` (against the reference, frame
+/// generation's cost in) is `target` busy at an output of `out_mp`; `quality` above 1 is
+/// cheaper quality settings, below 1 dearer.
+fn pct_for(speed: f64, out_mp: f64, quality: f64, target: f64) -> f64 {
+    let r = out_mp / REF_OUT_MP;
+    let need = target * speed * quality / REF_BUSY;
+    let x = (need - (1.0 - RENDER_SHARE) * r) / (RENDER_SHARE * r);
+    if x <= 0.0 {
+        0.0
+    } else {
+        REF_PCT * x.sqrt() * 100.0
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Line {
@@ -27,6 +50,10 @@ pub struct Line {
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub lines: Vec<Line>,
+    /// The render size the model gives for this PC, before any correction from play.
+    pub estimate: u32,
+    /// Whether the tuned render size is a correction from play.
+    pub adjusted: bool,
     pub notes: Vec<String>,
     /// The GPU speed used, against an RTX 5080 (1.0).
     pub score: f64,
@@ -143,7 +170,9 @@ fn step_down(pct: f64) -> u32 {
         .unwrap_or(LADDER[0])
 }
 
-pub fn plan(hw: &Hardware) -> Plan {
+/// The settings for this PC. `adjusted` is a render size corrected from the player's own play,
+/// which then is the tuned one.
+pub fn plan(hw: &Hardware, adjusted: Option<u32>) -> Plan {
     let mut p = Plan::default();
     let mut add = |key: &'static str, value: &str, why: &str| {
         p.lines.push(Line {
@@ -173,21 +202,26 @@ pub fn plan(hw: &Hardware) -> Plan {
         Some(4) => 0.97,
         _ => 0.95,
     };
-    // The render megapixels this card holds at the target load, with the tuned quality.
-    let budget = REFERENCE_RENDER_MP * score * fg_cost;
-    let raw = (budget / out_mp).sqrt() * 100.0;
-    // Quality from the room: spend surplus on shadows, cover a shortfall with them.
-    let (rt, refl, light, ssro, dsss, quality_gain) = if raw >= 77.0 {
+    let speed = score * fg_cost;
+    // The render size at the target load with the tuned quality; the room it leaves (or the
+    // shortfall) sets the shadows, reflections and lighting, and the size is worked out again
+    // with them.
+    let raw = pct_for(speed, out_mp, 1.0, TARGET_BUSY);
+    let (rt, refl, light, ssro, dsss, quality) = if raw >= 77.0 {
         ("high", "high", "high", "4", "1", 0.90)
-    } else if raw >= 62.0 {
+    } else if raw >= 58.0 {
         ("medium", "high", "high", "4", "1", 1.0)
-    } else if raw >= 52.0 {
+    } else if raw >= 50.0 {
         ("medium", "medium", "medium", "4", "1", 1.15)
     } else {
         ("default", "medium", "medium", "2", "0", 1.30)
     };
-    let pct = ((budget * quality_gain / out_mp).sqrt() * 100.0).clamp(50.0, 77.0);
-    let upscale = step_down(pct);
+    let estimate = step_down(pct_for(speed, out_mp, quality, TARGET_BUSY).clamp(50.0, 77.0));
+    let upscale = adjusted
+        .filter(|a| (33..=100).contains(a))
+        .unwrap_or(estimate);
+    p.estimate = estimate;
+    p.adjusted = adjusted.is_some_and(|a| a != estimate);
     p.score = score;
     p.resolution = res;
     p.upscale = upscale;
@@ -261,10 +295,16 @@ pub fn plan(hw: &Hardware) -> Plan {
     add(
         "upscaler_mode",
         &format!("{upscale}%"),
-        &format!(
-            "render size: the most this card holds at a steady 30 fps at {}x{} (estimate; the Performance tab refines it from your play)",
-            res.0, res.1
-        ),
+        &if p.adjusted {
+            format!(
+                "render size adjusted from your play (the estimate for this PC was {estimate}%), for about {TARGET_BUSY:.0}% GPU busy in the city"
+            )
+        } else {
+            format!(
+                "render size: the most this card holds at about {TARGET_BUSY:.0}% GPU busy in the city at {}x{} (an estimate; corrected after you play)",
+                res.0, res.1
+            )
+        },
     );
     add(
         "upscaler_sharpening",
@@ -375,25 +415,26 @@ pub fn plan(hw: &Hardware) -> Plan {
     p
 }
 
-/// A correction of the render size from the player's last city play with these settings.
+/// A correction of the render size from the player's last city play with these settings: one
+/// toward [`TARGET_BUSY`] when the card was over 84% busy or dropped frames, or under 70% busy.
 pub fn refine(current_upscale: Option<u32>, city: &CityVerdict) -> Option<(u32, String)> {
     let cur = current_upscale?;
-    let target = 86.0;
     let gpu = city.gpu?;
     if city.secs < 40.0 {
         return None;
     }
-    // ~75% of the frame scales with render pixels.
-    let scale = |pct: u32| f64::from(pct) / f64::from(cur);
-    let est = |pct: u32| gpu * (0.25 + 0.75 * scale(pct).powi(2));
-    let i = LADDER.iter().position(|&s| s == cur)?;
-    if gpu > 91.0 || !city.holds {
-        let down = LADDER[..i]
+    // ~75% of the frame scales with the render pixels.
+    let est = |pct: u32| {
+        gpu * ((1.0 - RENDER_SHARE) + RENDER_SHARE * (f64::from(pct) / f64::from(cur)).powi(2))
+    };
+    if gpu > 84.0 || !city.holds {
+        let below: Vec<u32> = LADDER.iter().copied().filter(|&s| s < cur).collect();
+        let down = below
             .iter()
             .rev()
             .copied()
-            .find(|&s| est(s) <= target + 2.0)
-            .or_else(|| i.checked_sub(1).map(|j| LADDER[j]))?;
+            .find(|&s| est(s) <= TARGET_BUSY + 2.0)
+            .or_else(|| below.first().copied())?;
         Some((
             down,
             format!(
@@ -406,11 +447,12 @@ pub fn refine(current_upscale: Option<u32>, city: &CityVerdict) -> Option<(u32, 
                 est(down)
             ),
         ))
-    } else if gpu < 80.0 && city.holds {
-        let up = LADDER[i + 1..]
+    } else if gpu < 70.0 && city.holds {
+        let up = LADDER
             .iter()
             .copied()
-            .take_while(|&s| est(s) <= target)
+            .filter(|&s| s > cur)
+            .take_while(|&s| est(s) <= TARGET_BUSY)
             .last()?;
         Some((
             up,
@@ -512,36 +554,32 @@ mod tests {
 
     #[test]
     fn the_reference_pc_gets_the_tuned_profile() {
-        let p = plan(&hw(
-            "NVIDIA GeForce RTX 5080",
-            Vendor::Nvidia,
-            16,
-            (3440, 1440),
-        ));
+        let rtx5080 = hw("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 16, (3440, 1440));
+        let p = plan(&rtx5080, None);
         assert_eq!(value(&p, "resolution"), "3440x1440");
-        assert_eq!(value(&p, "upscaler_mode"), "67%");
+        assert_eq!(value(&p, "upscaler_mode"), "61%");
         assert_eq!(value(&p, "rt_directional_shadows"), "medium");
         assert_eq!(value(&p, "frame_generation"), "3x");
         assert_eq!(value(&p, "texture_distance_all"), "4");
+        // A correction from play is the tuned value.
+        let adjusted = plan(&rtx5080, Some(58));
+        assert_eq!(value(&adjusted, "upscaler_mode"), "58%");
+        assert!(adjusted.adjusted && adjusted.estimate == 61);
     }
 
     #[test]
     fn faster_cards_get_more_and_slower_ones_less() {
-        let fast = plan(&hw(
-            "NVIDIA GeForce RTX 4090",
-            Vendor::Nvidia,
-            24,
-            (2560, 1440),
-        ));
+        let fast = plan(
+            &hw("NVIDIA GeForce RTX 4090", Vendor::Nvidia, 24, (2560, 1440)),
+            None,
+        );
         assert_eq!(value(&fast, "upscaler_mode"), "77%");
         assert_eq!(value(&fast, "rt_directional_shadows"), "high");
         assert_eq!(value(&fast, "frame_generation"), "2x");
-        let slow = plan(&hw(
-            "NVIDIA GeForce RTX 3060",
-            Vendor::Nvidia,
-            12,
-            (1920, 1080),
-        ));
+        let slow = plan(
+            &hw("NVIDIA GeForce RTX 3060", Vendor::Nvidia, 12, (1920, 1080)),
+            None,
+        );
         assert_eq!(value(&slow, "frame_generation"), "off");
         assert_eq!(value(&slow, "texture_distance_all"), "2");
         assert!(
@@ -549,7 +587,10 @@ mod tests {
                 .iter()
                 .any(|s| format!("{s}%") == value(&slow, "upscaler_mode"))
         );
-        let amd = plan(&hw("AMD Radeon RX 7800 XT", Vendor::Amd, 16, (2560, 1440)));
+        let amd = plan(
+            &hw("AMD Radeon RX 7800 XT", Vendor::Amd, 16, (2560, 1440)),
+            None,
+        );
         assert_eq!(value(&amd, "upscaler"), "fsr");
         assert_eq!(value(&amd, "ray_reconstruction"), "off");
     }
@@ -563,25 +604,19 @@ mod tests {
     }
 
     #[test]
-    fn refine_moves_the_render_size_toward_86_percent() {
-        let busy = CityVerdict {
+    fn refine_moves_the_render_size_toward_the_target() {
+        let city = |gpu: f64, holds: bool| CityVerdict {
             secs: 120.0,
-            gpu: Some(93.0),
-            holds: false,
+            gpu: Some(gpu),
+            holds,
         };
-        assert_eq!(refine(Some(67), &busy).map(|r| r.0), Some(63));
-        let idle = CityVerdict {
-            secs: 120.0,
-            gpu: Some(70.0),
-            holds: true,
-        };
-        assert_eq!(refine(Some(59), &idle).map(|r| r.0), Some(67));
-        let fine = CityVerdict {
-            secs: 120.0,
-            gpu: Some(85.0),
-            holds: true,
-        };
-        assert_eq!(refine(Some(67), &fine), None);
+        // The measured case: 67% was 89% busy with drops.
+        assert_eq!(refine(Some(67), &city(89.0, false)).map(|r| r.0), Some(61));
+        assert_eq!(refine(Some(67), &city(93.0, false)).map(|r| r.0), Some(58));
+        assert_eq!(refine(Some(58), &city(68.0, true)).map(|r| r.0), Some(63));
+        assert_eq!(refine(Some(61), &city(76.0, true)), None);
+        // A size not on the ladder still moves.
+        assert_eq!(refine(Some(62), &city(88.0, true)).map(|r| r.0), Some(58));
     }
 
     #[test]

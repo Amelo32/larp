@@ -27,7 +27,7 @@
 |---|---|
 | **Play** | Starts the game with the fork's settings, for a gamepad (Xbox or PlayStation buttons) or keyboard and mouse, Series X or S profile. While the game runs it shows the performance panel and can stay on top |
 | **Setup** | Checks everything and fixes it with one click: the game folder, NVIDIA DLSS, Streamline and the DirectX 12 Agility SDK (downloaded from NVIDIA's GitHub and nuget.org, signatures checked), and the NVIDIA shader heap (one Administrator prompt). The NVIDIA App step (frame generation preset B, V-Sync On) is shown as a reminder: it cannot be set from outside |
-| **Graphics** | Settings tuned to your card, video memory, processor, RAM and screen, for a steady 30 fps with the clearest picture. It starts from a measured point (an RTX 5080 at 3440x1440 holds 30 fps in the city at about 85% GPU busy at 67% render size), scales the render size by your card's speed and screen, and moves ray-traced shadows, reflections and lighting with the room left. Textures follow your video memory. Each row shows now, tuned and why, and you tick what to apply (your own changes stay unticked). After you play, it suggests a better render size from your city GPU load |
+| **Graphics** | Settings tuned to your card, video memory, processor, RAM and screen, for a steady 30 fps with the clearest picture. It starts from a measured point (an RTX 5080 at 3440x1440 in the city: 67% render size reached 89% GPU busy with drops) and aims conservatively for about 78% GPU busy in the city, which is 61% on that PC, scales the render size by your card's speed and screen, and moves ray-traced shadows, reflections and lighting with the room left. Textures follow your video memory. Each row shows now, tuned and why, and you tick what to apply (your own changes stay unticked). After each session it adjusts the render size by itself, one step at a time, from your city GPU load (the tuned value follows; you can turn this off) |
 | **Performance** | The performance advisor: live fps, worst 5%, GPU busy, video memory, longest frame and fps on screen, a 5-minute graph, and which setting to raise or lower for the scene you are in. It only reads the log: no effect on the game |
 | **Updates** | **Off by default**, with a warning when you turn it on. Once a day it looks at this fork's latest release. **Install** works only if the release's `SHA256SUMS.txt` is signed with the fork's Ed25519 key (built into the launcher) and the download matches it. Your settings, saves, cache and game folder are never touched, and the replaced files are kept in `backups\` |
 
@@ -42,7 +42,7 @@ The launcher runs at below-normal priority and repaints every 2 s at most (about
 | F10 setting | Tuned | Default | Why |
 |---|---|---|---|
 | Upscaler | **DLSS** | DLSS where ready | Needed for Ray Reconstruction and frame generation |
-| Upscaler mode | **67%** | 50% | Render size is the biggest clarity gain with Ray Reconstruction. The only setting to adjust for your card (see below) |
+| Upscaler mode | **61%** | 50% | Render size is the biggest clarity gain with Ray Reconstruction. The only setting to adjust for your card (see below) |
 | Ray Reconstruction | **on** | off | Cleaner ray-traced reflections and shadows. Needs `nvngx_dlssd.dll` |
 | Ray Reconstruction model | **F** | F | NVIDIA's default model |
 | Upscaler sharpening | **0.4** | off | Some crispness back after upscaling. Lower it (0.2 to 0.3) if you see halos on edges |
@@ -62,7 +62,7 @@ The launcher runs at below-normal priority and repaints every 2 s at most (about
 |---|---|---|---|
 | Lighting quality | **high** | medium | Richer lighting |
 | Reflection quality | **high** | low | Sharper reflections on glass and wet roads |
-| Ray-traced sun shadows | **medium** | low | Ray-traced sun shadows; medium leaves room for 67% render size. Use **high** if your card is under 80% busy in the city |
+| Ray-traced sun shadows | **medium** | low | Ray-traced sun shadows; medium leaves room for 61% render size. Use **high** if your card is under 80% busy in the city |
 | Sun screen-space shadows | **1** | 0 | A little contact shadow; higher adds cost but no visible gain over the ray-traced shadows |
 | Screen-space samples | **4** | 2 | Less noisy screen-space reflections and occlusion |
 | Texture distance, all | **4** | 1 | Sharp textures much farther away (video memory, not GPU time) |
