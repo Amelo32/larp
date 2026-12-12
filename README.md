@@ -58,6 +58,7 @@
 
 ### Updates
 
+- **Scan updates before installing (on by default):** before an update writes anything, the launcher checks every file it would change against your installed copy: programs and DLLs for new risky Windows functions (network, other processes, the registry, passwords, Defender), hidden API names and data-sending addresses; scripts for downloads, encoded code, admin rights, scheduled tasks, the registry, Defender and the firewall; and file types that run by themselves. A new HIGH finding stops the update. It is ported from the fork's source scanner, and it catches an upstream or fork change trying to be sneaky, not every possible harm.
 - **Install an update zip…** (the preferred way): pick an UPDATE zip you downloaded from the releases page. The launcher checks it against that release's published SHA-256 checksums before installing it.
 - **Automatic updates: off by default**, with a warning when you turn them on. Once a day the launcher looks at this fork's latest release, and installs it only when the release's `SHA256SUMS.txt` is signed with the fork's Ed25519 key (built into the launcher) and the download matches it. Pre-releases are never offered.
 - **Tuning baseline:** fetch a newer signed baseline from GitHub, import one from a file, or go back to the built-in one.

@@ -11,6 +11,7 @@ mod paths;
 mod play;
 mod report;
 mod saves;
+mod scan;
 mod tune;
 mod update;
 mod util;
@@ -1410,12 +1411,24 @@ impl App {
                 }
                 if ui.add_enabled(self.job.is_none() && !self.game_running, egui::Button::new("Install an update zip…")).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Fork update zip", &["zip"]).pick_file() {
-                        let root = self.paths.root.clone();
-                        self.job = Some(Job::spawn(ctx, "Update from zip", move |say| update::install_zip(&root, &path, say)));
+                        let (root, scan) = (self.paths.root.clone(), self.cfg.scan_updates);
+                        self.job = Some(Job::spawn(ctx, "Update from zip", move |say| update::install_zip(&root, &path, scan, say)));
                     }
                 }
             });
         });
+        let mut scan = self.cfg.scan_updates;
+        if ui
+            .checkbox(&mut scan, "Scan updates before installing (recommended)")
+            .on_hover_text("Before an update writes anything, the launcher checks every file it would change against your installed copy: programs for new risky Windows functions (network, other processes, the registry, passwords, Defender), hidden API names and data-sending addresses; scripts for downloads, encoded code, admin rights, scheduled tasks, the registry, Defender and the firewall; and file types that run by themselves. A new HIGH finding stops the update. It catches an upstream or fork change trying to be sneaky, not every possible harm.")
+            .changed()
+        {
+            self.cfg.scan_updates = scan;
+            self.cfg.save(&self.paths.config_file());
+        }
+        if !scan {
+            ui.colored_label(ORANGE, "Updates are installed without the security scan.");
+        }
         ui.add_space(6.0);
         ui.label(RichText::new("Or let the launcher check GitHub itself:").weak());
         let have = update::installed(&self.paths.root);
@@ -1472,9 +1485,9 @@ impl App {
                             )
                             .clicked()
                         {
-                            let root = self.paths.root.clone();
+                            let (root, scan) = (self.paths.root.clone(), self.cfg.scan_updates);
                             self.job = Some(Job::spawn(ctx, "Update", move |say| {
-                                update::install(&root, &rel, say)
+                                update::install(&root, &rel, scan, say)
                             }));
                         }
                     } else {

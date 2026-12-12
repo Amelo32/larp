@@ -40,6 +40,8 @@ pub struct Config {
     pub ultrawide_size: Option<(u32, u32)>,
     /// Send each session's report to GitHub through the GitHub CLI (the player agreed).
     pub github_reports: bool,
+    /// Security scan of an update before it is installed (`scan.rs`): on unless turned off.
+    pub scan_updates: bool,
 }
 
 impl Default for Config {
@@ -58,6 +60,7 @@ impl Default for Config {
             discord_reports: false,
             ultrawide_size: None,
             github_reports: false,
+            scan_updates: true,
         }
     }
 }
@@ -102,6 +105,7 @@ impl Config {
                 "mods_sdk" => c.mods_sdk = v == "yes",
                 "discord_reports" => c.discord_reports = v == "yes",
                 "github_reports" => c.github_reports = v == "yes",
+                "scan_updates" => c.scan_updates = v != "no",
                 "ultrawide_size" => {
                     c.ultrawide_size = v
                         .split_once('x')
@@ -133,7 +137,7 @@ impl Config {
         };
         let yes = |b: bool| if b { "yes" } else { "no" };
         let text = format!(
-            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\n",
+            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\n",
             if self.updates { "on" } else { "off" },
             self.last_update_check,
             yes(self.nvidia_app_done),
@@ -147,6 +151,7 @@ impl Config {
             self.ultrawide_size
                 .map_or("desktop".to_owned(), |(w, h)| format!("{w}x{h}")),
             yes(self.github_reports),
+            yes(self.scan_updates),
         );
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);

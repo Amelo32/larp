@@ -156,7 +156,12 @@ pub fn sum_for(sums: &str, name: &str) -> Option<String> {
 }
 
 /// Downloads, verifies and installs `rel` into `root`. `progress` gets status lines.
-pub fn install(root: &Path, rel: &Release, progress: &dyn Fn(String)) -> Result<String, String> {
+pub fn install(
+    root: &Path,
+    rel: &Release,
+    scan: bool,
+    progress: &dyn Fn(String),
+) -> Result<String, String> {
     if crate::util::process_running("larp.exe") {
         return Err("close the game first".into());
     }
@@ -179,7 +184,11 @@ pub fn install(root: &Path, rel: &Release, progress: &dyn Fn(String)) -> Result<
             "the download's SHA-256 {got} is not the signed {want}: update refused"
         ));
     }
-    progress("Checksum OK. Installing…".into());
+    progress("Checksum OK.".into());
+    if scan {
+        crate::scan::check(root, &zip, progress)?;
+    }
+    progress("Installing…".into());
     extract(root, zip, &rel.tag)
 }
 
@@ -206,7 +215,12 @@ pub enum ZipCheck {
 /// fork's GitHub release of that version publishes in `SHA256SUMS.txt` (and that file's
 /// signature, where the release has one, checks). The preferred way: the player gets the file
 /// from the release page themselves and the launcher checks it before writing anything.
-pub fn install_zip(root: &Path, path: &Path, progress: &dyn Fn(String)) -> Result<String, String> {
+pub fn install_zip(
+    root: &Path,
+    path: &Path,
+    scan: bool,
+    progress: &dyn Fn(String),
+) -> Result<String, String> {
     if crate::util::process_running("larp.exe") {
         return Err("close the game first".into());
     }
@@ -245,6 +259,9 @@ pub fn install_zip(root: &Path, path: &Path, progress: &dyn Fn(String)) -> Resul
         ZipCheck::Listed if newer(&tag, "fork-v1.4.1") => format!("WARNING: release {tag} is not signed, though the fork's workflow signs every release since v1.4.2 (signing was turned off or removed, or the release was not made by that workflow). The checksum matches its published list. Installing because you chose this file…"),
         ZipCheck::Listed => "Checksum matches the release's published checksums (that release is not signed). Installing…".to_owned(),
     });
+    if scan {
+        crate::scan::check(root, &zip, progress)?;
+    }
     extract(root, zip, &tag)
 }
 
