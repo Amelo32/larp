@@ -69,6 +69,7 @@ if defined LARP_PROFILE_UPDATED echo Tuned settings updated to the %LARP_PROFILE
 set "LARP_FG_BACKEND=streamline"
 set "LARP_TRIGGER_LIFT=0.15"
 set "LARP_DEPTH_OF_FIELD=0"
+set "LARP_HEAT_HAZE=0"
 set "LARP_QUAD_PREWARM=1"
 set "LARP_MIP_BIAS=auto-soft"
 set "LARP_EVEN_PACING=1"

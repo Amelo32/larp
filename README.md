@@ -71,6 +71,7 @@
 |---|---|---|
 | `LARP_FG_BACKEND` | `streamline` | Frame generation through NVIDIA Streamline (paced by the driver) |
 | `LARP_DEPTH_OF_FIELD` | `0` | Depth of field off (it blurs under DLSS) |
+| `LARP_HEAT_HAZE` | `0` | Heat haze off (from VODKA): the shimmer the game lays over hot air and the distance, which the upscaler and frame generation smear into blur. The game's own no-haze path is used |
 | `LARP_MIP_BIAS` | `auto-soft` | Sharper textures at the render size (NVIDIA App: allow negative LOD bias) |
 | `LARP_QUAD_PREWARM` | `1` | Prepares the fade-in pipelines in advance (fewer pop-in hitches) |
 | `LARP_EVEN_PACING` | `1` | Frames start evenly spaced, so a late frame is not followed by a rushed one (less frame generation judder) |
@@ -151,7 +152,7 @@ developer or publisher.
 
 | Launcher | Settings |
 |---|---|
-| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (every value is in [the table above](#the-tuned-settings-f10-menu)) to `data\<title>\settings-tuned.ini`. Also sets Streamline, depth of field off, sharper textures, even frame pacing, light trigger presses in vehicles. |
+| **`Play-TUNED-SeriesX-Gamepad-Xbox.bat`** | Exactly the settings this fork was tuned with: on its first start it copies `profile\settings.ini` (every value is in [the table above](#the-tuned-settings-f10-menu)) to `data\<title>\settings-tuned.ini`. Also sets Streamline, depth of field and heat haze off, sharper textures, even frame pacing, light trigger presses in vehicles. |
 | **`Play-LARPCITY-DEFAULTS-SeriesX-Gamepad-Xbox.bat`** | LarpCity's own defaults, kept in `data\<title>\settings-larpcity.ini`; only Streamline pacing is set. |
 
 Both use the same saves. Delete `settings-tuned.ini` to start from the profile again.
@@ -165,6 +166,7 @@ In the tuned launcher, **keep the frame rate locked at 30** (frame-rate cap 30 i
 - **Ray Reconstruction** with the guides of the bandaid / larp-rr fork (rickestrickster; DropItLikeItsHot's work): G-buffer decode, GPU camera, reflection hit distance and motion, colour before transparency; the game's own reflection denoisers stay on. `LARP_RR_IMPL=ours` switches back to LarpCity's.
 - LarpCity `main` past v1.3.1: faster ray-traced shaders, the RTX 50 sun shadow pass, geometry kept in video memory on 14 GB+ cards, shader translator speedups, the Streamline black bars fix.
 - **Ray-traced sun shadows (zeldapkmn/larp-RT):** leaves cast leaf-shaped shadows instead of solid blocks, and road markings and tire marks no longer shadow the road under them. Applies above the game's own (low) setting.
+- **Heat haze off** (`LARP_HEAT_HAZE=0`, ported from VODKA v0.5.5): sharper distance in hot weather.
 - **Even frame pacing** (`LARP_EVEN_PACING=1`) and the **performance advisor** (`8-Perf-Advisor.bat`).
 - Picture fixes: depth of field off, native/DLAA smearing fix (#1663), reflection squares fix (#4059), shadow and grass fixes (#4426, #3854), GI-ultra reflections (#5225), faster RT shadow passes (#3765), merged LarpCity fixes.
 - Upscaler as a percentage, applied only on Enter / A; the new F10 menu by default; clearer F10 help; yoke and throttle quadrant flight (`flight.example.ini` > `Larp\flight.ini`).
