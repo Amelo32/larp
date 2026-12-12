@@ -137,6 +137,23 @@ unsafe extern "system" fn on_break(info: *mut EXCEPTION_POINTERS) -> i32 {
     unsafe { on_break_within(info, WAIT_MOST) }
 }
 
+/// The calling thread's last error, put back when the guard is dropped.
+///
+/// The handler's wait and its log lines run between any two of the title's
+/// instructions, and either can set a last error: a failed write in a log sink,
+/// or a tracing subscriber's own I/O. The title resumes with whatever the
+/// handler leaves in `TEB->LastErrorValue`, so the guard restores the value when
+/// the handler returns — after every log line, not before them.
+struct LastErrorOnExit(u32);
+
+impl Drop for LastErrorOnExit {
+    fn drop(&mut self) {
+        // SAFETY: restoring the value read when the guard was made, on the
+        // thread that made it: the guard is made and dropped on one thread.
+        unsafe { SetLastError(self.0) };
+    }
+}
+
 /// [`on_break`], waiting at most `most`.
 ///
 /// # Safety
@@ -168,13 +185,14 @@ unsafe fn on_break_within(info: *mut EXCEPTION_POINTERS, most: Duration) -> i32 
     // The wait and the log lines run between any two of the title's
     // instructions, so the thread's last error is put back as it was (as in
     // `tls_watch.rs`): sleep and tracing must not clobber `TEB->LastErrorValue`.
+    // The guard drops when this function returns, which is after the log lines
+    // below — a subscriber that writes a file can set a last error while
+    // emitting, and the title resumes with the value left then.
     // SAFETY: plain reads and writes of the calling thread's own value.
-    let last_error = unsafe { GetLastError() };
+    let _last_error = unsafe { LastErrorOnExit(GetLastError()) };
     let (waited, came_back) = wait_for_free(|| unsafe { take.free() }, most);
     // The batch's kind is still in r8 (the take's third argument).
     let kind = context.R8 as u32;
-    // SAFETY: restoring the value read above.
-    unsafe { SetLastError(last_error) };
     if !came_back {
         tracing::error!(
             "frame batch pool: a take (kind {kind:#x}) found it empty and no context came back in {} ms; \
@@ -386,20 +404,63 @@ mod tests {
         assert!(waited >= most, "{waited:?}");
     }
 
-    /// `on_break` with a fabricated exception: what it returns and the `rip`
-    /// it leaves.
-    fn break_with(code: NTSTATUS, at: usize, rax: u64, rsi: u64) -> (i32, u64) {
+    /// A last error nothing in these tests would set by accident: the handler
+    /// must leave exactly this behind, whatever its wait or its log lines did.
+    const SEEDED_LAST_ERROR: u32 = 0x7A_11_E0;
+    /// The value the subscriber below sets instead, so a restore that ran
+    /// before the log lines shows up as this instead of the seed.
+    const CLOBBERED_LAST_ERROR: u32 = 0xC0_BA_5E;
+
+    /// A subscriber that sets the thread's last error on every event it sees.
+    /// It stands in for larp's real one, whose sink writes a file and can set a
+    /// last error while emitting: only an event that changes
+    /// `TEB->LastErrorValue` can tell a restore made after the log lines from
+    /// one made before them. `tracing` alone is enough — a subscriber is a
+    /// trait, not a crate.
+    struct ClobberingSubscriber;
+
+    impl tracing::Subscriber for ClobberingSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {
+            // SAFETY: this thread's own last error, as a log sink writing a
+            // file would set it.
+            unsafe { SetLastError(CLOBBERED_LAST_ERROR) };
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// `on_break` with a fabricated exception: what it returns, the `rip`
+    /// it leaves, and the thread's last error it leaves — what the title
+    /// resumes with.
+    fn break_with(code: NTSTATUS, at: usize, rax: u64, rsi: u64) -> (i32, u64, u32) {
         break_within(code, at, rax, rsi, WAIT_MOST)
     }
 
-    /// [`break_with`], waiting at most `most`.
+    /// [`break_with`], waiting at most `most`. The thread's last error is
+    /// seeded to [`SEEDED_LAST_ERROR`] and [`ClobberingSubscriber`] is the
+    /// default for the call, so a handler that restored before logging would
+    /// leave [`CLOBBERED_LAST_ERROR`] instead of the seed.
     fn break_within(
         code: NTSTATUS,
         at: usize,
         rax: u64,
         rsi: u64,
         most: Duration,
-    ) -> (i32, u64) {
+    ) -> (i32, u64, u32) {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
         // SAFETY: plain data; zero is a valid value for every field used.
         let (mut record, mut context): (EXCEPTION_RECORD, CONTEXT) =
@@ -413,9 +474,17 @@ mod tests {
             ExceptionRecord: &mut record,
             ContextRecord: &mut context,
         };
+        // SAFETY: seeding this thread's own last error, on this thread only.
+        unsafe { SetLastError(SEEDED_LAST_ERROR) };
+        let subscriber = tracing::subscriber::set_default(ClobberingSubscriber);
         // SAFETY: the record and context live across the call.
         let returned = unsafe { on_break_within(&mut info, most) };
-        (returned, context.Rip)
+        // Read before the subscriber is put back: this is the value the title
+        // sees the moment the handler returns, not what a later log line did.
+        // SAFETY: plain read of this thread's own value.
+        let left = unsafe { GetLastError() };
+        drop(subscriber);
+        (returned, context.Rip, left)
     }
 
     /// The registration and the handler, in one test: both use the one
@@ -425,6 +494,12 @@ mod tests {
     #[test]
     fn a_failed_registration_installs_nothing_and_the_handler_resumes_only_the_empty_take() {
         let _serial = serial_take();
+        // The log lines are rate-limited by `CAUGHT`, and only these two tests
+        // ever raise it (both hold `TEST_TAKE_LOCK`). Starting at 0 means this
+        // test's own catches log, so the last-error check on a resumed take
+        // means something rather than only on the timeout path, which always
+        // logs.
+        CAUGHT.store(0, Ordering::Relaxed);
         // A pool whose free list holds context 2, and the image's pointer to it.
         let pool: &'static [AtomicU64; 8] = Box::leak(Box::default());
         pool[4].store(0x7_0000_0000 | 0x2, Ordering::Release);
@@ -442,7 +517,7 @@ mod tests {
         );
         assert_eq!(
             break_with(bp, AT, empty, EMPTY_RSI),
-            (EXCEPTION_CONTINUE_SEARCH, AT as u64)
+            (EXCEPTION_CONTINUE_SEARCH, AT as u64, SEEDED_LAST_ERROR)
         );
 
         let mut registered = None;
@@ -472,33 +547,35 @@ mod tests {
         );
         assert_eq!(again, 0, "an install already in place registers nothing");
 
-        // Anything but the empty take: the search goes on, rip unchanged.
+        // Anything but the empty take: the search goes on, rip unchanged, and
+        // the seeded last error is still what the thread holds — the handler
+        // returns before it waits or logs on these paths, so it changes nothing.
         let other = windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION as NTSTATUS;
         assert_eq!(
             break_with(other, AT, empty, EMPTY_RSI),
-            (EXCEPTION_CONTINUE_SEARCH, AT as u64)
+            (EXCEPTION_CONTINUE_SEARCH, AT as u64, SEEDED_LAST_ERROR)
         );
         assert_eq!(
             break_with(bp, AT + 2, empty, EMPTY_RSI),
-            (EXCEPTION_CONTINUE_SEARCH, (AT + 2) as u64)
+            (EXCEPTION_CONTINUE_SEARCH, (AT + 2) as u64, SEEDED_LAST_ERROR)
         );
         assert_eq!(
             break_with(bp, AT, 0x513B_0000_0002, EMPTY_RSI),
-            (EXCEPTION_CONTINUE_SEARCH, AT as u64)
+            (EXCEPTION_CONTINUE_SEARCH, AT as u64, SEEDED_LAST_ERROR)
         );
         assert_eq!(
             break_with(bp, AT, empty, 0),
-            (EXCEPTION_CONTINUE_SEARCH, AT as u64)
+            (EXCEPTION_CONTINUE_SEARCH, AT as u64, SEEDED_LAST_ERROR)
         );
 
         // The empty take with a context free again: resumed at its test.
         assert_eq!(
             break_with(bp, AT, empty, EMPTY_RSI),
-            (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64)
+            (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64, SEEDED_LAST_ERROR)
         );
         assert_eq!(
             break_with(bp, AT + 1, empty, EMPTY_RSI),
-            (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64)
+            (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64, SEEDED_LAST_ERROR)
         );
 
         // The pool empty until another thread gives a context back while the
@@ -513,7 +590,7 @@ mod tests {
             });
             assert_eq!(
                 break_with(bp, AT, empty, EMPTY_RSI),
-                (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64)
+                (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64, SEEDED_LAST_ERROR)
             );
             assert!(
                 given_back.load(Ordering::Acquire),
@@ -522,12 +599,15 @@ mod tests {
         });
 
         // No context comes back in time: the breakpoint goes on to the
-        // title's own end, rip unchanged.
+        // title's own end, rip unchanged. The third element is the seeded last
+        // error, put back after the `no context came back` line the handler
+        // writes here — a restore made before it would leave the subscriber's
+        // value instead.
         pool[4].store(empty, Ordering::Release);
         let caught = CAUGHT.load(Ordering::Relaxed);
         assert_eq!(
             break_within(bp, AT, empty, EMPTY_RSI, Duration::from_millis(20)),
-            (EXCEPTION_CONTINUE_SEARCH, AT as u64)
+            (EXCEPTION_CONTINUE_SEARCH, AT as u64, SEEDED_LAST_ERROR)
         );
         assert_eq!(
             CAUGHT.load(Ordering::Relaxed),
@@ -595,7 +675,7 @@ mod tests {
         let empty = 0x513B_0000_0000 | 0x1_FFFE;
         assert_eq!(
             break_with(EXCEPTION_BREAKPOINT as NTSTATUS, AT, empty, EMPTY_RSI),
-            (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64)
+            (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64, SEEDED_LAST_ERROR)
         );
     }
 
