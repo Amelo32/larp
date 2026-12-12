@@ -260,9 +260,20 @@ fn larp_sets_output(v: &str) -> bool {
     !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "default")
 }
 
-/// The primary monitor's size, if it is inside the range res_x/res_y accept.
+/// The primary monitor's size in its real pixels, if it is inside the range res_x/res_y accept.
+/// Read per-monitor DPI aware: a DPI-unaware thread gets the size divided by the display
+/// scaling (4587x1920 at 150% read as 3058x1280), which made auto_res render small.
 fn screen_size() -> Option<(u32, u32)> {
-    let (w, h) = unsafe { (crate::sys::GetSystemMetrics(0), crate::sys::GetSystemMetrics(1)) }; // SM_CX/CYSCREEN
+    const PER_MONITOR_V2: isize = -4; // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    // SAFETY: plain queries; the thread's previous awareness is put back.
+    let (w, h) = unsafe {
+        let was = crate::sys::SetThreadDpiAwarenessContext(PER_MONITOR_V2);
+        let size = (crate::sys::GetSystemMetrics(0), crate::sys::GetSystemMetrics(1)); // SM_CX/CYSCREEN
+        if was != 0 {
+            crate::sys::SetThreadDpiAwarenessContext(was);
+        }
+        size
+    };
     ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w as u32, h as u32))
 }
 
