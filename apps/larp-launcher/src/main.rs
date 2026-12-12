@@ -1562,7 +1562,12 @@ impl eframe::App for App {
             });
         }
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
-            Tab::Play => self.tab_play(ui),
+            // Scrolls: the Play tab is taller than the window at its default size.
+            Tab::Play => {
+                egui::ScrollArea::vertical()
+                    .id_salt("play")
+                    .show(ui, |ui| self.tab_play(ui));
+            }
             Tab::Setup => self.tab_setup(ui, &ctx),
             Tab::Graphics => self.tab_graphics(ui),
             Tab::Performance => {
@@ -1571,7 +1576,11 @@ impl eframe::App for App {
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().show(ui, |ui| self.performance_panel(ui, false));
             }
-            Tab::Updates => self.tab_updates(ui, &ctx),
+            Tab::Updates => {
+                egui::ScrollArea::vertical()
+                    .id_salt("updates")
+                    .show(ui, |ui| self.tab_updates(ui, &ctx));
+            }
         });
         // Quiet when idle: a repaint every 2 s for the live numbers, none faster.
         ctx.request_repaint_after(Duration::from_secs(2));
