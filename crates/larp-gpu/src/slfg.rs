@@ -161,6 +161,51 @@ static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
 struct Proxies {
     _device: ID3D12Device,
     queue: ID3D12CommandQueue,
+    /// A second direct queue that only presents ([`present_queue`]): the
+    /// swap chain's, so that the queue Streamline blocks while frame
+    /// generation runs is not the one the frames are drawn on.
+    present: Option<PresentQueue>,
+}
+
+/// [`Proxies::present`]: the proxy the swap chain is made on and the native
+/// queue behind it, on which the present waits for the frame's copy.
+struct PresentQueue {
+    proxy: ID3D12CommandQueue,
+    native: ID3D12CommandQueue,
+}
+
+/// `LARP_SL_PRESENT_QUEUE` (default on; `0` for the old way): the swap chain
+/// presents on a queue of its own. On D3D12 Streamline blocks the queue that
+/// presents until frame generation's work is done (`sl_dlss_g.h`:
+/// `eBlockNoClientQueues` is Vulkan only), which held the next frame's
+/// lists about 5 ms a frame on an RTX 5080 at 4587x1920 with 3x. A test
+/// switch: kept while the queue of its own is measured, then removed with
+/// the old way or kept as the way back.
+pub(crate) fn own_present_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SL_PRESENT_QUEUE").unwrap_or(true))
+}
+
+/// The native queue the swap chain presents on, where it is not the host's
+/// graphics queue ([`own_present_queue`]); `None` otherwise.
+pub(crate) fn present_queue() -> Option<ID3D12CommandQueue> {
+    if !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return None;
+    }
+    PROXIES.get()?.present.as_ref().map(|p| p.native.clone())
+}
+
+/// The native queue behind a proxy queue of Streamline's.
+fn native_queue(sl: &Sl, proxy: &ID3D12CommandQueue) -> Option<ID3D12CommandQueue> {
+    let mut native = std::ptr::null_mut();
+    // SAFETY: a proxy queue; the native one comes back with a reference.
+    let code = unsafe { (sl.get_native_interface)(proxy.as_raw(), &mut native) };
+    if code != 0 || native.is_null() {
+        tracing::warn!("Streamline: no native queue behind the proxy: {} ({code})", abi::result_name(code));
+        return None;
+    }
+    // SAFETY: the reference slGetNativeInterface added.
+    Some(unsafe { ID3D12CommandQueue::from_raw(native) })
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -750,17 +795,24 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             return None;
         }
     };
-    let mut native = std::ptr::null_mut();
-    // SAFETY: a proxy queue; the native one comes back with a reference.
-    let code = unsafe { (sl.get_native_interface)(proxy_queue.as_raw(), &mut native) };
-    if code != 0 || native.is_null() {
-        tracing::warn!("Streamline: no native queue behind the proxy: {} ({code})", abi::result_name(code));
-        return None;
-    }
-    // SAFETY: the reference slGetNativeInterface added.
-    let native = unsafe { ID3D12CommandQueue::from_raw(native) };
+    let native = native_queue(sl, &proxy_queue)?;
     tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
+    let present = own_present_queue().then(|| {
+        // SAFETY: plain queue creation through the proxy.
+        let proxy = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
+            Ok(q) => q,
+            Err(e) => {
+                tracing::warn!(error = %e, "Streamline: no present queue from the device proxy; the frames' queue presents");
+                return None;
+            }
+        };
+        let native = native_queue(sl, &proxy)?;
+        tracing::info!(
+            "Streamline: the swap chain presents on a queue of its own, so frame generation does not hold the frames' queue (LARP_SL_PRESENT_QUEUE=0 for the old way)"
+        );
+        Some(PresentQueue { proxy, native })
+    });
+    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue, present: present.flatten() });
     Some(native)
 }
 
@@ -771,7 +823,8 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
         return None;
     }
     let sl = SL.get()?;
-    let queue = PROXIES.get()?.queue.clone();
+    let proxies = PROXIES.get()?;
+    let queue = proxies.present.as_ref().map_or(&proxies.queue, |p| &p.proxy).clone();
     let mut raw = factory.as_raw();
     // SAFETY: as for the device: a new proxy with its own reference.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
