@@ -2111,6 +2111,51 @@ fn takes_hudless(
         && ready()
 }
 
+/// What keeps the frames of a generation given the picture without the
+/// interface (`bare`) off the screen: the generation's own failure, or else
+/// the failure of the pass that puts the interface back over them
+/// (`restore`). Without that pass they would show the picture with no
+/// interface and no subtitles, so its failure takes the same way as the
+/// generation's, and the title's picture is shown as it is.
+fn bare_failure<B>(
+    generated: Result<(), String>,
+    bare: Option<B>,
+    restore: impl FnOnce(B) -> Result<(), String>,
+) -> Option<String> {
+    generated
+        .and_then(|()| bare.map_or(Ok(()), restore).map_err(|why| format!("the interface not put back ({why})")))
+        .err()
+}
+
+#[cfg(test)]
+#[test]
+fn generated_frames_the_interface_was_not_put_back_over_are_a_failure() {
+    use std::cell::Cell;
+
+    let restored = Cell::new(false);
+    let restore = |ok: bool| {
+        restored.set(true);
+        if ok { Ok(()) } else { Err("no host device".to_owned()) }
+    };
+    assert_eq!(bare_failure(Ok(()), Some(true), restore), None);
+    assert!(restored.take());
+
+    assert_eq!(
+        bare_failure(Ok(()), Some(false), restore),
+        Some("the interface not put back (no host device)".to_owned())
+    );
+    assert!(restored.take());
+
+    assert_eq!(bare_failure(Ok(()), None, restore), None);
+    assert!(!restored.take(), "with the title's own picture there is no interface to put back");
+
+    assert_eq!(
+        bare_failure(Err("generation refused".to_owned()), Some(true), restore),
+        Some("generation refused".to_owned())
+    );
+    assert!(!restored.get(), "frames a generation did not make are not given the interface");
+}
+
 #[cfg(test)]
 #[test]
 fn takes_hudless_only_when_it_matches_the_picture_and_the_interface_pass_can_run() {
@@ -2368,16 +2413,9 @@ pub(crate) fn present(
                             forward,
                             hudless: hudless.as_ref(),
                         };
-                        failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
-                            let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
-                                }
-                            }
-                        }
+                        failure = bare_failure(context.generate(list, &frame), bare, |bare| {
+                            crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated[..1], size, format)
+                        });
                     }
                     Of::Mvfg(context) => {
                         // MVFG moves all it is given, the interface too. As with
@@ -2399,16 +2437,9 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare)
-                            && let Err(why) =
-                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
-                        {
-                            static SAID: AtomicBool = AtomicBool::new(false);
-                            if !SAID.swap(true, Relaxed) {
-                                tracing::warn!("MVFG frame generation: the interface not put back ({why})");
-                            }
-                        }
+                        failure = bare_failure(context.generate(list, &frame), bare, |bare| {
+                            crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                        });
                     }
                 }
                 let to_show: Vec<_> = pictures
