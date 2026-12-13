@@ -57,6 +57,20 @@ starting point, not a rule. Newest findings first within each section.
 |---|---|---|
 | DLDSR, DLSS 45%, Ray Reconstruction on, reflection quality medium, ray-traced sun shadows medium, moving reflections on, the free texture settings raised | Looks pretty good | **Does not hold 30 fps**: 27–29 fps base, GPU 94–97% busy, 26–28 ms a real frame on the GPU. Next: reflection quality back to the game's value (low), letting Ray Reconstruction clean the fewer rays |
 
+## Where the GPU's time goes (frame generation on)
+
+| Finding | Measured | What follows |
+|---|---|---|
+| The card is the limit, not the processor | GPU 94–98% busy; the processor waits 0.2 ms a frame for it | Spare processor time cannot take graphics work: every pass reads pictures the card made that frame |
+| Frame generation held the next frame | 5.0 ms a frame: the next frame's first lists waited on the card behind frame generation ("not begun, after the present's copy"). On D3D12 Streamline blocks the queue that presents until frame generation is done | Without frame generation (window not in focus) the same scene holds 30 fps at 93%. Fix built: present on a queue of its own (`LARP_SL_PRESENT_QUEUE`, on in the test build) |
+| Reflex's sleep | `LARP_REFLEX_SLEEP=0`: 28 fps against 29, card idle 2.0 ms against 2.1 | **Not the cause**; leave Reflex as it is |
+| The swap chain's Present call | 0.4–0.7 ms on the CPU; no send waited for the graphics queue's lock | Not a limit |
+| The game's own async compute | The title sends nothing to its compute queues in play: every pass runs on the graphics queue | Nothing to spread there without changing the game's order of work |
+| Copies of the game's CPU-written data | About 2,200 copies, 30 MB a frame on the copy engine; graphics waits behind them 0.7–0.9 ms a frame | Merging neighbouring copies is possible (smaller gain) |
+| GPU timing itself (`LARP_CARD_TIMES=1`) | About 0.9 ms a frame | Test launchers only; play without it |
+| DLSS model K instead of M | 0.3 ms less upscaling at 45%, noisier | Not worth it |
+
+
 ## Video memory and textures
 
 | Finding | Effect |
