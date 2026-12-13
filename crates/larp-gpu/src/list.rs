@@ -2385,6 +2385,17 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
+/// The title's shading-rate call (slot 124, `0x3e0`): still nothing set on the host. Its first
+/// calls' first two arguments are logged as they are (nothing is read through them), to learn
+/// what the title passes before variable-rate shading is mapped to the host's.
+extern "system" fn shading_rate(_: This, a: usize, b: usize) {
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 32 {
+        tracing::info!(call = n, a = format_args!("{a:#x}"), b = format_args!("{b:#x}"), "shading rate: the title's call");
+    }
+}
+
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
@@ -3181,7 +3192,7 @@ const METHODS: [(usize, *const ()); 55] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, shading_rate as *const ()),             // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
