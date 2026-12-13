@@ -1798,6 +1798,9 @@ struct Lower<'a> {
     made_phis: Vec<(V, usize, usize)>,
     /// An instruction is being evaluated for every lane, whatever EXEC ([`Self::make`]).
     unguarded: bool,
+    /// Inside a guarded run ([`Self::guarded_run`]): the run's branch already holds the
+    /// lanes outside its guard back, so its instructions write without a guard.
+    in_guarded_run: bool,
     /// Index of the instruction being lowered in its IR block.
     cur_inst: usize,
     /// With `exchange` and [`with_made`]: the values made of scalars alone and the first-lane
@@ -5991,6 +5994,26 @@ pub(super) fn in_lane_pairs() -> bool {
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
 /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
+/// The fewest instructions a guarded run takes to be a branch ([`Lower::guarded_run`]):
+/// below this the `select`s cost less than the branch.
+const GUARDED_RUN_MIN: usize = 16;
+
+/// Whether an instruction may stand in a guarded run's branch ([`Lower::guarded_run`]): a
+/// vector ALU instruction whose only effects are VGPR writes, that reads no other lane (no
+/// lane reads or writes, permutes or DPP, no relative register moves) and writes no lane
+/// mask (compares). Interpolation, which reads the quad's attributes, stays out too.
+fn branchable(inst: &Inst) -> bool {
+    let name = inst.name();
+    name.starts_with("v_")
+        && !name.contains("lane")
+        && !name.contains("movrel")
+        && !name.starts_with("v_cmp")
+        && !name.starts_with("v_interp")
+        && !matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
+        && !inst.writes.is_empty()
+        && inst.writes.iter().all(|(r, _)| matches!(r, Reg::V(_)))
+}
+
 fn implicit_derivatives(name: &str) -> bool {
     matches!(name, "image_sample" | "image_sample_o" | "image_sample_cl" | "image_sample_b" | "image_sample_b_cl")
 }
@@ -6726,6 +6749,7 @@ impl<'a> Lower<'a> {
             made: FxHashMap::default(),
             made_phis: Vec::new(),
             unguarded: false,
+            in_guarded_run: false,
             cur_inst: 0,
             scalars,
             free: FxHashMap::default(),
@@ -7560,6 +7584,14 @@ impl<'a> Lower<'a> {
                     let offset = p.blocks[b].insts[i].machine.offset;
                     self.emit_mesh_alloc(&plan)
                         .map_err(|w| unsupported(offset, w))?;
+                }
+                if super::guard_branches() && !in_lane_pairs() {
+                    let end = self.guarded_run_end(b, i);
+                    if end >= i + GUARDED_RUN_MIN {
+                        self.guarded_run(b, i, end)?;
+                        i = end;
+                        continue;
+                    }
                 }
                 let run = self.float_atomic_run(b, i);
                 self.inst(b, i, run)?;
@@ -10180,7 +10212,7 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
-        if self.unguarded {
+        if self.unguarded || self.in_guarded_run {
             return Ok(None);
         }
         let g = match self.x.st.guards[b][i] {
@@ -10723,6 +10755,105 @@ impl<'a> Lower<'a> {
             Some(Operand::Vector { reg, .. }) => self.write(inst, Reg::V(reg), x, guard),
             Some(Operand::Scalar { code, .. }) => self.write(inst, Reg::S(code), x, None),
             _ => return Err("a result without a register"),
+        }
+        Ok(())
+    }
+
+    /// The end (exclusive) of the guarded run starting at instruction `i` of IR block `b`
+    /// ([`Self::guarded_run`]): the instructions from `i` on under the same lane guard that
+    /// only compute into VGPRs ([`branchable`]), with nothing between them that the block's
+    /// loop handles apart (a whole-wave section, the mesh allocation, a run of float
+    /// atomics). `i` where none starts there.
+    fn guarded_run_end(&self, b: usize, i: usize) -> usize {
+        let p = self.x.p;
+        let guards = &self.x.st.guards[b];
+        let Some(g) = guards[i] else { return i };
+        let mut j = i;
+        while j < p.blocks[b].insts.len()
+            && guards[j] == Some(g)
+            && branchable(&p.blocks[b].insts[j])
+            && !self.sections.get(&b).is_some_and(|s| s.contains_key(&j))
+            && !self.mesh_alloc.as_ref().is_some_and(|plan| plan.alloc_at == (b, Some(j)))
+            && self.float_atomic_run(b, j) == 1
+        {
+            j += 1;
+        }
+        j
+    }
+
+    /// Instructions `i..end` of IR block `b`, all under one lane guard
+    /// ([`Self::guarded_run_end`]), as one branch (`LARP_GUARD_BRANCHES`): the lanes where the
+    /// guard holds run them and the others skip them, and each VGPR they write joins its
+    /// last value from the branch with the value it held before (what a guarded write's
+    /// `select` keeps, [`Self::kept`]). Every lane ends with the same bits as with a `select`
+    /// for each write: the instructions have no effect but their VGPR writes. A wave none of
+    /// whose lanes is in the guard skips the run, and the run's temporaries end in it.
+    fn guarded_run(&mut self, b: usize, i: usize, end: usize) -> Result<(), Stop> {
+        let p = self.x.p;
+        self.close_span();
+        let offset = p.blocks[b].insts[i].machine.offset;
+        let guard = self.guard(b, i).map_err(|w| unsupported(offset, w))?;
+        // The value each written VGPR holds before the run, taken before the branch.
+        let mut kept: Vec<(Reg, V)> = Vec::new();
+        for inst in &p.blocks[b].insts[i..end] {
+            for &(reg, _) in &inst.writes {
+                if !kept.iter().any(|k| k.0 == reg) {
+                    let old = self.kept(inst, reg, false);
+                    kept.push((reg, old));
+                }
+            }
+        }
+        let at = self.begin_guarded(guard);
+        self.in_guarded_run = true;
+        let mut lowered = Ok(());
+        for k in i..end {
+            lowered = self.inst(b, k, 1);
+            if lowered.is_err() {
+                break;
+            }
+            self.float_mode = self.float_mode.after(&p.blocks[b].insts[k]);
+        }
+        self.in_guarded_run = false;
+        self.close_span();
+        lowered?;
+        // Each written VGPR's last value in the run, and where the run left no value.
+        let mut joined: Vec<(Value, V, V)> = Vec::new();
+        let mut missing: Vec<Value> = Vec::new();
+        for &(reg, old) in &kept {
+            let last = p.blocks[b].insts[i..end]
+                .iter()
+                .rev()
+                .find_map(|inst| inst.write(reg))
+                .expect("a written register");
+            match self.vals.get(&last) {
+                Some(Val::I32(v)) => {
+                    let v = *v;
+                    joined.push((last, v, old));
+                }
+                _ => missing.push(last),
+            }
+        }
+        let pairs: Vec<(V, V)> = joined.iter().map(|&(_, inside, old)| (inside, old)).collect();
+        let phis = self.end_guarded(at, &pairs);
+        for (&(last, _, _), phi) in joined.iter().zip(phis) {
+            self.vals.insert(last, Val::I32(phi));
+        }
+        for last in missing {
+            self.vals.entry(last).or_insert(Val::Missing("a guarded run's value with no DXIL form"));
+        }
+        // Every other form of a value the run wrote was made in the branch (its float, its
+        // lane bit, what scalars made it): not for code after it, which reads the join and
+        // makes those again from it.
+        for inst in &p.blocks[b].insts[i..end] {
+            for &(_, w) in &inst.writes {
+                self.floats.remove(&w);
+                self.lane_bits.remove(&w);
+                self.mask_phis.remove(&w);
+                self.ballots.remove(&w);
+                self.quad_live.remove(&w);
+                self.free.remove(&w);
+                self.made.remove(&w);
+            }
         }
         Ok(())
     }

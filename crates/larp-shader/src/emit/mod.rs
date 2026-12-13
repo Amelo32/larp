@@ -307,6 +307,17 @@ pub fn native_f16() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_NATIVE_F16"))
 }
 
+/// `LARP_GUARD_BRANCHES` (off unless asked for; [`larp_core::switch::on`]): a run of vector
+/// instructions under one lane guard is one branch, with a join of each VGPR it writes,
+/// instead of a `select` for each write (`lower::Lower::guarded_run`): the same bits in every
+/// lane, and a wave with none of its lanes in the guard skips the run (reverse
+/// if-conversion). A test switch while it is measured: made the default where it measures
+/// faster, removed otherwise. Part of the translation (`SWITCHES`).
+pub fn guard_branches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_GUARD_BRANCHES"))
+}
+
 /// Whether mesh primitive exports strip edge flags from their vertex indices.
 /// Only `LARP_MESH_EDGE_FLAGS=1` enables this translation setting. Ignore
 /// surrounding whitespace, including the space cmd keeps before `&&`.
