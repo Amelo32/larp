@@ -364,9 +364,12 @@ fn main() -> Result<()> {
             let marker = execute
                 .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
                 .flatten();
+            // A marker from an earlier build that armed it is read only to be removed: an
+            // unclean exit no longer forces Safe Mode (`safe_mode::FORCE_AFTER_UNCLEAN_EXIT`).
             let previous_crash = marker
                 .as_ref()
-                .is_some_and(safe_mode::CrashMarker::take_previous);
+                .is_some_and(safe_mode::CrashMarker::take_previous)
+                && safe_mode::FORCE_AFTER_UNCLEAN_EXIT;
             let (env_safe, env_strict) = safe_mode::from_env();
             let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
             let strict_requested = safe_strict || env_strict;
@@ -425,7 +428,9 @@ fn main() -> Result<()> {
             // returns, so the clear is also registered to run when the
             // shutdown begins: a normal window close must not force Safe
             // Mode on the next launch.
-            if let Some(marker) = &marker {
+            if let Some(marker) = &marker
+                && safe_mode::FORCE_AFTER_UNCLEAN_EXIT
+            {
                 marker.arm_for_run();
             }
             let result = run::run(

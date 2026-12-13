@@ -190,6 +190,14 @@ pub fn marker_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join(MARKER_FILE)
 }
 
+/// Whether a run that ended without a clean exit forces Safe Mode on the next start (the crash
+/// marker). Off: a window closed while the title did not finish suspending in time, or a run
+/// killed from outside, ends uncleanly in ordinary play, and Safe Mode then turned frame
+/// generation and the player's mods off and started a separate pipeline cache with no word but
+/// the menu's. Safe Mode is still there when asked for: `--safe`, `--safe-strict`,
+/// `LARP_SAFE_MODE=1`, `LARP_SAFE_STRICT=1`.
+pub const FORCE_AFTER_UNCLEAN_EXIT: bool = false;
+
 /// A crash marker for one executable in a cache. Written before the title
 /// starts and removed when `run` returns; a process that is killed leaves
 /// it, and the next start of the same executable asks for one Safe Mode
@@ -861,6 +869,13 @@ mod tests {
         };
         marker.arm();
         assert!(!dir.exists(), "the marker policy refused the source tree");
+    }
+
+    #[test]
+    fn an_unclean_exit_does_not_force_safe_mode() {
+        // Safe Mode only when asked for: an ordinary window close that ends uncleanly must not
+        // turn frame generation and mods off on the next start.
+        assert!(!FORCE_AFTER_UNCLEAN_EXIT);
     }
 
     #[test]
