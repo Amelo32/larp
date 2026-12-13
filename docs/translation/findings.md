@@ -5,6 +5,30 @@ Working notes for making larp's translated shaders use an RTX 5080 better. Refer
 section. Rules for changing the translator: `docs/agents/shaders.md` (exact results, `SWITCHES`,
 `sources()`, A/B timing, wave32 and wave64).
 
+## Nsight GPU Trace (RTX 5080, 2 frames in play, 2.3 M shader samples, 1,790 shaders)
+
+Read through Nsight's own MCP server (`ngfx-mcp.exe --transport stdio --profile native`, protocol
+2026-07-28 with `io.modelcontextprotocol/*` request metadata; tools `gpu_trace.open_trace`,
+`get_shader_catalog`, `get_shader_profile` query `performance` per `shader_index`). Launcher:
+`Larp\Nsight-GPU-Trace.bat` (no `--platform`: Qt takes it; `LARP_CACHE_DIR` pointed at `cache-nsight`,
+which shares `shaders`, `dstorage`, `images` but holds no pipeline list, else the start-up hold makes
+~115,000 pipelines through Nsight's interception at 1-6 a second).
+
+- **Stall mix, all shaders:** Long Scoreboard (memory loads) 40.4%, Wait 17.3%, Selected (issuing)
+  12.7%, **No Instructions (instruction cache) 12.6%**, Not Selected 4.1%, Short Scoreboard 4.0%,
+  Math throttle 2.7%. The SMs mostly wait; too few warps to hide load latency fits the 200+
+  registers a thread PIX showed.
+- **Heaviest shaders:** an NVIDIA SDK compute shader (DLSS / Ray Reconstruction) 9.8%; then **mesh
+  shaders**: 6.7 + 5.9 + 5.4 + 3.6 + 1.7 + 1.5 + 1.4 = about 26% together, each Long Scoreboard
+  35-44% and **No Instructions 13-30%** (large translated mesh programs thrash the instruction
+  cache); fragment shaders 3.0%, 1.6%, 1.3% with Long Scoreboard 54-59%.
+- The trace holds no SASS (`code_files` empty, `sass_counters.available` false), so register counts
+  per shader still need another route.
+- **New suspect for the memory waits:** the console reads constants through its scalar cache; larp's
+  programs read them as raw buffer loads of the title's heap (`rawBufferLoad`), which on NVIDIA take
+  the L1TEX path (Long Scoreboard) instead of the constant cache. Route: give uniform constant reads
+  a real constant buffer view where the bytes allow it.
+
 ## Three theoretical routes to a large gain (2026-12-13, from comparable problems)
 
 Whole-run numbers from `larp translate shaders.rpf`: 32.5 M vector instructions, **3.53 M guarded**
