@@ -35,6 +35,9 @@ pub struct Config {
     pub tuned_output: Option<(u32, u32)>,
     /// Stable releases only, or pre-releases too (both signed and checked alike).
     pub channel: crate::update::Channel,
+    /// The release installed although it changed the updater's security code: update checks stay
+    /// off, and the Updates tab asks to check it, until the player turns them on again.
+    pub security_review: Option<String>,
     /// Start the game with the mod SDK (`LARP_MOD_SDK`), which loads `mods\sdk\*.dll`.
     pub mods_sdk: bool,
     /// VI-Ultrawide (`LARP_ULTRAWIDE`): unset = on for a screen wider than 16:9.
@@ -62,6 +65,7 @@ impl Default for Config {
             tuned_upscale: None,
             tuned_output: None,
             channel: crate::update::Channel::Stable,
+            security_review: None,
             mods_sdk: false,
             ultrawide: None,
             discord_reports: false,
@@ -118,6 +122,9 @@ impl Config {
                 "scan_updates" => c.scan_updates = v != "no",
                 "ultrawide_size" => c.ultrawide_size = size(v),
                 "tuned_output" => c.tuned_output = size(v),
+                "security_review" => {
+                    c.security_review = (v != "none" && !v.is_empty()).then(|| v.to_owned())
+                }
                 "update_channel" => {
                     c.channel = if v == "prerelease" {
                         crate::update::Channel::PreRelease
@@ -151,7 +158,7 @@ impl Config {
         };
         let yes = |b: bool| if b { "yes" } else { "no" };
         let text = format!(
-            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\ntuned_output = {}\r\nupdate_channel = {}\r\n",
+            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\ntuned_output = {}\r\nupdate_channel = {}\r\nsecurity_review = {}\r\n",
             if self.updates { "on" } else { "off" },
             self.last_update_check,
             yes(self.nvidia_app_done),
@@ -172,6 +179,7 @@ impl Config {
                 crate::update::Channel::Stable => "stable",
                 crate::update::Channel::PreRelease => "prerelease",
             },
+            self.security_review.as_deref().unwrap_or("none"),
         );
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);

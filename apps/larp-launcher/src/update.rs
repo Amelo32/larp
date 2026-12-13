@@ -26,6 +26,134 @@ pub struct Release {
     pub sums_url: String,
     pub sig_url: Option<String>,
     pub notes: String,
+    /// Whether this release changes the updater's security code, against the installed release
+    /// ([`review`]); set by the check, `None` until then.
+    pub review: Option<Review>,
+}
+
+/// The files that make the updater safe: the signature and checksum checks, the fork's key and
+/// the install ([`install`], [`extract`]), the scan of a download, the signing tool, the release
+/// and baseline workflows that sign, the packaging, and the launcher's dependencies (the crypto
+/// crates). A release that changes any of them is flagged before it can be installed.
+pub const SECURITY_FILES: &[&str] = &[
+    "apps/larp-launcher/src/update.rs",
+    "apps/larp-launcher/src/scan.rs",
+    "apps/larp-launcher/src/bin/larp-sign.rs",
+    "apps/larp-launcher/Cargo.toml",
+    ".github/workflows/release-fork.yml",
+    ".github/workflows/sign-baseline.yml",
+    "tools/package-fork.ps1",
+];
+
+/// One security file a release changes: lines added and removed, or the file gone or new.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Touched {
+    pub path: &'static str,
+    pub added: usize,
+    pub removed: usize,
+    pub gone: bool,
+    pub new: bool,
+}
+
+/// What a release does to the updater's security code, against the installed release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Review {
+    /// None of [`SECURITY_FILES`] differs.
+    Clean,
+    /// These differ: the player checks them on GitHub before installing.
+    Flagged {
+        from: String,
+        to: String,
+        files: Vec<Touched>,
+    },
+    /// The comparison could not be made (no release installed, GitHub unreachable): treated as
+    /// flagged, since nothing shows the security code is unchanged.
+    Unchecked(String),
+}
+
+impl Review {
+    /// Whether the player must check the changes before installing.
+    pub fn needs_review(&self) -> bool {
+        !matches!(self, Review::Clean)
+    }
+}
+
+/// The tag of the installed version (`1.5.2` -> `fork-v1.5.2`), or `None` for a build that is
+/// not a release (a dated local build, an unknown version).
+pub fn installed_tag(have: &str) -> Option<String> {
+    let v = have.trim().trim_start_matches("fork-").trim_start_matches('v');
+    let (numbers, _, _) = version_key(v)?;
+    (numbers.len() == 3 && numbers[0] < 1000).then(|| format!("fork-v{v}"))
+}
+
+/// Lines added and removed between two versions of a file, as a multiset of lines (line ends
+/// and trailing spaces left out): enough to show that something was taken away.
+pub fn touched(path: &'static str, old: &[u8], new: &[u8]) -> Touched {
+    use std::collections::HashMap;
+    let lines = |b: &[u8]| -> HashMap<String, usize> {
+        let mut m = HashMap::new();
+        for l in String::from_utf8_lossy(b).lines() {
+            *m.entry(l.trim_end().to_owned()).or_insert(0) += 1;
+        }
+        m
+    };
+    let (a, b) = (lines(old), lines(new));
+    let count = |x: &HashMap<String, usize>, y: &HashMap<String, usize>| -> usize {
+        x.iter().map(|(l, n)| n.saturating_sub(*y.get(l).unwrap_or(&0))).sum()
+    };
+    Touched { path, added: count(&b, &a), removed: count(&a, &b), gone: false, new: false }
+}
+
+/// A file of the fork's repository at `tag`: `Ok(None)` when the tag has no such file.
+fn file_at(tag: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let url = format!("https://raw.githubusercontent.com/{REPO}/{tag}/{path}");
+    match agent().get(&url).header("User-Agent", "LarpLauncher").call() {
+        Ok(mut resp) => {
+            let mut out = Vec::new();
+            resp.body_mut()
+                .as_reader()
+                .take(8 << 20)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("{url}: {e}"))?;
+            Ok(Some(out))
+        }
+        Err(ureq::Error::StatusCode(404)) => Ok(None),
+        Err(e) => Err(format!("{url}: {e}")),
+    }
+}
+
+/// Compares [`SECURITY_FILES`] at the installed release and at `tag`, from the repository's
+/// tagged sources on GitHub (not from the release itself, which its own workflow made).
+pub fn review(have: &str, tag: &str) -> Review {
+    let Some(from) = installed_tag(have) else {
+        return Review::Unchecked(format!(
+            "the installed version ({}) is not a release of the fork, so there is nothing to compare with",
+            if have.is_empty() { "unknown" } else { have }
+        ));
+    };
+    let mut files = Vec::new();
+    for &path in SECURITY_FILES {
+        let (old, new) = match (file_at(&from, path), file_at(tag, path)) {
+            (Ok(o), Ok(n)) => (o, n),
+            (Err(e), _) | (_, Err(e)) => return Review::Unchecked(e),
+        };
+        match (old, new) {
+            (Some(o), Some(n)) => {
+                let t = touched(path, &o, &n);
+                if t.added + t.removed > 0 {
+                    files.push(t);
+                }
+            }
+            (Some(o), None) => files.push(Touched { gone: true, ..touched(path, &o, b"") }),
+            (None, Some(n)) => files.push(Touched { new: true, ..touched(path, b"", &n) }),
+            (None, None) => {}
+        }
+    }
+    if files.is_empty() {
+        Review::Clean
+    } else {
+        Review::Flagged { from, to: tag.to_owned(), files }
+    }
 }
 
 /// The installed version: `VERSION.txt` beside the launcher (the package writes it).
@@ -135,6 +263,7 @@ fn release_of(v: &serde_json::Value) -> Result<Release, String> {
         sums_url,
         sig_url,
         notes,
+        review: None,
     })
 }
 
@@ -401,6 +530,27 @@ mod tests {
         assert!(newer("fork-v1.5.1", "fork-v1.5.0"));
         assert!(newer("fork-v1.5.1", ""));
         assert!(!newer("latest", "1.5.0"));
+    }
+
+    #[test]
+    fn a_security_file_change_counts_what_was_taken_away() {
+        let old = b"verify_signature(&sums)?;\r\ncheck_sum(&zip)?;\r\nextract(zip)\r\n";
+        let new = b"check_sum(&zip)?;\nextract(zip)\nlog(done)\n";
+        let t = super::touched("update.rs", old, new);
+        assert_eq!((t.added, t.removed), (1, 1));
+        // the same lines with other line ends: unchanged
+        let same = super::touched("update.rs", old, b"verify_signature(&sums)?;\ncheck_sum(&zip)?;\nextract(zip)\n");
+        assert_eq!((same.added, same.removed), (0, 0));
+    }
+
+    #[test]
+    fn only_a_release_has_a_tag_to_compare_with() {
+        use super::installed_tag;
+        assert_eq!(installed_tag("1.5.2").as_deref(), Some("fork-v1.5.2"));
+        assert_eq!(installed_tag("1.6.0-pre.2").as_deref(), Some("fork-v1.6.0-pre.2"));
+        assert_eq!(installed_tag("fork-v1.5.1").as_deref(), Some("fork-v1.5.1"));
+        assert_eq!(installed_tag("20261212-35ad86c"), None);
+        assert_eq!(installed_tag(""), None);
     }
 
     #[test]

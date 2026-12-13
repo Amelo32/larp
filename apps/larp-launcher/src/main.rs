@@ -120,6 +120,10 @@ struct App {
     settings_at: Instant,
     on_top: bool,
     confirm_updates: bool,
+    /// The release whose security changes the player ticked as checked.
+    reviewed: Option<String>,
+    /// A flagged release being installed: on success, update checks turn off until it is checked.
+    installing_flagged: Option<String>,
     release: Arc<Mutex<Option<Result<update::Release, String>>>>,
     game_running: bool,
     /// Tuned rows the player keeps out of Apply (their own choice stays).
@@ -182,6 +186,8 @@ impl App {
             settings_at: long_ago(),
             on_top: false,
             confirm_updates: false,
+            reviewed: None,
+            installing_flagged: None,
             release: Arc::new(Mutex::new(None)),
             game_running: false,
             skip: std::collections::BTreeSet::new(),
@@ -214,9 +220,17 @@ impl App {
         self.cfg.last_update_check = util::day_number();
         self.cfg.save(&self.paths.config_file());
         let (slot, c, channel) = (self.release.clone(), ctx.clone(), self.cfg.channel);
+        let have = update::installed(&self.paths.root);
         *slot.lock().unwrap() = None;
         std::thread::spawn(move || {
-            *slot.lock().unwrap() = Some(update::latest(channel));
+            // Any release other than the installed one is compared for the updater's security code.
+            let found = update::latest(channel).map(|mut rel| {
+                if update::installed_tag(&have).as_deref() != Some(rel.tag.as_str()) {
+                    rel.review = Some(update::review(&have, &rel.tag));
+                }
+                rel
+            });
+            *slot.lock().unwrap() = Some(found);
             c.request_repaint();
         });
         // A newer signed tuning baseline comes with the daily check.
@@ -364,6 +378,11 @@ impl App {
             if was_baseline {
                 self.reload_baseline();
             }
+            let flagged = self.installing_flagged.take();
+            if updated && let Some(tag) = flagged {
+                self.cfg.updates = false;
+                self.cfg.security_review = Some(tag);
+            }
             if updated {
                 self.cfg.save(&self.paths.config_file());
                 let restarted = self.ctx.clone().ok_or_else(|| "no window".to_owned()).and_then(|c| restart(&c));
@@ -480,6 +499,52 @@ impl App {
                 })
                 .weak(),
             );
+        });
+    }
+
+    /// The warning for a release that changes the updater's security code: which files, by how
+    /// many lines, where to read the changes, and the box the player ticks once they did.
+    fn security_review_box(&mut self, ui: &mut egui::Ui, rel: &update::Release) {
+        ui.add_space(4.0);
+        ui.group(|ui| {
+            match &rel.review {
+                Some(update::Review::Flagged { from, to, files }) => {
+                    ui.colored_label(ORANGE, RichText::new("⚠ This update changes the updater's security code").strong());
+                    ui.label(format!("Against your {from}, {to} changes:"));
+                    for f in files {
+                        let what = if f.gone {
+                            "REMOVED".to_owned()
+                        } else if f.new {
+                            format!("new file, {} lines", f.added)
+                        } else {
+                            format!("+{} / -{} lines", f.added, f.removed)
+                        };
+                        let line = format!("  {}: {what}", f.path);
+                        if f.gone || f.removed > 0 {
+                            ui.colored_label(ORANGE, line);
+                        } else {
+                            ui.label(line);
+                        }
+                    }
+                    ui.hyperlink_to(
+                        format!("Read the changes from {from} to {to} on GitHub"),
+                        format!("https://github.com/{}/compare/{from}...{to}", update::REPO),
+                    );
+                }
+                Some(update::Review::Unchecked(why)) => {
+                    ui.colored_label(ORANGE, RichText::new("⚠ Could not check whether this update changes the updater's security code").strong());
+                    ui.label(RichText::new(why).weak());
+                    ui.hyperlink_to("The fork's releases on GitHub", format!("https://github.com/{}/releases", update::REPO));
+                }
+                _ => {
+                    ui.label("Checking the updater's security code…");
+                }
+            }
+            ui.label(RichText::new("Before installing, read these changes and make sure they only improve the updater and remove nothing: the signature check, the checksum check, the fork's key and the security scan must all still be there and still be used. If you are not sure, ask on the fork's page. After installing it, update checks stay off until you turn them on again.").weak());
+            let mut ok = self.reviewed.as_deref() == Some(rel.tag.as_str());
+            if ui.checkbox(&mut ok, "I read these changes: they only improve the updater").changed() {
+                self.reviewed = ok.then(|| rel.tag.clone());
+            }
         });
     }
 
@@ -1566,6 +1631,12 @@ impl App {
             }
         }
         ui.label(RichText::new("Off by default. An update is installed only when you press Install, and only if it is signed with the fork's key and its checksum matches. Your settings, saves, cache and game folder are never touched, and the replaced files are kept in backups\\.").weak());
+        if let Some(tag) = self.cfg.security_review.clone() {
+            ui.add_space(6.0);
+            ui.colored_label(ORANGE, RichText::new(format!("⚠ {tag} changed the updater's security code, so update checks were turned off.")).strong());
+            ui.label(RichText::new("Check those changes on the fork's GitHub page (the release's source, in the files the warning listed) and make sure they only improve the updater: the signature check, the checksum check, the fork's key and the security scan must all still be there and still be used. Then turn update checks on again above.").weak());
+            ui.hyperlink_to("Open the fork's changes on GitHub", format!("https://github.com/{}/commits/{tag}", update::REPO));
+        }
         if self.cfg.updates {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1616,17 +1687,27 @@ impl App {
                                 .strong(),
                             );
                             ui.label(RichText::new("Since v1.4.2 every release is signed by the fork's GitHub workflow. A release without a signature means that signing was turned off or removed, or the release was not made by that workflow. Do not install it unless the fork's page says why; to install it anyway, download the UPDATE zip from the releases page yourself and use \"Install an update zip…\" (it checks the zip against the release's checksums only).").weak());
-                        } else if ui
-                            .add_enabled(
-                                self.job.is_none() && !self.game_running,
-                                egui::Button::new("Install (verified)"),
-                            )
-                            .clicked()
-                        {
-                            let (root, scan) = (self.paths.root.clone(), self.cfg.scan_updates);
-                            self.job = Some(Job::spawn(ctx, "Update", move |say| {
-                                update::install(&root, &rel, scan, say)
-                            }));
+                        } else {
+                            // A release that changes the updater's security code (or that could not
+                            // be compared) is installed only once the player has checked it.
+                            let flagged = rel.review.as_ref().is_none_or(update::Review::needs_review);
+                            if flagged {
+                                self.security_review_box(ui, &rel);
+                            }
+                            let checked = !flagged || self.reviewed.as_deref() == Some(rel.tag.as_str());
+                            if ui
+                                .add_enabled(
+                                    self.job.is_none() && !self.game_running && checked,
+                                    egui::Button::new("Install (verified)"),
+                                )
+                                .clicked()
+                            {
+                                self.installing_flagged = flagged.then(|| rel.tag.clone());
+                                let (root, scan) = (self.paths.root.clone(), self.cfg.scan_updates);
+                                self.job = Some(Job::spawn(ctx, "Update", move |say| {
+                                    update::install(&root, &rel, scan, say)
+                                }));
+                            }
                         }
                     } else {
                         ui.label(format!("Up to date ({}).", rel.tag));
@@ -1662,6 +1743,8 @@ impl App {
                 self.confirm_updates = false;
                 if yes {
                     self.cfg.updates = true;
+                    // (turning them on again is the player's word that the flagged release was checked)
+                    self.cfg.security_review = None;
                     self.cfg.save(&self.paths.config_file());
                     self.check_updates(ctx);
                 }
