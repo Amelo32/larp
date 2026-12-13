@@ -172,6 +172,11 @@ fn version_key(v: &str) -> Option<(Vec<u32>, bool, u32)> {
     Some((numbers, pre.is_none(), pre_number))
 }
 
+/// Whether `v` (1.6.0-pre.1, fork-v1.6.0-pre.1) is a pre-release: a version with a suffix.
+pub fn is_pre_release(v: &str) -> bool {
+    version_key(v).is_some_and(|(_, stable, _)| !stable)
+}
+
 /// Whether `tag` (fork-v1.3.0, fork-v1.6.0-pre.1) is newer than `have` (v1.2.0 / fork-v1.2.0 /
 /// 1.6.0-pre.1 / empty or unreadable: anything is newer).
 pub fn newer(tag: &str, have: &str) -> bool {
@@ -396,6 +401,16 @@ mod tests {
         assert!(newer("fork-v1.5.1", "fork-v1.5.0"));
         assert!(newer("fork-v1.5.1", ""));
         assert!(!newer("latest", "1.5.0"));
+    }
+
+    #[test]
+    fn only_a_suffixed_version_is_a_pre_release() {
+        use super::is_pre_release;
+        assert!(is_pre_release("1.6.0-pre.1"));
+        assert!(is_pre_release("fork-v1.6.0-pre.2"));
+        assert!(!is_pre_release("1.5.2"));
+        assert!(!is_pre_release("fork-v1.5.2"));
+        assert!(!is_pre_release(""));
     }
 
     use super::*;
