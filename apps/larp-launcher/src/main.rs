@@ -124,6 +124,9 @@ struct App {
     reviewed: Option<String>,
     /// A flagged release being installed: on success, update checks turn off until it is checked.
     installing_flagged: Option<String>,
+    /// An update zip chosen by hand, its release and that release's security review (filled by
+    /// a thread): installed once the review is clean or the player ticked it as checked.
+    zip_pick: Option<(std::path::PathBuf, String, Arc<Mutex<Option<update::Review>>>)>,
     release: Arc<Mutex<Option<Result<update::Release, String>>>>,
     game_running: bool,
     /// Tuned rows the player keeps out of Apply (their own choice stays).
@@ -188,6 +191,7 @@ impl App {
             confirm_updates: false,
             reviewed: None,
             installing_flagged: None,
+            zip_pick: None,
             release: Arc::new(Mutex::new(None)),
             game_running: false,
             skip: std::collections::BTreeSet::new(),
@@ -504,10 +508,10 @@ impl App {
 
     /// The warning for a release that changes the updater's security code: which files, by how
     /// many lines, where to read the changes, and the box the player ticks once they did.
-    fn security_review_box(&mut self, ui: &mut egui::Ui, rel: &update::Release) {
+    fn security_review_box(&mut self, ui: &mut egui::Ui, review: Option<&update::Review>, tag: &str) {
         ui.add_space(4.0);
         ui.group(|ui| {
-            match &rel.review {
+            match review {
                 Some(update::Review::Flagged { from, to, files }) => {
                     ui.colored_label(ORANGE, RichText::new("⚠ This update changes the updater's security code").strong());
                     ui.label(format!("Against your {from}, {to} changes:"));
@@ -541,11 +545,50 @@ impl App {
                 }
             }
             ui.label(RichText::new("Before installing, read these changes and make sure they only improve the updater and remove nothing: the signature check, the checksum check, the fork's key and the security scan must all still be there and still be used. If you are not sure, ask on the fork's page. After installing it, update checks stay off until you turn them on again.").weak());
-            let mut ok = self.reviewed.as_deref() == Some(rel.tag.as_str());
+            let mut ok = self.reviewed.as_deref() == Some(tag);
             if ui.checkbox(&mut ok, "I read these changes: they only improve the updater").changed() {
-                self.reviewed = ok.then(|| rel.tag.clone());
+                self.reviewed = ok.then(|| tag.to_owned());
             }
         });
+    }
+
+    /// A zip chosen by hand: installed at once when its release leaves the updater's security
+    /// code as it is, else after the player ticked that they checked the changes.
+    fn zip_pick_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some((path, tag, slot)) = self.zip_pick.clone() else {
+            return;
+        };
+        let review = slot.lock().unwrap().clone();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let install = |app: &mut Self, flagged: bool| {
+            app.installing_flagged = flagged.then(|| tag.clone());
+            app.zip_pick = None;
+            let (root, scan, path) = (app.paths.root.clone(), app.cfg.scan_updates, path.clone());
+            app.job = Some(Job::spawn(ctx, "Update from zip", move |say| update::install_zip(&root, &path, scan, say)));
+        };
+        match review {
+            None => {
+                ui.label(format!("{name}: checking whether {tag} changes the updater's security code…"));
+            }
+            Some(update::Review::Clean) if self.job.is_none() => install(self, false),
+            Some(update::Review::Clean) => {}
+            Some(r) => {
+                ui.label(RichText::new(&name).strong());
+                self.security_review_box(ui, Some(&r), &tag);
+                let checked = self.reviewed.as_deref() == Some(tag.as_str());
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(checked && self.job.is_none() && !self.game_running, egui::Button::new("Install this zip"))
+                        .clicked()
+                    {
+                        install(self, true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.zip_pick = None;
+                    }
+                });
+            }
+        }
     }
 
     /// Sets the render size from play: in settings.ini, and as the tuned value.
@@ -1590,11 +1633,27 @@ impl App {
                 }
                 if ui.add_enabled(self.job.is_none() && !self.game_running, egui::Button::new("Install an update zip…")).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Fork update zip", &["zip"]).pick_file() {
-                        let (root, scan) = (self.paths.root.clone(), self.cfg.scan_updates);
-                        self.job = Some(Job::spawn(ctx, "Update from zip", move |say| update::install_zip(&root, &path, scan, say)));
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        match update::tag_of_zip(&name) {
+                            // The release it is checked against is compared for the updater's security code first.
+                            Some(tag) => {
+                                let slot = Arc::new(Mutex::new(None));
+                                let (s, t, c, have) = (slot.clone(), tag.clone(), ctx.clone(), update::installed(&self.paths.root));
+                                std::thread::spawn(move || {
+                                    *s.lock().unwrap() = Some(update::review(&have, &t));
+                                    c.request_repaint();
+                                });
+                                self.reviewed = None;
+                                self.zip_pick = Some((path, tag, slot));
+                            }
+                            None => {
+                                self.message = Some((false, format!("{name}: not a fork UPDATE or FULL zip by its name (larp-fork-v…-windows-nvidia-UPDATE.zip): nothing installed")));
+                            }
+                        }
                     }
                 }
             });
+            self.zip_pick_panel(ui, ctx);
         });
         let mut scan = self.cfg.scan_updates;
         if ui
@@ -1686,13 +1745,13 @@ impl App {
                                 )
                                 .strong(),
                             );
-                            ui.label(RichText::new("Since v1.4.2 every release is signed by the fork's GitHub workflow. A release without a signature means that signing was turned off or removed, or the release was not made by that workflow. Do not install it unless the fork's page says why; to install it anyway, download the UPDATE zip from the releases page yourself and use \"Install an update zip…\" (it checks the zip against the release's checksums only).").weak());
+                            ui.label(RichText::new("Since v1.4.2 every release is signed by the fork's GitHub workflow. A release without a signature means that signing was turned off or removed, or the release was not made by that workflow. Do not install it unless the fork's page says why; to install it anyway, download the UPDATE zip from the releases page yourself and use \"Install an update zip…\" (it checks the zip against the release's checksums and flags changes to the updater's security code, but cannot check a signature the release does not have).").weak());
                         } else {
                             // A release that changes the updater's security code (or that could not
                             // be compared) is installed only once the player has checked it.
                             let flagged = rel.review.as_ref().is_none_or(update::Review::needs_review);
                             if flagged {
-                                self.security_review_box(ui, &rel);
+                                self.security_review_box(ui, rel.review.as_ref(), &rel.tag);
                             }
                             let checked = !flagged || self.reviewed.as_deref() == Some(rel.tag.as_str());
                             if ui
