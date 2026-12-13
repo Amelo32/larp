@@ -255,19 +255,20 @@ fn allocate_staging<T>(
     }
 }
 
-/// `LARP_CARD_STAGING=1`: on native Windows too, staging goes to card
+/// `LARP_CARD_STAGING` (default on; `0` for system memory): on native Windows too, staging goes to card
 /// memory the CPU maps (resizable BAR, `D3D12_HEAP_TYPE_GPU_UPLOAD`) while
 /// card memory is within [`crate::cardmem::may_place`], so the copy queue
 /// copies card to card instead of reading system memory over PCIe; the
 /// graphics queue waits for those copies about 1 ms a frame on an RTX 5080
-/// at 4587x1920. A test switch: made the default where it measures faster
-/// and nothing looks wrong, removed otherwise.
+/// at 4587x1920. On by default in the pre-release that tests it; the switch
+/// goes when it measures faster and nothing looks wrong, and so does the
+/// default if not.
 fn card_staging() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_CARD_STAGING");
+        let on = larp_core::switch::asked("LARP_CARD_STAGING").unwrap_or(true);
         if on {
-            tracing::info!("staging: in card memory the CPU maps where it fits (LARP_CARD_STAGING=1)");
+            tracing::info!("staging: in card memory the CPU maps where it fits (LARP_CARD_STAGING=0 for system memory)");
         }
         on
     })
