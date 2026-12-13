@@ -38,6 +38,25 @@ These are the translation targets: the game's own programs as larp translated th
 
 ## The translator (larp-shader)
 
+- **16-bit float math is emulated in 32-bit, with a costly rounding step (lead #1).** The translator has no
+  16-bit types (`emit/shader.rs` `Types`: i1, i32, f32; no `UseNativeLowPrecision` flag). Each console
+  16-bit float operation (`v_add_f16`, `v_fma_f16`, the `v_pk_*` packed pairs via `packed16`, `valu16`)
+  widens its operands with `legacyF16ToF32`, computes in f32, then narrows the result with
+  `f16_narrow` -> `f16_bits_rne` (`emit/lower.rs` ~9223): about **26 integer instructions** per result
+  (min/max clamps, shifts, adds, compares, selects) to get round-to-nearest-even bit for bit, because
+  D3D lets the host's own `f32tof16` round toward zero (NVIDIA's, AMD's and WARP's do). So one
+  16-bit op costs about 30 instructions and several live temporaries instead of 1-3; a packed pair
+  about 60. RDNA2 titles use packed halves heavily in lighting and post effects. To measure: count
+  the narrowing sequences in the dumped DXIL of the heavy programs.
+  - Fix idea A: DXIL SM 6.2 native 16-bit types (`-enable-16bit-types`): `fptrunc float -> half` is
+    IEEE round-to-nearest-even, 1-2 instructions. Must be checked bit for bit against `f16_bits_rne`
+    for all 2^32 inputs on the GPU (NaN payloads: RDNA2 keeps the payload's top bits, quieted; f32
+    denormals read as zero; overflow to infinity) - patch the NaN case with a select if it differs.
+  - Fix idea B: compute the op itself in native f16 where that is exact (a single add/mul of two
+    halves rounded once equals f32-then-round, 24 bits > 2*11+2); FMA needs care (double rounding).
+  - The `round16 == 3` (toward zero) path has its own sequence; the title uses it around 16-bit
+    interpolation.
+
 - Output: DXIL SM 6.6. Descriptors through `ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]`,
   view lists in a raw buffer at `t<SLOT_TABLES>`, constants read as raw bytes of the title's heap.
   Compute that uses cross-lane operations declares the console's wave size (`WaveSize`).
