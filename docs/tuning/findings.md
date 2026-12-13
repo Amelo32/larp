@@ -27,7 +27,7 @@ starting point, not a rule. Newest findings first within each section.
 | DLSS model M (larp's default) | Best at 45% | Upscale 1.64 ms at 45%, 1.91 at 50%, 2.64 at 67% (4587x1920 output) |
 | DLSS model K (`LARP_DLSS_PRESET=K`) | Noisier, quickly | Upscale 1.35 ms at 45%: saves 0.3 ms, not seen in the whole frame. **Not worth it** |
 | DLSS model L | Not tested | NVIDIA's model for render sizes of about 33% and below; heavier than M |
-| Ray Reconstruction on | Cleaner ray-traced reflections | Upscale 3.4 ms at 38% against 2.3 ms without at 50%: about **+1.1 ms** |
+| Ray Reconstruction on (with the 1.6.1-pre.3 reflection fix) | **A must**: the picture looks clearly better, reflections on the car calm | Upscale 2.99 ms against 1.64 without, both at 45%: **+1.35 ms** |
 
 ## Frame generation
 
@@ -50,6 +50,12 @@ starting point, not a rule. Newest findings first within each section.
   and a quarter of those pixels each frame: thin branches stay grainy. Medium traces more, at a GPU
   cost not measured yet.
 - If reflections still look noisy: Ray Reconstruction model **E** (F10, next start) against F.
+
+## Combinations
+
+| Settings | Look | Result |
+|---|---|---|
+| DLDSR, DLSS 45%, Ray Reconstruction on, reflection quality medium, ray-traced sun shadows medium, moving reflections on, the free texture settings raised | Looks pretty good | **Does not hold 30 fps**: 27–29 fps base, GPU 94–97% busy, 26–28 ms a real frame on the GPU. Next: reflection quality back to the game's value (low), letting Ray Reconstruction clean the fewer rays |
 
 ## Video memory and textures
 
