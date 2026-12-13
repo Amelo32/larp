@@ -320,17 +320,31 @@ const UPSCALE_PERCENT: &[Choice] = &[
     c("100%", 1.00),
 ];
 
+/// The named DLSS modes and the render size each stands for; the first name of a size is the
+/// one shown beside it ([`upscaler_mode_name`]).
+pub const UPSCALER_MODE_NAMES: &[(&str, &str)] = &[
+    ("dlaa", "100%"),
+    ("native", "100%"),
+    ("ultra quality", "77%"),
+    ("quality", "67%"),
+    ("balanced", "58%"),
+    ("performance", "50%"),
+    ("ultra performance", "33%"),
+];
+
 /// The percentage an old `upscaler_mode` name stands for, else `value` as it is.
 pub fn upscaler_mode_alias(value: &str) -> &str {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "native" | "dlaa" => "100%",
-        "ultra quality" => "77%",
-        "quality" => "67%",
-        "balanced" => "58%",
-        "performance" => "50%",
-        "ultra performance" => "33%",
-        _ => value,
-    }
+    let name = value.trim().to_ascii_lowercase();
+    UPSCALER_MODE_NAMES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(value, |&(_, pct)| pct)
+}
+
+/// The DLSS mode an `upscaler_mode` percentage is exactly (`67%` is `quality`), else `None`.
+pub fn upscaler_mode_name(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    UPSCALER_MODE_NAMES.iter().find(|(_, pct)| *pct == value).map(|&(n, _)| n)
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
@@ -1099,5 +1113,31 @@ mod locale_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod upscaler_mode_name_tests {
+    use super::{upscaler_mode_alias, upscaler_mode_name};
+
+    #[test]
+    fn a_dlss_mode_size_has_its_name_and_the_name_reads_back() {
+        // DLSS's own ratios: DLAA 1.0, ultra quality 0.77, quality 0.667, balanced 0.58,
+        // performance 0.5, ultra performance 0.333.
+        for (pct, name) in [
+            ("100%", "dlaa"),
+            ("77%", "ultra quality"),
+            ("67%", "quality"),
+            ("58%", "balanced"),
+            ("50%", "performance"),
+            ("33%", "ultra performance"),
+        ] {
+            assert_eq!(upscaler_mode_name(pct), Some(name));
+            assert_eq!(upscaler_mode_alias(name), pct);
+        }
+        assert_eq!(upscaler_mode_alias("Native"), "100%");
+        assert_eq!(upscaler_mode_name("66%"), None);
+        assert_eq!(upscaler_mode_name("68%"), None);
+        assert_eq!(upscaler_mode_alias("61%"), "61%");
     }
 }

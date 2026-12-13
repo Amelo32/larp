@@ -535,6 +535,17 @@ fn ours(target: Target, value: Option<f64>) {
 }
 
 fn display_choice(target: Target, text: &str) -> String {
+    // A render size that is a DLSS mode's: its name beside it (`67% (quality)`).
+    if target == Target::UpscalerScale
+        && let Some(name) = larp_game::settings::upscaler_mode_name(text)
+    {
+        let shown = if name == "dlaa" {
+            "DLAA".to_owned()
+        } else {
+            larp_core::i18n::text(&format!("menu.choice.{}", name.replace(' ', "_"))).to_owned()
+        };
+        return format!("{text} ({shown})");
+    }
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -2081,6 +2092,22 @@ mod tests {
     }
 
     /// The only test of this module that switches `larp_core::i18n`.
+    #[test]
+    fn a_render_size_that_is_a_dlss_mode_shows_its_name() {
+        struct RestoreEnglish;
+        impl Drop for RestoreEnglish {
+            fn drop(&mut self) {
+                larp_core::i18n::set_language(Some("en"));
+            }
+        }
+        let _guard = RestoreEnglish;
+        larp_core::i18n::set_language(Some("en"));
+        assert_eq!(super::display_choice(Target::UpscalerScale, "67%"), "67% (quality)");
+        assert_eq!(super::display_choice(Target::UpscalerScale, "33%"), "33% (ultra performance)");
+        assert_eq!(super::display_choice(Target::UpscalerScale, "100%"), "100% (DLAA)");
+        assert_eq!(super::display_choice(Target::UpscalerScale, "68%"), "68%");
+    }
+
     #[test]
     fn display_text_localizes_title_defaults() {
         struct RestoreEnglish;
