@@ -62,13 +62,42 @@ fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// The latest release of the fork.
-pub fn latest() -> Result<Release, String> {
-    let body = get(
-        &format!("https://api.github.com/repos/{REPO}/releases/latest"),
-        4 << 20,
-    )?;
-    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+/// Which releases the launcher offers: stable ones, or pre-releases too. Both are built, signed
+/// and checked the same way ([`install`]); a pre-release is the next version before it is
+/// called stable (larpcity's newest work merged in, for testing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Channel {
+    #[default]
+    Stable,
+    PreRelease,
+}
+
+/// The latest release of the fork on `channel`: GitHub's latest (which is never a pre-release)
+/// for stable, the newest version of all its releases for pre-release.
+pub fn latest(channel: Channel) -> Result<Release, String> {
+    let api = format!("https://api.github.com/repos/{REPO}/releases");
+    let v: serde_json::Value = match channel {
+        Channel::Stable => {
+            serde_json::from_slice(&get(&format!("{api}/latest"), 4 << 20)?).map_err(|e| e.to_string())?
+        }
+        Channel::PreRelease => {
+            let all: serde_json::Value =
+                serde_json::from_slice(&get(&format!("{api}?per_page=30"), 8 << 20)?).map_err(|e| e.to_string())?;
+            all.as_array()
+                .ok_or("no release list")?
+                .iter()
+                .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+                .filter_map(|r| Some((version_key(r["tag_name"].as_str()?)?, r)))
+                .max_by(|a, b| a.0.cmp(&b.0))
+                .map(|(_, r)| r.clone())
+                .ok_or("no release")?
+        }
+    };
+    release_of(&v)
+}
+
+/// The release a GitHub release object describes: its tag, UPDATE zip, checksums and signature.
+fn release_of(v: &serde_json::Value) -> Result<Release, String> {
     let tag = v["tag_name"]
         .as_str()
         .ok_or("no tag in the release")?
@@ -123,17 +152,34 @@ pub fn fetch_baseline() -> Result<String, String> {
     String::from_utf8(text).map_err(|_| "the baseline is not text".to_owned())
 }
 
-/// Whether `tag` (fork-v1.3.0) is newer than `have` (v1.2.0 / fork-v1.2.0 / empty).
-pub fn newer(tag: &str, have: &str) -> bool {
-    let parse = |s: &str| -> Vec<u32> {
-        s.trim_start_matches("fork-")
-            .trim_start_matches('v')
-            .split(['.', '-'])
-            .map_while(|p| p.parse().ok())
-            .collect()
+/// A version's order: its numbers, then a stable release after the pre-releases of the same
+/// numbers, then the pre-release's own number (`1.5.1` < `1.6.0-pre.1` < `1.6.0-pre.2` < `1.6.0`).
+/// `fork-` and `v` in front are left out; `None` for a version with no numbers.
+fn version_key(v: &str) -> Option<(Vec<u32>, bool, u32)> {
+    let v = v.trim().trim_start_matches("fork-").trim_start_matches('v');
+    let (core, pre) = match v.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (v, None),
     };
-    let (a, b) = (parse(tag), parse(have));
-    !a.is_empty() && (b.is_empty() || a > b)
+    let numbers: Vec<u32> = core.split('.').map_while(|p| p.parse().ok()).collect();
+    if numbers.is_empty() {
+        return None;
+    }
+    let pre_number = pre.map_or(0, |p| {
+        let digits: String = p.chars().rev().take_while(char::is_ascii_digit).collect();
+        digits.chars().rev().collect::<String>().parse().unwrap_or(0)
+    });
+    Some((numbers, pre.is_none(), pre_number))
+}
+
+/// Whether `tag` (fork-v1.3.0, fork-v1.6.0-pre.1) is newer than `have` (v1.2.0 / fork-v1.2.0 /
+/// 1.6.0-pre.1 / empty or unreadable: anything is newer).
+pub fn newer(tag: &str, have: &str) -> bool {
+    match (version_key(tag), version_key(have)) {
+        (Some(a), Some(b)) => a > b,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
 }
 
 /// Checks `sums` against its signature with the fork's key.
@@ -337,6 +383,21 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_pre_release_sorts_between_the_release_before_and_its_own_stable() {
+        use super::newer;
+        assert!(newer("fork-v1.6.0-pre.1", "1.5.1"));
+        assert!(newer("fork-v1.6.0-pre.2", "1.6.0-pre.1"));
+        assert!(newer("fork-v1.6.0", "1.6.0-pre.2"));
+        assert!(!newer("fork-v1.6.0-pre.1", "1.6.0"));
+        assert!(!newer("fork-v1.5.1", "1.6.0-pre.1"));
+        assert!(!newer("fork-v1.5.1", "fork-v1.5.1"));
+        assert!(newer("fork-v1.5.1", "fork-v1.5.0"));
+        assert!(newer("fork-v1.5.1", ""));
+        assert!(!newer("latest", "1.5.0"));
+    }
+
     use super::*;
 
     #[test]
