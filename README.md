@@ -81,7 +81,7 @@
 
 `Play-TUNED-SeriesX-Gamepad-Xbox.bat` starts with exactly these values (`docs/launchers/profile/settings.ini`). This is every setting it changes from the default. Anything not listed stays at **default**. To set them by hand in another launcher, open the settings in game: **LARP Settings in the game's pause menu** (gamepad or mouse), or **F10** at any time.
 
-These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](docs/tuning/baseline.ini)), tuned on an RTX 5080 16 GB at 3440x1440. LarpLauncher's Graphics tab starts from them and lowers what a smaller card or memory cannot hold; the tuned launcher uses them as they are. The upscaler starts at **50%**: pick your own percentage in F10 (the Performance tab suggests one after you play), and keep the GPU at about 78% busy in the city. Your screen's own settings (resolution, HDR, exposure) are not part of the baseline. Default = the game's own value, or LarpCity's for the layer's options.
+These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](docs/tuning/baseline.ini)), tuned on an RTX 5080 16 GB at 3440x1440. LarpLauncher's Graphics tab starts from them and lowers what a smaller card or memory cannot hold; the tuned launcher uses them as they are. The upscaler starts at **50%**: pick your own percentage in F10 (the Performance tab suggests one after you play), and keep the GPU at about 78% busy in the city. Your screen's own settings (resolution, HDR, exposure) are not part of the baseline. What each setting costs and brings on that PC, as tested so far: [`docs/tuning/findings.md`](docs/tuning/findings.md). Default = the game's own value, or LarpCity's for the layer's options.
 
 | settings.ini key | Tuned | Default |
 |---|---|---|

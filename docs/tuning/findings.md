@@ -1,0 +1,76 @@
+# What each setting costs and brings: findings on the reference PC
+
+Tested on the reference PC: RTX 5080 16 GB, 32 GB RAM, a 3440x1440 screen played through DLDSR at
+4587x1920 (1.78x), HDR on, 30 fps base with 3x frame generation (about 90 fps shown). **Look** is what
+the player saw; **cost** is the GPU time a real frame took, read from the log with
+`LARP_CARD_TIMES=1` (`Play-With-GPU-Times.bat`). One PC and one player's eyes: treat them as a
+starting point, not a rule. Newest findings first within each section.
+
+## Output size: DLDSR against the screen's own resolution
+
+| Setup | Render size | Look | Cost |
+|---|---|---|---|
+| DLDSR 4587x1920, DLSS at 45% | 2064x864 | **Better** than native at 67%: cleaner edges, trees and wires, sharper textures | GPU 24.3 ms a real frame (26 ms in busy scenes) of 33.3 |
+| Native 3440x1440, DLSS at 67% | 2305x965 | Softer than DLDSR at 45% | GPU 26.2 ms (29 ms busy) |
+
+- With DLDSR, DLSS rebuilds the picture at the larger size and the driver's DLDSR filter brings it down
+  to the screen: that, not the render size, is most of the difference. So keep DLDSR and **lower the
+  render percentage** (45% renders fewer pixels than native at 67%).
+- What grows with the output size: DLSS upscaling, frame generation (two frames made at 4587x1920 in
+  3x), and the game's effects after the upscale (about 2.5 ms). The game's own rendering (lighting,
+  shadows, geometry) follows only the render size.
+
+## Upscaler
+
+| Setting | Look | Cost |
+|---|---|---|
+| DLSS model M (larp's default) | Best at 45% | Upscale 1.64 ms at 45%, 1.91 at 50%, 2.64 at 67% (4587x1920 output) |
+| DLSS model K (`LARP_DLSS_PRESET=K`) | Noisier, quickly | Upscale 1.35 ms at 45%: saves 0.3 ms, not seen in the whole frame. **Not worth it** |
+| DLSS model L | Not tested | NVIDIA's model for render sizes of about 33% and below; heavier than M |
+| Ray Reconstruction on | Cleaner ray-traced reflections | Upscale 3.4 ms at 38% against 2.3 ms without at 50%: about **+1.1 ms** |
+
+## Frame generation
+
+| Setting | Look | Cost |
+|---|---|---|
+| 3x | Smooth 90 fps from 30 | Most of the about 5 ms that runs with the present, at 4587x1920 |
+| 2x | Not tested yet | Expected about 2 ms less than 3x (one frame made instead of two); 60 fps shown |
+| Frame generation preset B (NVIDIA app override) | Player's choice; not compared yet | larp cannot read it from the log. The override is kept across larp updates (the driver profile matches `larp.exe` at its path); redo it after moving the folder or a clean driver install |
+| Moving shadows (`fg_shadow_motion`) | Shadows under moving cars and people no longer drag in generated frames. An earlier version flickered while driving; the current one keeps a pick only where most of its neighbours agree | Small. Needs DLSS upscaling, **not** Ray Reconstruction |
+| Moving reflections (`fg_reflection_motion`) | Reflections slide with the street instead of jumping each real frame | Small. Needs **Ray Reconstruction on**; does nothing without it |
+| Object separation (`fg_object_separation`) | Aimed at ghosting where wheels meet the road. Tried 10, 40 (Streamline's default), 20 and 5; the player stayed on 20. No clear winner yet | None |
+| HUD-less input (automatic, 1.6.1-pre.3) | Speedometer, minimap and prompts kept out of the generated motion | None: the scene layer the game already presents is given as is |
+
+## Reflections
+
+- **Noisy reflections of trees on the car while driving** were mostly larp's: Ray Reconstruction was
+  told a reflection stays on the paint of a moving car while it slides across it, and reused the
+  wrong history. Fixed in 1.6.1-pre.3; with Ray Reconstruction off the game's own filter is used.
+- At **reflection quality low** (the game's value) the game traces reflections at half the render size
+  and a quarter of those pixels each frame: thin branches stay grainy. Medium traces more, at a GPU
+  cost not measured yet.
+- If reflections still look noisy: Ray Reconstruction model **E** (F10, next start) against F.
+
+## Video memory and textures
+
+| Finding | Effect |
+|---|---|
+| Windows' video memory budget for the game falls from 15.2 GB to about 12.4–13 GB in play | Other programs (browser, overlays, the desktop at DLDSR size) hold about 3 GB of the card |
+| larp thinned far textures (blurred) every few minutes on this 16 GB card | Caused by the budget above, not by the game's texture pool (about 3.4 of 6.2 GB) |
+| Shared render-target memory (`LARP_ALIAS_SHARE=1`, `scripts\7-Play-Shared-Pool-Test.bat`) | The game's 649 temporary targets in 948 MB instead of 2729 MB; video memory in use 10.5–11 GB instead of about 11.8; far textures thinned once in 30 minutes instead of every few. No visual problem seen |
+| With DLDSR at 45%: 10.4 of 13.3 GB in use | About 3 GB free: texture settings (streaming quality, texture distance, hair memory, imposters, people and vehicle textures) use memory, not GPU time. Keep the F9 panel's VRAM under about 12 GB |
+| Closing the browser and other programs that use the card | Gives the game back part of those 3 GB |
+
+## Memory (RAM)
+
+- At outputs past 4K the ultrawide support sizes the game's render-target pool before larp does; larp
+  used to commit it (about 1.6 GB). From 1.6.1-pre.2 it is reserved only.
+- The process commits about 27–28 GB in a long session; RAM in use reached 27 of 31.7 GB with other
+  programs open.
+
+## Still to test
+
+One setting at a time from the game's own values, 30 seconds standing and 30 seconds driving at one
+spot, cost from the log: reflection quality medium and high, ray-traced sun shadows medium, lighting
+high, screen-space samples 4, sun screen-space shadows 3, distant-light ray-traced shadows on, and
+frame generation 2x against 3x.
