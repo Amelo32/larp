@@ -871,6 +871,18 @@ struct Sum {
 struct QueueSums {
     marks: std::collections::HashMap<String, Sum>,
     phases: std::collections::HashMap<&'static str, Sum>,
+    /// Ticks by render phase and what ran in it, draws by their last
+    /// stage's program ([`last_stage`]): which passes make a phase's time.
+    by_phase: std::collections::HashMap<(&'static str, String), u64>,
+}
+
+/// A mark's name with draws named by their last stage's program (the pixel
+/// program where there is one), as the report's list of draws has them.
+fn last_stage(name: &str) -> &str {
+    match name.strip_prefix(DRAWS) {
+        Some(programs) => programs.rsplit(" + ").next().unwrap_or(programs),
+        None => name,
+    }
 }
 
 /// [`QueueSums`] per host queue.
@@ -912,6 +924,13 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+        let key = (mark.scope.unwrap_or(OUTSIDE_PHASES), last_stage(mark.name.as_ref()));
+        match entry.by_phase.get_mut(&(key.0, key.1.to_owned())) {
+            Some(sum) => *sum += ticks,
+            None => {
+                entry.by_phase.insert((key.0, key.1.to_owned()), ticks);
+            }
+        }
     }
     accumulate_phase_spans(&mut entry.phases, marks, t);
 }
@@ -1068,7 +1087,7 @@ pub(crate) fn report() {
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let Some(QueueSums { marks: sums, phases: phase_sums }) = take_sums(queue) else {
+        let Some(QueueSums { marks: sums, phases: phase_sums, by_phase }) = take_sums(queue) else {
             continue;
         };
         let Some(hz) = hz else {
@@ -1077,6 +1096,7 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        phase_report(queue, frames, by_phase, &ms);
         phases_all.extend(
             phase_sums
                 .into_iter()
@@ -1180,6 +1200,41 @@ pub(crate) fn report() {
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
+
+/// With `LARP_CARD_TIMES`: the heaviest render phases of a queue, each with
+/// the heaviest things that ran in it, as ms a frame.
+fn phase_report(
+    queue: usize,
+    frames: f64,
+    by_phase: std::collections::HashMap<(&'static str, String), u64>,
+    ms: &impl Fn(u64) -> f64,
+) {
+    let mut phases: std::collections::HashMap<&'static str, (u64, Vec<(u64, String)>)> = Default::default();
+    for ((phase, name), ticks) in by_phase {
+        let entry = phases.entry(phase).or_default();
+        entry.0 += ticks;
+        entry.1.push((ticks, name));
+    }
+    let mut phases: Vec<_> = phases.into_iter().collect();
+    phases.sort_by_key(|(_, (ticks, _))| std::cmp::Reverse(*ticks));
+    let text: Vec<String> = phases
+        .into_iter()
+        .take(12)
+        .map(|(phase, (ticks, mut what))| {
+            what.sort_by_key(|(ticks, _)| std::cmp::Reverse(*ticks));
+            let what: Vec<String> =
+                what.iter().take(8).map(|(ticks, name)| format!("{name} {:.3}", ms(*ticks) / frames)).collect();
+            format!("{phase} {:.3}: {}", ms(ticks) / frames, what.join(", "))
+        })
+        .collect();
+    if !text.is_empty() {
+        tracing::info!(
+            "the card's time by render phase and what ran in it (LARP_CARD_TIMES), {} queue, per frame as ms a frame: {}",
+            ["graphics", "compute"][queue],
+            text.join(" | ")
+        );
+    }
+}
 
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.
