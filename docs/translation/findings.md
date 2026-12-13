@@ -29,6 +29,30 @@ which shares `shaders`, `dstorage`, `images` but holds no pipeline list, else th
   the L1TEX path (Long Scoreboard) instead of the constant cache. Route: give uniform constant reads
   a real constant buffer view where the bytes allow it.
 
+## Constant reads (lead for the 40% memory waits)
+
+Loads in the dumped heavy programs, by whether the address is warp-uniform (built from constants,
+root constants, `waveReadLaneFirst`, the fixed raw view of title memory `t252` and loads at uniform
+addresses): mesh df4b2c77 202 uniform raw / 78 per-lane raw / 37 samples; mesh a6a6702e 174 / 48 /
+31; opaque 19acd330 148 / 131 / 29; water 915ed81e 253 / 10 / 40; lighting 940c2635 118 / 23 / 7,
+f0c91b4d 114 / 5 / 1, 34fb51b8 99 / 0 / 1; grass ps 24 / 0 / 3. Most loads are the console's scalar
+constant reads, emitted as `rawBufferLoad` on `t252`: on NVIDIA the L1TEX path (Long Scoreboard),
+not the constant cache.
+
+Design: constant-buffer views over the fed heap in overlapping 64 KB windows every 32 KB (about
+5,600 descriptors for 174 MB, made once), and a uniform raw load at byte A as
+`cbufferLoadLegacy(window A >> 15, row (A & 0x7FFF) >> 4)` with the dword picked: the same bits.
+Open point: ranges the GPU writes (`cards_own`, frame heaps 4 and 5) need the constant cache
+invalidated after those writes, or stay on the raw path.
+
+## Variable-rate shading
+
+F10 `vrs_enabled` sets the game's own flag, but larp drops the game's shading-rate call: console
+list method slot 124 (`0x3e0`; `0x3f0`/`0x400` on newer lists) is `ignored_state` in
+`crates/larp-gpu/src/list.rs`. The RTX 5080 has VRS tier 2 (per-draw rate, per-primitive rate,
+screen-space rate image with 16x16 tiles). Next: log what the game passes, then map it to
+`RSSetShadingRate` (and a rate image if it uses one).
+
 ## Three theoretical routes to a large gain (2026-12-13, from comparable problems)
 
 Whole-run numbers from `larp translate shaders.rpf`: 32.5 M vector instructions, **3.53 M guarded**
