@@ -2,6 +2,8 @@ name: Fork release zip
 
 # Builds larp.exe from the source and packs the fork's FULL and UPDATE zips (tools/package-fork.ps1).
 # A pushed tag fork-v* (git tag fork-v1.0.0 && git push origin fork-v1.0.0) also publishes them as a GitHub release;
+# a tag with a suffix (fork-v1.6.0-pre.1) as a pre-release, built, signed and checked the same way, which only the
+# launcher's Pre-release channel offers;
 # a manual run (Actions > Fork release zip > Run workflow) only keeps them as a downloadable artifact.
 on:
   push:
@@ -45,10 +47,11 @@ jobs:
           $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}'.Substring(5) } else { "$(Get-Date -Format 'yyyyMMdd')-$((git rev-parse --short HEAD).Trim())" }
           "value=$v" >> $env:GITHUB_OUTPUT
 
-      # Players' pipeline cache is tied to larp.exe's exact bytes, and a rebuilt larp.exe always
-      # differs (it carries its commit). When nothing that goes into larp.exe changed since the
-      # last release, that release's larp.exe and replacement shaders are packed again, checked
-      # against its published SHA-256, so an update does not make every player recompile.
+      # Translated shaders and the driver's pipeline blobs are keyed by their content, but the
+      # warm list that lets a start skip over made pipelines is per larp.exe, and a rebuilt
+      # larp.exe always differs (it carries its commit). When nothing that goes into larp.exe
+      # changed since the last release, that release's larp.exe and replacement shaders are
+      # packed again, checked against its published SHA-256, so the first start stays as fast.
       - name: Reuse the last release's larp.exe when its sources did not change
         id: reuse
         if: github.ref_type == 'tag'
@@ -134,7 +137,7 @@ jobs:
           $sums = Get-Content dist/SHA256SUMS.txt -Raw
           $notes = @"
           LarpCity fork (branch local-131) $v, built from ${{ github.sha }} by this repository's workflow.
-          $(if ('${{ steps.reuse.outputs.from }}') { "larp.exe is the one of ${{ steps.reuse.outputs.from }} (no game code changed), so your pipeline cache stays valid: no recompile after this update." })
+          $(if ('${{ steps.reuse.outputs.from }}') { "larp.exe is the one of ${{ steps.reuse.outputs.from }} (no game code changed): the first start is as fast as before." })
 
           Made for higher-end NVIDIA PCs. First install: extract the FULL zip and start LarpLauncher.exe (Setup downloads NVIDIA DLSS, Streamline and the DirectX 12 Agility SDK from their official sources). Update: the launcher's Updates tab (signed releases only), or extract the UPDATE zip over your Larp folder.
           Setup and NVIDIA App settings: see the README.
@@ -145,4 +148,9 @@ jobs:
           ``````
           "@
           $files = @(Get-ChildItem dist/*.zip, dist/SHA256SUMS.txt* | ForEach-Object { $_.FullName })
-          gh release create '${{ github.ref_name }}' @files --title "Fork $v (Windows, NVIDIA)" --notes $notes
+          # A suffixed version (1.6.0-pre.1) is a pre-release: the launcher's Stable channel never sees it.
+          if ($v.Contains('-')) {
+            gh release create '${{ github.ref_name }}' @files --prerelease --title "Fork $v pre-release (Windows, NVIDIA)" --notes $notes
+          } else {
+            gh release create '${{ github.ref_name }}' @files --title "Fork $v (Windows, NVIDIA)" --notes $notes
+          }

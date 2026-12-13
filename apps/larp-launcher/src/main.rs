@@ -196,10 +196,10 @@ impl App {
     fn check_updates(&mut self, ctx: &egui::Context) {
         self.cfg.last_update_check = util::day_number();
         self.cfg.save(&self.paths.config_file());
-        let (slot, c) = (self.release.clone(), ctx.clone());
+        let (slot, c, channel) = (self.release.clone(), ctx.clone(), self.cfg.channel);
         *slot.lock().unwrap() = None;
         std::thread::spawn(move || {
-            *slot.lock().unwrap() = Some(update::latest());
+            *slot.lock().unwrap() = Some(update::latest(channel));
             c.request_repaint();
         });
         // A newer signed tuning baseline comes with the daily check.
@@ -1541,6 +1541,20 @@ impl App {
         ui.label(RichText::new("Off by default. An update is installed only when you press Install, and only if it is signed with the fork's key and its checksum matches. Your settings, saves, cache and game folder are never touched, and the replaced files are kept in backups\\.").weak());
         if self.cfg.updates {
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Channel:");
+                let before = self.cfg.channel;
+                ui.radio_value(&mut self.cfg.channel, update::Channel::Stable, "Stable");
+                ui.radio_value(&mut self.cfg.channel, update::Channel::PreRelease, "Pre-release");
+                if self.cfg.channel != before {
+                    self.cfg.save(&self.paths.config_file());
+                    self.check_updates(ctx);
+                }
+            });
+            ui.label(RichText::new(match self.cfg.channel {
+                update::Channel::Stable => "Stable: releases tested before they are called stable.",
+                update::Channel::PreRelease => "Pre-release: the next version early (larpcity's newest work merged in), for testing. Signed and checked like a stable release, but less tested: it can bring new bugs. A stable release newer than it is offered too; going back to Stable waits for a stable release newer than what is installed.",
+            }).weak());
             if ui.button("Check now").clicked() {
                 self.check_updates(ctx);
             }
