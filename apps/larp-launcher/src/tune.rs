@@ -15,6 +15,27 @@ use crate::advisor::CityVerdict;
 use crate::hw::{Hardware, Vendor};
 
 /// The built-in baseline (the repository's at build time).
+/// A render size with the DLSS mode it is exactly beside it (`67%` -> `67% (Quality)`), else as
+/// it is. The same sizes as the game's `larp_game::settings::UPSCALER_MODE_NAMES`, which the
+/// F10 menu shows (the launcher does not link the game's crates).
+pub fn render_label(value: &str) -> String {
+    let name = match value.trim() {
+        "100%" => "DLAA",
+        "77%" => "Ultra Quality",
+        "67%" => "Quality",
+        "58%" => "Balanced",
+        "50%" => "Performance",
+        "33%" => "Ultra Performance",
+        _ => return value.to_owned(),
+    };
+    format!("{} ({name})", value.trim())
+}
+
+/// [`render_label`] of a percentage.
+pub fn pct_label(pct: u32) -> String {
+    render_label(&format!("{pct}%"))
+}
+
 pub const BUILT_IN: &str = include_str!("../../../docs/tuning/baseline.ini");
 /// The share of the frame that scales with the render size (the rest with the output).
 const RENDER_SHARE: f64 = 0.75;
@@ -722,6 +743,20 @@ mod tests {
         let rtx5070 = hw("NVIDIA GeForce RTX 5070", Vendor::Nvidia, 12, (4587, 1920));
         let slow = plan(&rtx5070, &b, None, Some((4587, 1920)));
         assert_eq!(value(&slow, "reflection_quality"), "medium");
+    }
+
+    #[test]
+    fn a_render_size_that_is_a_dlss_mode_shows_its_name() {
+        // DLSS's ratios: DLAA 1.0, ultra quality 0.77, quality 0.667, balanced 0.58,
+        // performance 0.5, ultra performance 0.333.
+        assert_eq!(super::render_label("67%"), "67% (Quality)");
+        assert_eq!(super::pct_label(58), "58% (Balanced)");
+        assert_eq!(super::pct_label(50), "50% (Performance)");
+        assert_eq!(super::pct_label(77), "77% (Ultra Quality)");
+        assert_eq!(super::pct_label(33), "33% (Ultra Performance)");
+        assert_eq!(super::pct_label(100), "100% (DLAA)");
+        assert_eq!(super::pct_label(61), "61%");
+        assert_eq!(super::render_label("default"), "default");
     }
 
     #[test]

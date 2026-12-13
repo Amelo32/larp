@@ -470,13 +470,14 @@ impl App {
             let (w, h) = self.plan.resolution;
             ui.label(if first {
                 format!(
-                    "The game starts with its own default settings. The launcher recommends {} changes tuned for this PC (render size {render_new}); Graphics shows each with its reason.",
-                    chosen.len()
+                    "The game starts with its own default settings. The launcher recommends {} changes tuned for this PC (render size {}); Graphics shows each with its reason.",
+                    chosen.len(), tune::render_label(&render_new)
                 )
             } else {
                 format!(
-                    "Your output is now a DSR / DLDSR size ({w}x{h}), so the recommendation changed: render size {} to {render_new}, {} changes in all.",
-                    render_now.as_deref().unwrap_or("default"),
+                    "Your output is now a DSR / DLDSR size ({w}x{h}), so the recommendation changed: render size {} to {}, {} changes in all.",
+                    tune::render_label(render_now.as_deref().unwrap_or("default")),
+                    tune::render_label(&render_new),
                     chosen.len()
                 )
             });
@@ -1344,11 +1345,11 @@ impl App {
         ui.heading("Graphics: tuned to this PC");
         ui.label(RichText::new(self.hw.summary()).weak());
         ui.label(format!(
-            "Aim: a steady 30 fps with the clearest picture. Card speed {:.0}% of an RTX 5080 · output {}x{} · render size {}%.",
+            "Aim: a steady 30 fps with the clearest picture. Card speed {:.0}% of an RTX 5080 · output {}x{} · render size {}.",
             self.plan.score * 100.0,
             self.plan.resolution.0,
             self.plan.resolution.1,
-            self.plan.upscale
+            tune::pct_label(self.plan.upscale)
         ));
         for n in &self.plan.notes {
             ui.colored_label(ORANGE, n);
@@ -1356,8 +1357,8 @@ impl App {
         if self.plan.adjusted {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!(
-                    "Render size {}% was adjusted from your play (the estimate for this PC is {}%).",
-                    self.plan.upscale, self.plan.estimate
+                    "Render size {} was adjusted from your play (the estimate for this PC is {}).",
+                    tune::pct_label(self.plan.upscale), tune::pct_label(self.plan.estimate)
                 )).weak());
                 if ui.small_button("Use the estimate").clicked() {
                     self.cfg.tuned_upscale = None;
@@ -1384,7 +1385,7 @@ impl App {
                 if ui
                     .add_enabled(
                         !self.game_running,
-                        egui::Button::new(format!("Set the upscaler to {pct}%")),
+                        egui::Button::new(format!("Set the upscaler to {}", tune::pct_label(pct))),
                     )
                     .clicked()
                 {
@@ -1447,11 +1448,13 @@ impl App {
                             ui.label("");
                         }
                         ui.label(l.key);
-                        ui.label(&now);
+                        // (a render size: the DLSS mode it is exactly, beside it)
+                        let shown = |v: &str| if l.key == "upscaler_mode" { tune::render_label(v) } else { v.to_owned() };
+                        ui.label(shown(&now));
                         ui.label(if now != l.value {
-                            RichText::new(&l.value).color(GREEN).strong()
+                            RichText::new(shown(&l.value)).color(GREEN).strong()
                         } else {
-                            RichText::new(&l.value)
+                            RichText::new(shown(&l.value))
                         });
                         ui.label(RichText::new(&l.why).weak());
                         ui.end_row();
