@@ -376,11 +376,15 @@ pub fn install(
 pub fn tag_of_zip(name: &str) -> Option<String> {
     let rest = name.strip_prefix("larp-fork-")?;
     let version = rest.split("-windows").next()?;
-    (version.starts_with('v')
-        && version[1..]
-            .split('.')
-            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())))
-    .then(|| format!("fork-{version}"))
+    let digits = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    let numbered = |v: &str| v.split('.').all(digits);
+    // v1.2.3, or a pre-release v1.2.3-pre.4
+    let v = version.strip_prefix('v')?;
+    let ok = match v.split_once('-') {
+        None => numbered(v),
+        Some((core, pre)) => numbered(core) && pre.strip_prefix("pre.").is_some_and(digits),
+    };
+    ok.then(|| format!("fork-{version}"))
 }
 
 /// How a zip the player chose was checked.
@@ -580,6 +584,12 @@ mod tests {
             None
         );
         assert_eq!(tag_of_zip("vodka-win64.zip"), None);
+        assert_eq!(
+            tag_of_zip("larp-fork-v1.6.0-pre.3-windows-nvidia-UPDATE.zip").as_deref(),
+            Some("fork-v1.6.0-pre.3")
+        );
+        assert_eq!(tag_of_zip("larp-fork-v1.6.0-evil-windows-nvidia-UPDATE.zip"), None);
+        assert_eq!(tag_of_zip("larp-fork-v1.6.0-pre.-windows-nvidia-UPDATE.zip"), None);
     }
 
     #[test]
