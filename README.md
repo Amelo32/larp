@@ -21,6 +21,18 @@
 
 **Download:** [latest release](https://github.com/Amelo32/larp/releases/latest). Extract the FULL zip and start **`LarpLauncher.exe`**: it is the only thing to launch.
 
+### DLDSR: a sharper picture
+- **What DLDSR is and how to set it up** (full guide in the README):
+  1. NVIDIA App › Graphics › **Global Settings** › **DSR - Factors**: under **DL Scaling** tick **1.78** and **2.25** (on a 3440x1440 monitor: 4587x1920 and 5160x2160), leave every **Legacy Scaling** factor unticked, and set **DSR Smoothness 33**. These are the tested settings: play at 1.78x; 2.25x is there to try if your card has room.
+
+     ![NVIDIA App, Global Settings: DSR - Factors 1.78x and 2.25x, Smoothness 33%](https://raw.githubusercontent.com/Amelo32/larp/local-131/docs/images/dldsr-nvidia-app-global-settings.png)
+
+     ![DSR - Factors: DL Scaling 1.78 and 2.25 ticked, Legacy Scaling unticked, DSR Smoothness 33](https://raw.githubusercontent.com/Amelo32/larp/local-131/docs/images/dldsr-factors.png)
+
+  2. Windows › Settings › Display › **Display resolution**: **set your desktop to the DLDSR resolution** (e.g. **4587x1920** on a 3440x1440 monitor, 3413x1920 on a 2560x1440 one). Required: the game takes the desktop's size when it starts.
+  3. LarpLauncher › Play › **Ultrawide on**(Always keep on with DSR even if 16:9), Output: **Desktop size**. Ultrawide is what outputs a DLDSR size, on any screen (16:9 too): the game alone only outputs a few fixed sizes. (From the next update the launcher turns it on by itself for a DLDSR desktop.)
+- **It is expensive**, but often the better picture: a **higher output resolution with a lower render percentage** usually looks sharper and steadier than the monitor's own size at a higher percentage. It is **worth turning other settings down for it** (reflections, lighting, ray-traced shadows) if your card cannot hold 30 fps.
+
 ## LarpLauncher.exe
 
 `LarpLauncher.exe` is the one program to start. It sets the game up, tunes it to your PC, starts it, watches its performance, and updates it. It runs at below-normal priority and repaints every 2 s at most (about 0.2% of one CPU core); the game itself starts at normal priority. The old batch launchers are in `scripts\` and still work from there. The version it shows comes from `VERSION.txt` beside it, which the release zips and **Install an update zip…** write.
