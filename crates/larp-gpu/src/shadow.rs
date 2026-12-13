@@ -165,6 +165,10 @@ struct Lines {
     /// end. Made at the first view that needs it and kept while the copy
     /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// With `LARP_FED_DIRECT` where the heap is in card memory the CPU maps:
+    /// the CPU address of the copy's buffer's first byte (write-combined),
+    /// mapped for the copy's life; 0 otherwise ([`Shadow::fed_mapped`]).
+    mapped: usize,
 }
 
 /// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
@@ -2525,9 +2529,27 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
+    ///
+    /// With `LARP_FED_DIRECT` (`crate::heapfeed::direct_asked`) the heap is
+    /// made in card memory the CPU maps where the host has it, and the feed
+    /// writes the title's announced bytes straight into the buffer
+    /// ([`Shadow::fed_mapped`]) instead of through upload memory and the
+    /// copy queue.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let mapped = if crate::heapfeed::direct_asked() {
+            host.mapped_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        } else {
+            None
+        };
+        let (buffer, heap, mapped) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, 0)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2535,8 +2557,16 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
+    }
+
+    /// The fed heap's buffer as the CPU maps it, write-combined, when it is
+    /// in card memory the CPU maps ([`Shadow::fed_copy`]): the address of
+    /// its first byte, which shows title address `start`. Its
+    /// [`Shadow::span`] bytes may be written, never read.
+    pub(crate) fn fed_mapped(&self) -> Option<*mut u8> {
+        self.lines.as_ref().map(|l| l.mapped).filter(|&m| m != 0).map(|m| m as *mut u8)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element

@@ -232,6 +232,20 @@ const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
 const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
 
+/// `LARP_FED_DIRECT=1`: the fed heap's card buffer is made in card memory
+/// the CPU maps (resizable BAR, `D3D12_HEAP_TYPE_GPU_UPLOAD`) where the host
+/// has it, and each announced range is written straight into it on the
+/// announcing thread ([`Feed::queue`]): no upload memory, no copy on the
+/// copy queue, and no submission waits for one. The bytes reach the card at
+/// the announcement, as the console's GPU sees them at the title's cache
+/// write-back, instead of at the next submission. A test switch: made the
+/// default where it measures faster and nothing looks wrong, removed
+/// otherwise.
+pub(crate) fn direct_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_FED_DIRECT"))
+}
+
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -493,6 +507,11 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    /// The card buffer as the CPU maps it, write-combined (the address of
+    /// the byte that shows the heap's first title byte), when it lies in
+    /// card memory the CPU maps ([`direct_asked`]); 0 otherwise. Set in
+    /// [`fill`] before the first range goes up, never changed after.
+    direct: usize,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
@@ -519,6 +538,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    direct: 0,
     queued: Vec::new(),
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
@@ -829,6 +849,26 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
+        if self.direct != 0 {
+            // The card buffer's bytes for `[from, to)`: inside its span,
+            // since `from >= start` and `to <= end`, the heap's ends.
+            let dst = (self.direct + (from - start)) as *mut u8;
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), byte_len);
+                // SAFETY: `dst` is the mapped card buffer's `byte_len`
+                // bytes for this range, apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, byte_len) };
+                std::sync::atomic::fence(Ordering::SeqCst);
+                return Ok(());
+            }
+            take(from, dst, byte_len);
+            // Write-combined stores leave the CPU's buffers before any later
+            // submission is sent (a full fence drains them).
+            std::sync::atomic::fence(Ordering::SeqCst);
+            return Ok(());
+        }
         if coalesce_on() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
@@ -921,6 +961,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
+        feed.direct = shadow.fed_mapped().map_or(0, |p| p as usize);
         if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -951,12 +992,23 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
+        let direct = feed.direct != 0;
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if direct {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in card memory the CPU maps, written from title \
+                 memory at the title's announcements by the announcing thread, no copies (LARP_FED_DIRECT)"
+            );
+        } else {
+            if direct_asked() {
+                tracing::info!("LARP_FED_DIRECT: no card memory the CPU maps for the fed heap; fed through the copy queue");
+            }
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }
@@ -2831,6 +2883,48 @@ mod tests {
         }
         assert!(q.len() < 40, "expected substantial coalescing, got {} entries from 200 cuts", q.len());
         assert_eq!(q.iter().map(|e| e.pieces).sum::<u32>(), total_cuts);
+    }
+
+    /// `LARP_FED_DIRECT`: with the card buffer mapped, an announced range's
+    /// title bytes land in it at the range's offset from the heap's start,
+    /// small (coalescer-sized) and large ranges alike, the bytes around them
+    /// stay as they were, and nothing is left for the copy queue.
+    #[test]
+    fn direct_writes_each_range_into_the_mapped_buffer_and_queues_nothing() {
+        const LEN: usize = 3 * SMALL_MAX;
+        let title: Vec<u8> = (0..LEN).map(|i| (i * 7 + 3) as u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut card = vec![0xAAu8; LEN];
+        let mut feed = Feed {
+            heap: None,
+            direct: card.as_mut_ptr() as usize,
+            queued: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            coalesced_blocks: Vec::new(),
+            scratch: Vec::new(),
+            block_buf: Vec::new(),
+            staging: Staging::new("test upload memory", uploads_made),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        };
+        let mut made = None;
+        let small = (16, 40);
+        let large = (SMALL_MAX + 100, 2 * SMALL_MAX + 300);
+        for (a, b) in [small, large] {
+            assert!(feed.queue(start, start + a, start + b, &mut made).is_ok());
+        }
+        assert!(feed.queued.is_empty() && feed.pending_small.is_empty());
+        for i in 0..LEN {
+            let inside = (small.0..small.1).contains(&i) || (large.0..large.1).contains(&i);
+            assert_eq!(card[i], if inside { title[i] } else { 0xAA }, "byte {i}");
+        }
     }
 
     #[test]
