@@ -476,7 +476,36 @@ fn translation(
     if strips.any() {
         stripped(container, id, strips, &out);
     }
+    if let Ok((shader, _)) = &out {
+        dump_dxil(hash64, shader);
+    }
     out
+}
+
+/// `LARP_DUMP_DXIL=<hash>,<hash>,...` (the 16-hex-digit program hashes the
+/// card times name): each listed program's translated DXIL is written to
+/// `LARP_DUMP_DXIL_DIR` (default `dxil-dump` in the working folder) as
+/// `<hash>.<stage>.dxil` when it is translated or read from the cache.
+/// Changes no translation. A local tool for reading what the translator
+/// makes of the heaviest programs.
+fn dump_dxil(hash64: u64, shader: &HostShader) {
+    static WANTED: OnceLock<Vec<u64>> = OnceLock::new();
+    let wanted = WANTED.get_or_init(|| {
+        std::env::var("LARP_DUMP_DXIL")
+            .ok()
+            .map(|v| v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
+            .unwrap_or_default()
+    });
+    if !wanted.contains(&hash64) {
+        return;
+    }
+    let dir = std::env::var_os("LARP_DUMP_DXIL_DIR").map_or_else(|| std::path::PathBuf::from("dxil-dump"), Into::into);
+    let path = dir.join(format!("{hash64:016x}.{:?}.dxil", shader.stage).to_ascii_lowercase());
+    let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &shader.dxil));
+    match written {
+        Ok(()) => tracing::info!(path = %path.display(), bytes = shader.dxil.len(), "shader: translated DXIL written (LARP_DUMP_DXIL)"),
+        Err(e) => tracing::warn!(path = %path.display(), error = %e, "shader: translated DXIL could not be written (LARP_DUMP_DXIL)"),
+    }
 }
 
 /// The screen effects left out, read once at the first translation from
