@@ -473,6 +473,8 @@
         "setting.directional_shadow_quality.label": "太阳阴影品质",
         "setting.exposure.about": "成品画面的实时亮度 EV 偏移（-2.0 到 +2.0 EV），无需重启立即生效。",
         "setting.exposure.label": "曝光 (EV)",
+        "setting.fg_object_separation.about": "实验性：两个表面在深度上相距多远时，DLSS 帧生成（通过 Streamline）才把它们当作不同的物体。Streamline 自带的 40 在本游戏中约为 6 米，因此汽车和其下方的路面被当作同一个物体，可能使生成帧中车轮与地面之间的空隙出现涂抹。数值越低，越近的表面也会被分开。只改变帧生成的输入，不改变放大后的画面。",
+        "setting.fg_object_separation.label": "帧生成：物体分离",
         "setting.fg_reflection_motion.about": "实验性：在帧生成创建的画面中，在表面上滑过的反射（例如驾驶时车漆上的街道）会跟随被反射的画面移动，而不是跟随表面，因此不再静止不动、在每个真实帧时跳动。车漆、徽标和轮廓保持表面自身的运动。只改变帧生成使用的运动，不改变放大后的画面。需要带光线重建（Ray Reconstruction）的 DLSS 放大。",
         "setting.fg_reflection_motion.label": "帧生成：移动的反射",
         "setting.fg_shadow_motion.about": "实验性：在帧生成创建的画面中，在地面上移动的阴影（例如阳光下汽车的阴影）的边缘会跟随投射它的物体移动，而不是跟随下方的地面，因此不再拖影、重影或涂抹。只改变帧生成使用的运动，不改变放大后的画面。需要 DLSS 放大。",

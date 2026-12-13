@@ -4729,6 +4729,34 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     })
 }
 
+/// Streamline's own `minRelativeLinearDepthObjectSeparation`.
+const OBJECT_SEPARATION_DEFAULT: f32 = 40.0;
+/// The menu's `fg_object_separation`, as `f32` bits; 0: Streamline's own.
+static OBJECT_SEPARATION: AtomicU32 = AtomicU32::new(0);
+
+/// The menu's `fg_object_separation`: the depth gap, in Streamline's linear
+/// depth units (`1 / depth` with the title's inverted depth, so the camera's
+/// near plane, 0.15 m, is 1), at which DLSS frame generation tells two
+/// surfaces apart; `None`: Streamline's own 40. Taken at the next frame.
+pub fn ask_object_separation(value: Option<f32>) {
+    OBJECT_SEPARATION.store(separation_bits(value), Relaxed);
+}
+
+/// What [`OBJECT_SEPARATION`] keeps for `value`: a positive finite value's
+/// bits, else 0 (Streamline's own).
+fn separation_bits(value: Option<f32>) -> u32 {
+    value.filter(|v| v.is_finite() && *v > 0.0).map_or(0, f32::to_bits)
+}
+
+/// The separation Streamline is given this frame.
+fn object_separation() -> f32 {
+    separation_of(OBJECT_SEPARATION.load(Relaxed))
+}
+
+fn separation_of(bits: u32) -> f32 {
+    if bits == 0 { OBJECT_SEPARATION_DEFAULT } else { f32::from_bits(bits) }
+}
+
 impl ForStreamline {
     /// Whether the frame's constants are of the title's camera (else of the
     /// dispatch's projection alone, with identity clip-to-clip transforms).
@@ -4770,8 +4798,27 @@ impl ForStreamline {
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
-            min_relative_linear_depth_object_separation: 40.0,
+            min_relative_linear_depth_object_separation: object_separation(),
         }
+    }
+}
+
+#[cfg(test)]
+mod object_separation_tests {
+    use super::*;
+
+    #[test]
+    fn unset_or_unusable_values_keep_streamlines_own() {
+        // sl_consts.h: "If not specified, the default value is 40.0f."
+        assert_eq!(OBJECT_SEPARATION_DEFAULT, 40.0);
+        assert_eq!(separation_of(0), 40.0);
+        assert_eq!(separation_of(5.0f32.to_bits()), 5.0);
+        let stored = separation_bits;
+        assert_eq!(separation_of(stored(None)), 40.0);
+        assert_eq!(separation_of(stored(Some(0.0))), 40.0);
+        assert_eq!(separation_of(stored(Some(-3.0))), 40.0);
+        assert_eq!(separation_of(stored(Some(f32::NAN))), 40.0);
+        assert_eq!(separation_of(stored(Some(2.0))), 2.0);
     }
 }
 

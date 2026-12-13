@@ -374,7 +374,9 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
-        Target::RrPreset => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::RrPreset | Target::FgObjectSeparation => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         Target::RayReconstruction => match text.trim() {
             t if t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") => Some(1.0),
             t if t.eq_ignore_ascii_case("0") || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") => Some(0.0),
@@ -504,7 +506,7 @@ fn env_values(s: &Setting) -> String {
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
         Target::RayReconstruction => "on, off, 1, 0, true, false, yes, no".to_owned(),
-        Target::RrPreset => names(),
+        Target::RrPreset | Target::FgObjectSeparation => names(),
     }
 }
 
@@ -548,6 +550,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::FgShadowMotion => larp_gpu::shadowmotion::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FgReflectionMotion => larp_gpu::shadowmotion::ask_reflections(value.is_some_and(|v| v >= 0.5)),
+        Target::FgObjectSeparation => larp_gpu::dlssfg::ask_object_separation(value.map(|v| v as f32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -621,7 +624,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
-        Target::RrPreset => String::new(),
+        Target::RrPreset | Target::FgObjectSeparation => String::new(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
@@ -1288,6 +1291,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::FgShadowMotion
             | Target::FgReflectionMotion
+            | Target::FgObjectSeparation
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -1347,6 +1351,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::FgShadowMotion
             | Target::FgReflectionMotion
+            | Target::FgObjectSeparation
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv

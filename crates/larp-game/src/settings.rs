@@ -68,6 +68,10 @@ pub enum Target {
     /// Frame generation's motion where reflections move over a surface
     /// (`larp_gpu::shadowmotion`): 0 off, 1 on.
     FgReflectionMotion,
+    /// The depth gap at which DLSS frame generation through Streamline tells
+    /// two surfaces apart, in its linear depth units
+    /// (`larp_gpu::dlssfg::ask_object_separation`).
+    FgObjectSeparation,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -124,6 +128,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::FgShadowMotion | Target::FgReflectionMotion => Some("off"),
+            Target::FgObjectSeparation => Some("40 (Streamline's)"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -156,6 +161,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::FgShadowMotion
             | Target::FgReflectionMotion
+            | Target::FgObjectSeparation
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -727,6 +733,16 @@ pub const SETTINGS: &[Setting] = &[
         about: "Experimental: in the pictures frame generation makes, a reflection that slides over a surface (the street on a car's paint while you drive) goes with the reflected picture, not with the surface, so it no longer stands still and jumps at each real frame. Paint, badges and outlines keep the surface's motion. Only frame generation's motion changes, not the upscaled picture. Needs DLSS upscaling with Ray Reconstruction.",
         target: Target::FgReflectionMotion,
         choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "fg_object_separation",
+        page: Page::Picture,
+        label: "Frame generation: object separation",
+        about: "Experimental: how far apart in depth two surfaces must be for DLSS frame generation (through Streamline) to treat them as separate objects. Streamline's own 40 is about 6 m in this game, so a car and the road under it count as one object, which can smear the gap between the wheels and the ground in generated frames. Lower values separate nearer surfaces. Only frame generation's input changes, not the upscaled picture.",
+        target: Target::FgObjectSeparation,
+        choices: &[c("40", 40.0), c("20", 20.0), c("10", 10.0), c("5", 5.0), c("2", 2.0), c("1", 1.0)],
         when: When::Now,
         env: None,
     },
