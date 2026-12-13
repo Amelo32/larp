@@ -692,7 +692,7 @@ mod tests {
     fn the_built_in_baseline_parses_and_leaves_out_the_players_settings() {
         let b = Baseline::built_in();
         assert_eq!(b.default_upscale, 50);
-        assert_eq!(b.sharpening, "0.2");
+        assert_eq!(b.sharpening, "0.1");
         assert!(
             b.value("upscaler_mode").is_none()
                 && b.value("upscaler_sharpening").is_none()
@@ -708,7 +708,7 @@ mod tests {
         let p = plan(&rtx5080, &b, None, None);
         assert_eq!(value(&p, "resolution"), "3440x1440");
         assert_eq!(value(&p, "upscaler_mode"), "50%");
-        assert_eq!(value(&p, "upscaler_sharpening"), "0.2");
+        assert_eq!(value(&p, "upscaler_sharpening"), "0.1");
         for (k, v) in &b.settings {
             assert_eq!(value(&p, k), v, "{k}");
         }
