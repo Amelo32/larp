@@ -122,6 +122,8 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// A native 16-bit value (`half` or `i16`), as a result or an operand.
+    pub native16: bool,
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -4531,6 +4533,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let narrow = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -4582,6 +4585,8 @@ impl Module {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
                 for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native16 |= narrow(inst.ty);
+                for_each_operand(&inst.op, |v| u.native16 |= narrow(self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };

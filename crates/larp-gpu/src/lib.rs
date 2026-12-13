@@ -39,6 +39,8 @@ mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+#[cfg(test)]
+mod f16_hardware_test;
 mod allocators;
 mod askwhy;
 mod texheap;

@@ -295,6 +295,18 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// `LARP_NATIVE_F16` (off unless asked for; [`larp_core::switch::on`]): a 32-bit result
+/// narrowed to the console's 16-bit float is narrowed by the host's own `fptrunc` in native
+/// 16-bit types, a NaN given the console's quieted payload with a select, in place of the
+/// integer form of `lower::Lower::f16_bits_rne`. The same bits for every f32 on an RTX 5080
+/// (`larp-gpu` `f16_hardware_test`: all 2^32 inputs; NaNs alone differ there, which the select
+/// puts right). A test switch while it is measured: made the default where it measures faster
+/// on NVIDIA and AMD alike, removed otherwise. Part of the translation (`SWITCHES`).
+pub fn native_f16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_NATIVE_F16"))
+}
+
 /// Whether mesh primitive exports strip edge flags from their vertex indices.
 /// Only `LARP_MESH_EDGE_FLAGS=1` enables this translation setting. Ignore
 /// surrounding whitespace, including the space cmd keeps before `&&`.

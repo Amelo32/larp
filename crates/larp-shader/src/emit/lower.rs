@@ -9221,6 +9221,9 @@ impl<'a> Lower<'a> {
     /// bits as the bit path for all 2^32 inputs on the CPU (with and without FTZ) and on an
     /// RTX 5070 Ti (driver 610.88); `rne_tests` checks the model below.
     fn f16_bits_rne(&mut self, f: V) -> V {
+        if super::native_f16() {
+            return self.f16_bits_rne_native(f);
+        }
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let i32t = self.s.t.i32;
@@ -9263,6 +9266,36 @@ impl<'a> Lower<'a> {
         let mk = k(self, F16_RNE_K.wrapping_neg());
         let sign = self.s.m.bin(c, Bin::Add, sign, mk);
         self.s.m.bin(c, Bin::Add, h, sign)
+    }
+
+    /// [`Self::f16_bits_rne`] with the host's own narrowing (`LARP_NATIVE_F16`): `fptrunc` to
+    /// a native `half` rounds to nearest even, as IEEE and D3D's 16-bit types have it, the
+    /// same bits as the integer form for every f32 but NaNs (checked on the card for all 2^32
+    /// inputs, `larp-gpu` `f16_hardware_test`: an RTX 5080 gives every NaN `0x7FFF`). A NaN
+    /// is given the console's instead: the top of its payload, quieted, with its sign.
+    fn f16_bits_rne_native(&mut self, f: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+        let ff = self.as_float(f);
+        let h = self.s.m.cast(c, Cast::FpTrunc, ff, half);
+        let h = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        let h = self.s.m.cast(c, Cast::ZExt, h, i32t);
+        self.s.flags |= flags::NATIVE_16;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let p = self.s.m.bin(c, Bin::LShr, x, k13);
+        let m = k(self, 0x3FF);
+        let p = self.s.m.bin(c, Bin::And, p, m);
+        let s = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let s = self.s.m.bin(c, Bin::And, s, m);
+        let q = k(self, 0x7E00);
+        let nan = self.s.m.bin(c, Bin::Or, p, q);
+        let nan = self.s.m.bin(c, Bin::Or, nan, s);
+        let is_nan = self.s.m.cmp(c, pred::UNO, ff, ff);
+        self.s.m.select(c, is_nan, nan, h)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
