@@ -70,6 +70,23 @@ impl Job {
     }
 }
 
+/// This launcher's path as it started: an update moves the running exe aside into backups
+/// (`update::extract`), so the path must be taken before, to start the new one in its place.
+static OWN_EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Starts the launcher at its own path again (the updated one) and closes this one; `Err` with
+/// the reason when it cannot start, and this one stays open.
+fn restart(ctx: &egui::Context) -> Result<(), String> {
+    let exe = OWN_EXE.get().ok_or("its path is unknown")?;
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?;
+    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    Ok(())
+}
+
 const GREEN: Color32 = Color32::from_rgb(123, 216, 143);
 const ORANGE: Color32 = Color32::from_rgb(255, 180, 84);
 const RED: Color32 = Color32::from_rgb(255, 107, 107);
@@ -335,14 +352,24 @@ impl App {
         if let Some(job) = &self.job
             && let Some(r) = job.finished()
         {
+            let updated = matches!(job.title.as_str(), "Update" | "Update from zip") && r.is_ok();
             self.message = Some(match r {
                 Ok(s) => (true, format!("{}: {s}", job.title)),
                 Err(e) => (false, format!("{}: {e}", job.title)),
             });
             let was_baseline = job.title == "Tuning baseline";
+            // An installed update restarts the launcher, so the new one (and its settings model)
+            // runs; the game is closed then (install refuses while it runs).
             self.job = None;
             if was_baseline {
                 self.reload_baseline();
+            }
+            if updated {
+                self.cfg.save(&self.paths.config_file());
+                let restarted = self.ctx.clone().ok_or_else(|| "no window".to_owned()).and_then(|c| restart(&c));
+                if let Err(e) = restarted {
+                    self.message = Some((false, format!("Updated, but the launcher could not restart itself ({e}): close it and start LarpLauncher.exe again.")));
+                }
             }
             self.checks_at = long_ago();
             self.settings_at = long_ago();
@@ -1853,6 +1880,9 @@ fn report() {
 }
 
 fn main() -> eframe::Result {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = OWN_EXE.set(exe);
+    }
     if let Some(i) = std::env::args().position(|a| a == "--perf-report") {
         // `LarpLauncher --perf-report [log]`: the report of a session (the newest by default).
         let p = paths::Paths::find();
