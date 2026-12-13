@@ -416,7 +416,8 @@ fn env_with(
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
-        | Target::FgShadowMotion => switch_value(&text),
+        | Target::FgShadowMotion
+        | Target::FgReflectionMotion => switch_value(&text),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -497,7 +498,8 @@ fn env_values(s: &Setting) -> String {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
-        | Target::FgShadowMotion => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        | Target::FgShadowMotion
+        | Target::FgReflectionMotion => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
@@ -545,6 +547,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::FgShadowMotion => larp_gpu::shadowmotion::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::FgReflectionMotion => larp_gpu::shadowmotion::ask_reflections(value.is_some_and(|v| v >= 0.5)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -623,6 +626,7 @@ fn ours_status(target: Target) -> String {
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::FgShadowMotion => larp_gpu::shadowmotion::status(),
+        Target::FgReflectionMotion => larp_gpu::shadowmotion::reflections_status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
@@ -1283,6 +1287,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::FgShadowMotion
+            | Target::FgReflectionMotion
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -1341,6 +1346,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::FgShadowMotion
+            | Target::FgReflectionMotion
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv

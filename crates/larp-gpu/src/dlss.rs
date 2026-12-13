@@ -2010,6 +2010,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         let mut rr_converted = false;
         let mut evaluated_rr = false;
+        // The reflection motion the guides carry this frame, for frame generation
+        // (`crate::shadowmotion`).
+        let mut reflection_vectors: Option<ID3D12Resource> = None;
         // The larp-rr fork's guides (`crate::dlssrr`, local default): G-buffer
         // decoded by its pass, its hit distance, reflection motion, colour
         // before transparency, and the camera read on this thread.
@@ -2020,6 +2023,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             });
             if let Some((u, w2v, v2c)) = got {
                 rr_converted = true;
+                // SAFETY: the guides' own texture, which the list holds through its run.
+                reflection_vectors = u.spec_mvec.and_then(|p| unsafe { ID3D12Resource::from_raw_borrowed(&p) }.cloned());
                 let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure, true);
                 if let Some(rr_feature) = rr_feature {
                     crate::cardzones::own(list, CARD_UPSCALING);
@@ -2197,6 +2202,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     depth: title_depth,
                     vectors: title_vectors,
                     color: title_color,
+                    reflection_vectors: reflection_vectors.clone(),
                     render,
                     upscale,
                     vectors_scale: sanitize_mv_scale(scale),

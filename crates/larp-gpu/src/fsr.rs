@@ -540,6 +540,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 // Not named to `crate::shadowmotion` yet: the runtime's own
                 // state moves around the dispatch are not checked for it.
                 color: std::ptr::null(),
+                reflection_vectors: None,
                 render: title.render,
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,

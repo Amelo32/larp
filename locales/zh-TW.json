@@ -472,6 +472,8 @@
         "setting.directional_shadow_quality.label": "太陽陰影品質",
         "setting.exposure.about": "成品畫面的即時亮度 EV 偏移（-2.0 到 +2.0 EV），無需重啟立即生效。",
         "setting.exposure.label": "曝光 (EV)",
+        "setting.fg_reflection_motion.about": "實驗性：在幀生成建立的畫面中，在表面上滑過的反射（例如駕駛時車漆上的街道）會跟隨被反射的畫面移動，而不是跟隨表面，因此不再靜止不動、在每個真實幀時跳動。車漆、徽標和輪廓保持表面自身的運動。只改變幀生成使用的運動，不改變放大後的畫面。需要帶光線重建（Ray Reconstruction）的 DLSS 放大。",
+        "setting.fg_reflection_motion.label": "幀生成：移動的反射",
         "setting.fg_shadow_motion.about": "實驗性：在幀生成建立的畫面中，在地面上移動的陰影（例如陽光下汽車的陰影）的邊緣會跟隨投射它的物體移動，而不是跟隨下方的地面，因此不再拖影、重影或塗抹。只改變幀生成使用的運動，不改變放大後的畫面。需要 DLSS 放大。",
         "setting.fg_shadow_motion.label": "幀生成：移動的陰影",
         "setting.film_grain.about": "實驗性：遊戲疊加在畫面上的雜訊。關閉即可移除。尚未在遊戲中確認。僅限遊戲版本 1.0.2.1。",

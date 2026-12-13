@@ -469,6 +469,8 @@
         "setting.directional_shadow_quality.label": "Cienie słońca",
         "setting.exposure.about": "Korekta jasności gotowego obrazu w EV na żywo (od -2,0 do +2,0 EV). Działa od razu, bez restartu.",
         "setting.exposure.label": "Ekspozycja (EV)",
+        "setting.fg_reflection_motion.about": "Eksperymentalne: na klatkach tworzonych przez generowanie klatek odbicie przesuwające się po powierzchni (ulica na lakierze auta podczas jazdy) porusza się razem z odbitym obrazem, a nie z powierzchnią, więc nie stoi w miejscu i nie przeskakuje przy każdej prawdziwej klatce. Lakier, emblematy i krawędzie zachowują ruch powierzchni. Zmienia się tylko ruch generowania klatek, nie przeskalowany obraz. Wymaga skalowania DLSS z Ray Reconstruction.",
+        "setting.fg_reflection_motion.label": "Generowanie klatek: ruchome odbicia",
         "setting.fg_shadow_motion.about": "Eksperymentalne: na klatkach tworzonych przez generowanie klatek krawędź cienia przesuwającego się po ziemi (np. cienia auta w słońcu) porusza się razem z tym, co go rzuca, a nie z podłożem, więc nie ciągnie się, nie podwaja i nie rozmazuje. Zmienia się tylko ruch generowania klatek, nie przeskalowany obraz. Wymaga skalowania DLSS.",
         "setting.fg_shadow_motion.label": "Generowanie klatek: ruchome cienie",
         "setting.film_grain.about": "Eksperymentalne: szum, który gra nakłada na obraz. Wyłączenie go usuwa. Jeszcze niepotwierdzone w grze. Tylko wersja gry 1.0.2.1.",

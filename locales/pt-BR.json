@@ -469,6 +469,8 @@
         "setting.directional_shadow_quality.label": "Qualidade de sombra do sol",
         "setting.exposure.about": "Deslocamento de brilho em tempo real em EV para a imagem final (-2,0 a +2,0 EV). Funciona imediatamente sem reiniciar.",
         "setting.exposure.label": "Exposição (EV)",
+        "setting.fg_reflection_motion.about": "Experimental: nos quadros criados pela geração de quadros, um reflexo que desliza sobre uma superfície (a rua na pintura de um carro enquanto você dirige) acompanha a imagem refletida, e não a superfície, então ele não fica mais parado nem pula a cada quadro real. Pintura, emblemas e contornos mantêm o movimento da superfície. Só o movimento da geração de quadros muda, não a imagem escalada. Requer escalonamento DLSS com Ray Reconstruction.",
+        "setting.fg_reflection_motion.label": "Geração de quadros: reflexos em movimento",
         "setting.fg_shadow_motion.about": "Experimental: nos quadros criados pela geração de quadros, a borda de uma sombra que se move sobre o chão (a de um carro ao sol) acompanha o que a projeta, e não o chão embaixo, então ela não se arrasta, não duplica e não borra mais. Só o movimento da geração de quadros muda, não a imagem escalada. Requer escalonamento DLSS.",
         "setting.fg_shadow_motion.label": "Geração de quadros: sombras em movimento",
         "setting.film_grain.about": "Experimental: o ruído que o jogo sobrepõe à imagem. Desligado o remove. Ainda não confirmado no jogo. Apenas versão 1.0.2.1 do jogo.",

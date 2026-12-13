@@ -1107,6 +1107,10 @@ pub(crate) struct Dispatched {
     /// The colour the upscaler read, for `crate::shadowmotion`; null where
     /// the upscaler names none to it.
     pub color: This,
+    /// Ray Reconstruction's reflection motion this frame (`crate::dlssrr`'s
+    /// `SpecularMvec`, the title's vectors' encoding, at the render size,
+    /// shader-readable), for `crate::shadowmotion`; none where it made none.
+    pub reflection_vectors: Option<ID3D12Resource>,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],

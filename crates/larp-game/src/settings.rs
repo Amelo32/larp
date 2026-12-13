@@ -65,6 +65,9 @@ pub enum Target {
     /// Frame generation's motion where shadows move over still ground
     /// (`larp_gpu::shadowmotion`): 0 off, 1 on.
     FgShadowMotion,
+    /// Frame generation's motion where reflections move over a surface
+    /// (`larp_gpu::shadowmotion`): 0 off, 1 on.
+    FgReflectionMotion,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -120,7 +123,7 @@ impl Target {
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
-            Target::FgShadowMotion => Some("off"),
+            Target::FgShadowMotion | Target::FgReflectionMotion => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -152,6 +155,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::FgShadowMotion
+            | Target::FgReflectionMotion
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -712,6 +716,16 @@ pub const SETTINGS: &[Setting] = &[
         label: "Frame generation: moving shadows",
         about: "Experimental: in the pictures frame generation makes, the edge of a shadow that moves over the ground (a car's, in the sun) goes with what casts it, not with the ground under it, so it no longer drags, doubles or smears. Only frame generation's motion changes, not the upscaled picture. Needs DLSS upscaling.",
         target: Target::FgShadowMotion,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "fg_reflection_motion",
+        page: Page::Picture,
+        label: "Frame generation: moving reflections",
+        about: "Experimental: in the pictures frame generation makes, a reflection that slides over a surface (the street on a car's paint while you drive) goes with the reflected picture, not with the surface, so it no longer stands still and jumps at each real frame. Paint, badges and outlines keep the surface's motion. Only frame generation's motion changes, not the upscaled picture. Needs DLSS upscaling with Ray Reconstruction.",
+        target: Target::FgReflectionMotion,
         choices: SWITCH,
         when: When::Now,
         env: None,

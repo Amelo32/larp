@@ -1,5 +1,6 @@
-//! Frame generation's motion where a shadow moves over still ground
-//! (the `fg_shadow_motion` option, [`ask`]; off by default).
+//! Frame generation's motion where a shadow moves over still ground (the
+//! `fg_shadow_motion` option, [`ask`]) or a reflection over a surface (the
+//! `fg_reflection_motion` option, [`ask_reflections`]); both off by default.
 //!
 //! The title's motion vectors are those of the surfaces: a car's shadow on
 //! the road carries the road's motion, not the car's. Frame generation
@@ -21,6 +22,15 @@
 //! anything its own vector explains. The comparison is of 3x3 patches of
 //! the smoothed log luminance, so a change of light counts by its ratio
 //! and texture detail and noise below a few pixels hardly.
+//!
+//! Reflections are the same case: on a car the camera follows, the body's
+//! vectors are near zero while the street slides across its paint, so
+//! generated frames hold the reflection still and it jumps at each frame of
+//! the title's. Where Ray Reconstruction's guides carry a reflection motion
+//! (`crate::dlssrr`'s analytic `SpecularMvec`, where the reflected picture
+//! was in the last frame), that vector is tried too, by the same test: it
+//! is taken only where it explains the pixel much better than the
+//! surface's own, so paint, badges and outlines keep the body's.
 //!
 //! Only frame generation's copy of the vectors (`crate::dlssfg`) is
 //! changed: the title's own, which the upscaler and Ray Reconstruction
@@ -57,8 +67,8 @@ const DIFFERENT: f32 = 1.0;
 /// Render pixels from the pixel to the neighbours tried; the farthest
 /// covers a low sun's shadow beside a car at 1080p render size.
 const RADII: [f32; 5] = [3.0, 8.0, 20.0, 48.0, 112.0];
-/// Views of one frame in our heap: each pass's three reads and one write.
-const VIEWS_PER_FRAME: u32 = 8;
+/// Views of one frame in our heap: each pass's four reads and one write.
+const VIEWS_PER_FRAME: u32 = 10;
 /// Frames whose views may be in flight at once.
 const FRAMES: u32 = 32;
 const GROUP: u32 = 8;
@@ -75,12 +85,19 @@ struct Constants {
     /// The dispatch's motion vector scale: a vector times it is the move,
     /// in render pixels, from the pixel to its place in the last frame.
     scale: [f32; 2],
-    _pad: [u32; 4],
+    /// Which candidates the motion pass tries: [`SHADOWS`], [`REFLECTIONS`].
+    flags: u32,
+    _pad: [u32; 3],
 }
+/// The neighbours' vectors (moving shadows).
+const SHADOWS: u32 = 1;
+/// The pixel's reflection motion (moving reflections).
+const REFLECTIONS: u32 = 2;
 const _: () = assert!(size_of::<Constants>() == 32);
 const CONSTANTS: u32 = (size_of::<Constants>() / 4) as u32;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
+static ASKED_REFLECTIONS: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
 // Since the last report.
 static RAN: AtomicU64 = AtomicU64::new(0);
@@ -93,23 +110,65 @@ pub fn ask(on: bool) {
     ASKED.store(on, Relaxed);
 }
 
-/// Whether the pass is asked for and has not been given up.
-pub(crate) fn wanted() -> bool {
-    ASKED.load(Relaxed) && GIVEN_UP.get().is_none()
+/// The menu's `fg_reflection_motion`: whether frame generation's vectors
+/// follow reflections where Ray Reconstruction gives their motion. Taken at
+/// the next frame's dispatch.
+pub fn ask_reflections(on: bool) {
+    ASKED_REFLECTIONS.store(on, Relaxed);
 }
 
-/// For the settings menu: whether the pass runs, or why not.
+/// Whether the pass is asked for (either option) and has not been given up.
+pub(crate) fn wanted() -> bool {
+    (ASKED.load(Relaxed) || ASKED_REFLECTIONS.load(Relaxed)) && GIVEN_UP.get().is_none()
+}
+
+/// The candidates the motion pass tries: the neighbours' where shadows are
+/// asked for, the reflection motion where reflections are and the frame has
+/// one.
+fn flags(shadows: bool, reflections: bool, has_reflection_motion: bool) -> u32 {
+    (if shadows { SHADOWS } else { 0 })
+        | (if reflections && has_reflection_motion {
+            REFLECTIONS
+        } else {
+            0
+        })
+}
+
+/// For the settings menu: whether the moving-shadows option runs, or why not.
 pub fn status() -> String {
+    said_status(
+        ASKED.load(Relaxed),
+        "On: frame generation's motion follows moving shadows.",
+    )
+}
+
+/// For the settings menu: whether the moving-reflections option runs, or why not.
+pub fn reflections_status() -> String {
+    let on = ASKED_REFLECTIONS.load(Relaxed);
+    if on
+        && GIVEN_UP.get().is_none()
+        && crate::dlssfg::generated_each() != 0
+        && !crate::dlssrr::wanted()
+    {
+        return "Waits for Ray Reconstruction with reflection motion (DLSS-RR).".to_owned();
+    }
+    said_status(
+        on,
+        "On: frame generation's motion follows reflections where Ray Reconstruction gives their motion.",
+    )
+}
+
+fn said_status(asked: bool, on: &str) -> String {
     if let Some(why) = GIVEN_UP.get() {
         return format!("Given up: {why}.");
     }
-    if !ASKED.load(Relaxed) {
+    if !asked {
         return String::new();
     }
     if crate::dlssfg::generated_each() == 0 {
         return "Waits for frame generation.".to_owned();
     }
-    "On: frame generation's motion follows moving shadows.".to_owned()
+    on.to_owned()
 }
 
 /// The typed format of a motion vector texture of `format` the pass can
@@ -137,12 +196,13 @@ fn give_up(why: String) {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=1)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=1)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
     float2 mv_scale;
-    uint4 pad;
+    uint flags;
+    uint3 pad;
 };
 
 #ifdef LUMA
@@ -172,6 +232,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 Texture2D<float> luma_now : register(t0);
 Texture2D<float> luma_last : register(t1);
 Texture2D<float2> vectors : register(t2);
+Texture2D<float2> reflections : register(t3);
 RWTexture2D<float2> vectors_out : register(u0);
 SamplerState linear_clamp : register(s0);
 
@@ -201,6 +262,20 @@ float mismatch(int2 p, float2 shift) {
     return sum / 9.0;
 }
 
+// `raw` (a vector in the title's encoding) as the best so far, where it
+// moves differently from the pixel's own and matches better.
+void try_vector(int2 p, float2 own, float2 raw, inout float best, inout float2 best_raw) {
+    float2 move = raw * mv_scale;
+    if (!all(isfinite(move)) || distance(move, own) < DIFFERENT || !inside(float2(p) + 0.5 + move)) {
+        return;
+    }
+    float m = mismatch(p, move);
+    if (m < best) {
+        best = m;
+        best_raw = raw;
+    }
+}
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -220,21 +295,17 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     float best = own_mismatch;
     float2 best_raw = own_raw;
-    [loop] for (uint r = 0; r < RADII_COUNT; ++r) {
-        [unroll] for (uint d = 0; d < 8; ++d) {
-            int2 q = p + int2(round(DIRS[d] * RADII_HLSL[r]));
-            if (any(q < 0) || any(q >= int2(width, height))) {
-                continue;
-            }
-            float2 raw = vectors.Load(int3(q, 0));
-            float2 move = raw * mv_scale;
-            if (!all(isfinite(move)) || distance(move, own) < DIFFERENT || !inside(centre + move)) {
-                continue;
-            }
-            float m = mismatch(p, move);
-            if (m < best) {
-                best = m;
-                best_raw = raw;
+    if ((flags & REFLECTIONS_FLAG) != 0u) {
+        try_vector(p, own, reflections.Load(int3(p, 0)), best, best_raw);
+    }
+    if ((flags & SHADOWS_FLAG) != 0u) {
+        [loop] for (uint r = 0; r < RADII_COUNT; ++r) {
+            [unroll] for (uint d = 0; d < 8; ++d) {
+                int2 q = p + int2(round(DIRS[d] * RADII_HLSL[r]));
+                if (any(q < 0) || any(q >= int2(width, height))) {
+                    continue;
+                }
+                try_vector(p, own, vectors.Load(int3(q, 0)), best, best_raw);
             }
         }
     }
@@ -253,7 +324,7 @@ fn source(luma: bool) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{}#define MISMATCH {MISMATCH:?}\n#define MATCH {MATCH:?}\n#define BETTER {BETTER:?}\n#define DIFFERENT {DIFFERENT:?}\n#define RADII_COUNT {}\n#define RADII_LIST {{ {radii} }}\n{SOURCE}",
+        "{}#define MISMATCH {MISMATCH:?}\n#define MATCH {MATCH:?}\n#define BETTER {BETTER:?}\n#define DIFFERENT {DIFFERENT:?}\n#define RADII_COUNT {}\n#define RADII_LIST {{ {radii} }}\n#define SHADOWS_FLAG {SHADOWS}u\n#define REFLECTIONS_FLAG {REFLECTIONS}u\n{SOURCE}",
         if luma { "#define LUMA 1\n" } else { "" },
         RADII.len(),
     )
@@ -435,10 +506,24 @@ pub(crate) fn record(
     let Some(h) = history(&mut slot, d.render) else {
         return;
     };
-    let compare = history_holds(h.last, now, true, d.reset);
+    let reflection = d.reflection_vectors.as_ref().filter(|r| {
+        // SAFETY: a live resource.
+        let desc = unsafe { r.GetDesc() };
+        (desc.Width, desc.Height) == (u64::from(d.render[0]), d.render[1])
+            && writable(desc.Format).is_some()
+    });
+    let flags = flags(
+        ASKED.load(Relaxed),
+        ASKED_REFLECTIONS.load(Relaxed),
+        reflection.is_some(),
+    );
+    let compare = history_holds(h.last, now, true, d.reset) && flags != 0;
     let (write, read) = (&h.textures[h.write], &h.textures[1 - h.write]);
     list.keep(write);
     list.keep(read);
+    if let Some(r) = reflection {
+        list.keep(r);
+    }
 
     let frame = pass.next.fetch_add(1, Relaxed) % FRAMES;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -473,7 +558,8 @@ pub(crate) fn record(
         width: d.render[0],
         height: d.render[1],
         scale: d.vectors_scale,
-        _pad: [0; 4],
+        flags,
+        _pad: [0; 3],
     };
     let groups = [d.render[0].div_ceil(GROUP), d.render[1].div_ceil(GROUP)];
     crate::cardzones::own(list, "layer: frame generation's shadow motion");
@@ -510,14 +596,20 @@ pub(crate) fn record(
             cpu(2),
         );
         crate::shows::wrote(cpu(2), None, "as shadow motion's unused view");
+        host.device.CreateShaderResourceView(
+            None::<&ID3D12Resource>,
+            Some(&srv(vectors_format)),
+            cpu(3),
+        );
+        crate::shows::wrote(cpu(3), None, "as shadow motion's unused view");
         host.device.CreateUnorderedAccessView(
             write,
             None::<&ID3D12Resource>,
             Some(&uav(LUMA_FORMAT)),
-            cpu(3),
+            cpu(4),
         );
         crate::shows::wrote(
-            cpu(3),
+            cpu(4),
             Some(write),
             "as shadow motion's view of this frame's luminance",
         );
@@ -539,34 +631,45 @@ pub(crate) fn record(
         )]);
         if compare {
             host.device
-                .CreateShaderResourceView(write, Some(&srv(LUMA_FORMAT)), cpu(4));
+                .CreateShaderResourceView(write, Some(&srv(LUMA_FORMAT)), cpu(5));
             crate::shows::wrote(
-                cpu(4),
+                cpu(5),
                 Some(write),
                 "as shadow motion's view of this frame's luminance",
             );
             host.device
-                .CreateShaderResourceView(read, Some(&srv(LUMA_FORMAT)), cpu(5));
+                .CreateShaderResourceView(read, Some(&srv(LUMA_FORMAT)), cpu(6));
             crate::shows::wrote(
-                cpu(5),
+                cpu(6),
                 Some(read),
                 "as shadow motion's view of the last frame's luminance",
             );
             host.device
-                .CreateShaderResourceView(vectors, Some(&srv(vectors_format)), cpu(6));
+                .CreateShaderResourceView(vectors, Some(&srv(vectors_format)), cpu(7));
             crate::shows::wrote(
-                cpu(6),
+                cpu(7),
                 Some(vectors),
                 "as shadow motion's view of the title's motion vectors",
+            );
+            // Ray Reconstruction's texture rests shader-readable (`crate::dlssrr`).
+            let reflection_format = reflection
+                .and_then(|r| writable(r.GetDesc().Format))
+                .unwrap_or(vectors_format);
+            host.device
+                .CreateShaderResourceView(reflection, Some(&srv(reflection_format)), cpu(8));
+            crate::shows::wrote(
+                cpu(8),
+                reflection,
+                "as shadow motion's view of Ray Reconstruction's reflection motion",
             );
             host.device.CreateUnorderedAccessView(
                 copy,
                 None::<&ID3D12Resource>,
                 Some(&uav(vectors_format)),
-                cpu(7),
+                cpu(9),
             );
             crate::shows::wrote(
-                cpu(7),
+                cpu(9),
                 Some(copy),
                 "as shadow motion's view of frame generation's motion vectors",
             );
@@ -576,7 +679,7 @@ pub(crate) fn record(
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
             l.SetPipelineState(&pass.motion);
-            l.SetComputeRootDescriptorTable(1, gpu(4));
+            l.SetComputeRootDescriptorTable(1, gpu(5));
             l.Dispatch(groups[0], groups[1], 1);
             l.ResourceBarrier(&[transition(
                 copy,
@@ -654,6 +757,22 @@ mod tests {
         assert!(!history_holds(Some(41), 42, false, false));
         // No overflow at the end of the count.
         assert!(!history_holds(Some(u64::MAX), 0, true, false));
+    }
+
+    #[test]
+    fn each_option_adds_its_own_candidates() {
+        assert_eq!(flags(false, false, true), 0);
+        assert_eq!(flags(true, false, true), SHADOWS);
+        assert_eq!(flags(false, true, true), REFLECTIONS);
+        assert_eq!(flags(true, true, true), SHADOWS | REFLECTIONS);
+        // Reflections asked for, but Ray Reconstruction gave no reflection motion this frame.
+        assert_eq!(flags(false, true, false), 0);
+        assert_eq!(flags(true, true, false), SHADOWS);
+        // The HLSL tests the same bits.
+        assert!(source(false).contains(&format!("#define SHADOWS_FLAG {SHADOWS}u")));
+        assert!(source(false).contains(&format!("#define REFLECTIONS_FLAG {REFLECTIONS}u")));
+        // Two separate bits.
+        assert_eq!(SHADOWS & REFLECTIONS, 0);
     }
 
     #[test]
