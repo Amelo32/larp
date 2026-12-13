@@ -471,6 +471,8 @@
         "setting.directional_shadow_quality.label": "Calidad de sombras del sol",
         "setting.exposure.about": "Ajuste de brillo en directo en EV de la imagen final (-2,0 a +2,0 EV). Funciona al momento sin reiniciar.",
         "setting.exposure.label": "Exposición (EV)",
+        "setting.fg_shadow_motion.about": "Experimental: en las imágenes que crea la generación de fotogramas, el borde de una sombra que se mueve sobre el suelo (la de un coche al sol) acompaña a lo que la proyecta y no al suelo de debajo, así que ya no se arrastra, se duplica ni se emborrona. Solo cambia el movimiento de la generación de fotogramas, no la imagen escalada. Requiere escalado DLSS.",
+        "setting.fg_shadow_motion.label": "Generación de fotogramas: sombras en movimiento",
         "setting.film_grain.about": "Experimental: el ruido que el juego superpone a la imagen. Desactivado lo quita. Aún sin confirmar en el juego. Solo versión 1.0.2.1 del juego.",
         "setting.film_grain.label": "Grano de película",
         "setting.first_person.about": "La vista desde los ojos del personaje, a pie y conduciendo (el título la tiene, pero ningún control la alcanza). F7 también la activa. Solo build 1.0.2.1.",

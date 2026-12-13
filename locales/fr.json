@@ -473,6 +473,8 @@
         "setting.directional_shadow_quality.label": "Ombres du soleil",
         "setting.exposure.about": "Décalage de luminosité en direct en EV pour l'image finale (-2,0 à +2,0 EV). Sans redémarrage.",
         "setting.exposure.label": "Exposition (EV)",
+        "setting.fg_shadow_motion.about": "Expérimental : dans les images créées par la génération d'images, le bord d'une ombre qui se déplace sur le sol (celle d'une voiture au soleil) suit ce qui la projette et non le sol en dessous, elle ne traîne donc plus, ne se dédouble plus et ne bave plus. Seul le mouvement de la génération d'images change, pas l'image mise à l'échelle. Nécessite la mise à l'échelle DLSS.",
+        "setting.fg_shadow_motion.label": "Génération d'images : ombres en mouvement",
         "setting.film_grain.about": "Expérimental : le bruit que le jeu superpose à l'image. Désactivé le retire. Pas encore confirmé en jeu. Version 1.0.2.1 du jeu uniquement.",
         "setting.film_grain.label": "Grain de film",
         "setting.first_person.about": "Vue depuis les yeux du personnage, à pied et en conduisant (présente dans le jeu, sans commande pour l'activer). F7 la bascule aussi. Version du jeu 1.0.2.1 uniquement.",

@@ -470,6 +470,8 @@
         "setting.directional_shadow_quality.label": "Sun shadow quality",
         "setting.exposure.about": "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting. Cost: No cost. AI-written description: costs are estimates.",
         "setting.exposure.label": "Exposure (EV)",
+        "setting.fg_shadow_motion.about": "Experimental: in the pictures frame generation makes, the edge of a shadow that moves over the ground (a car's, in the sun) goes with what casts it, not with the ground under it, so it no longer drags, doubles or smears. Only frame generation's motion changes, not the upscaled picture. Needs DLSS upscaling. Cost: GPU low, two small passes per game frame while frame generation runs. AI-written description: costs are estimates.",
+        "setting.fg_shadow_motion.label": "Frame generation: moving shadows",
         "setting.film_grain.about": "Experimental: the noise the title lays over the picture. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only. Cost: No cost; off also helps the upscaler and denoiser. AI-written description: costs are estimates.",
         "setting.film_grain.label": "Film grain",
         "setting.first_person.about": "The view from the character's eyes, on foot and driving. F7 and the title's camera prompt switch it too. Game build 1.0.2.1 only. Cost: No cost. AI-written description: costs are estimates.",

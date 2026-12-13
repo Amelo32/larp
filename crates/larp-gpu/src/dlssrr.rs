@@ -1046,7 +1046,8 @@ fn depth_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     }
 }
 
-fn mv_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+/// The typed view of a motion vector texture of `fmt` (its float format for a typeless one).
+pub(crate) fn mv_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
     match fmt {
         DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
         DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,

@@ -2191,10 +2191,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             crate::dlssfg::dispatched(
                 list,
+                state,
                 title_list,
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
+                    color: title_color,
                     render,
                     upscale,
                     vectors_scale: sanitize_mv_scale(scale),

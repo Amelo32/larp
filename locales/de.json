@@ -473,6 +473,8 @@
         "setting.directional_shadow_quality.label": "Sonnenschatten",
         "setting.exposure.about": "Live-Helligkeitskorrektur in EV für das fertige Bild (-2,0 bis +2,0 EV). Wirkt sofort.",
         "setting.exposure.label": "Belichtung (EV)",
+        "setting.fg_shadow_motion.about": "Experimentell: In den Bildern der Frame-Generierung bewegt sich der Rand eines Schattens, der über den Boden wandert (etwa der eines Autos in der Sonne), mit dem, was ihn wirft, statt mit dem Boden darunter. So zieht er nicht mehr nach, verdoppelt sich nicht und verschmiert nicht. Nur die Bewegung der Frame-Generierung ändert sich, nicht das hochskalierte Bild. Braucht DLSS-Hochskalierung.",
+        "setting.fg_shadow_motion.label": "Frame-Generierung: bewegte Schatten",
         "setting.film_grain.about": "Experimentell: das Rauschen, das das Spiel über das Bild legt. Aus entfernt es. Im Spiel noch nicht bestätigt. Nur Spielversion 1.0.2.1.",
         "setting.film_grain.label": "Filmkorn",
         "setting.first_person.about": "Sicht aus den Augen der Figur, zu Fuß und im Fahrzeug (im Spiel vorhanden, aber ohne Taste). F7 schaltet sie ebenfalls um. Nur Spielversion 1.0.2.1.",

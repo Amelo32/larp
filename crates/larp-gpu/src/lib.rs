@@ -80,6 +80,7 @@ pub mod mfg;
 mod mip_bias;
 pub mod slfg;
 pub mod rr;
+pub mod shadowmotion;
 /// DLSS Ray Reconstruction as the bandaid / larp-rr fork does it (DropItLikeItsHot), ported.
 pub mod dlssrr;
 pub mod ffx;

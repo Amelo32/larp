@@ -470,6 +470,8 @@
         "setting.directional_shadow_quality.label": "Qualità delle ombre del sole",
         "setting.exposure.about": "Compensazione della luminosità in tempo reale, espressa in EV, per l'immagine finale (da -2,0 a +2,0 EV). La modifica viene applicata immediatamente, senza bisogno di riavviare.",
         "setting.exposure.label": "Esposizione (EV)",
+        "setting.fg_shadow_motion.about": "Sperimentale: nelle immagini create dalla generazione di frame, il bordo di un'ombra che si muove sul terreno (quella di un'auto al sole) segue ciò che la proietta e non il terreno sotto, così non si trascina, non si sdoppia e non si sbava più. Cambia solo il movimento della generazione di frame, non l'immagine scalata. Richiede l'upscaling DLSS.",
+        "setting.fg_shadow_motion.label": "Generazione di frame: ombre in movimento",
         "setting.film_grain.about": "Sperimentale: il rumore che il gioco sovrappone all'immagine. Disattivato lo rimuove. Non ancora confermato in gioco. Solo versione 1.0.2.1 del gioco.",
         "setting.film_grain.label": "Grana della pellicola",
         "setting.first_person.about": "La vista dagli occhi del personaggio, a piedi e in guida (il gioco la ha, ma nessun controllo la raggiunge). Anche F7 la attiva. Solo versione del gioco 1.0.2.1.",

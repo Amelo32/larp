@@ -473,6 +473,8 @@
         "setting.directional_shadow_quality.label": "太阳阴影品质",
         "setting.exposure.about": "成品画面的实时亮度 EV 偏移（-2.0 到 +2.0 EV），无需重启立即生效。",
         "setting.exposure.label": "曝光 (EV)",
+        "setting.fg_shadow_motion.about": "实验性：在帧生成创建的画面中，在地面上移动的阴影（例如阳光下汽车的阴影）的边缘会跟随投射它的物体移动，而不是跟随下方的地面，因此不再拖影、重影或涂抹。只改变帧生成使用的运动，不改变放大后的画面。需要 DLSS 放大。",
+        "setting.fg_shadow_motion.label": "帧生成：移动的阴影",
         "setting.film_grain.about": "实验性：游戏叠加在画面上的噪点。关闭即可去除。尚未在游戏中确认。仅限游戏版本 1.0.2.1。",
         "setting.film_grain.label": "胶片颗粒",
         "setting.first_person.about": "以角色视角观看，步行和驾驶时均可（游戏自带但没有按键可开启）。也可按 F7 切换。仅限游戏版本 1.0.2.1。",

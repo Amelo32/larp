@@ -82,6 +82,7 @@ Delete from `Larp\bin\`: `dxgi.dll`, `winmm.dll`, `OptiScaler.ini`, `libxess_fg.
 
 ## 3. Known issues
 
+- **A car's shadow drags, doubles or smears while it drives in the sun.** The game gives a shadow the motion of the ground it falls on, so generated frames carry its edge with the road. Try F10 → *Frame generation: moving shadows* (off by default, needs DLSS upscaling): in generated frames a moving shadow's edge then goes with the car. It changes only frame generation's motion, so turning it off puts everything back.
 - **Flicker of things that stand still on screen while the camera moves (a driven car's bumper and wheels), v1.2.5–v1.2.6.** The Streamline backend gave the generator no camera in those versions (#3838). Fixed in v1.3.0: update.
 - **Surfaces shimmer or flicker after installing a pack.** Some packs' `OptiScaler.ini` force a DLSS preset (`[DLSS] RenderPresetOverride = true`, `RenderPresetForAll = 1`). Set `RenderPresetOverride = auto`. larp warns about this line in `play.log`.
 - **Black, wrong or late textures, stutter.** XeFG, OptiScaler and DLSS all take video memory that larp's streaming budget does not know about. On an 8 GB card lower the stream budget by about 1 GB, use 2x or 3x, and DLSS Balanced or Performance. 16 GB of system memory is tight as well.
