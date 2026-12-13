@@ -232,18 +232,18 @@ const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
 const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
 
-/// `LARP_FED_DIRECT=1`: the fed heap's card buffer is made in card memory
+/// `LARP_FED_DIRECT` (default on; `0` for the copy queue): the fed heap's card buffer is made in card memory
 /// the CPU maps (resizable BAR, `D3D12_HEAP_TYPE_GPU_UPLOAD`) where the host
 /// has it, and each announced range is written straight into it on the
 /// announcing thread ([`Feed::queue`]): no upload memory, no copy on the
 /// copy queue, and no submission waits for one. The bytes reach the card at
 /// the announcement, as the console's GPU sees them at the title's cache
-/// write-back, instead of at the next submission. A test switch: made the
-/// default where it measures faster and nothing looks wrong, removed
-/// otherwise.
+/// write-back, instead of at the next submission. On by default in the
+/// pre-release that tests it; the switch goes when it shows nothing wrong
+/// there, and so does the default if it does.
 pub(crate) fn direct_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_FED_DIRECT"))
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_FED_DIRECT").unwrap_or(true))
 }
 
 fn coalesce_on() -> bool {
