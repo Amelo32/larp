@@ -481,13 +481,7 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
         // with the shift in 64 bits; the reserve call takes a 64-bit size.
         let px = (rx as u64 * ry as u64 * 9 / 4).max(pool_px(o).unwrap_or(0));
         let pages = (0x2c60 * px / (3840 * 2160)).min(PAGES_MEM as u64 / 8) as u32;
-        const AT: usize = 0x1d488ac;
-        let mut c = vec![0x90; 7];
-        c.push(0xbe);
-        c.extend(pages.to_le_bytes()); // mov esi, pages
-        c.extend(hex("4889f148c1e110e8")); // mov rcx, rsi ; shl rcx, 16 ; call
-        c.extend(rel(0x5eb2780, AT + c.len() + 4));
-        p.push((AT, hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604"), c));
+        p.push((PAGE_POOL_BLOCK, hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604"), page_pool_block(pages)));
         for d in [0x2473fa4, 0x247407c, 0x24740ef, 0x5eb2790] {
             p.push((d, rel(0x75eaee0, d + 4).to_vec(), rel(at, d + 4).to_vec()));
         }
@@ -533,6 +527,28 @@ const HUD_HASHES: [u32; 2] = [0x944FA9D9, 0x3D88F3F5]; // joaat("hud"), joaat("m
 pub const HUD_MEM: usize = 0x2000;
 /// Bytes for the moved page array of the page pool (its qword per 64 KB page; 0x20000 pages = 8 GB).
 pub const PAGES_MEM: usize = 0x100000;
+/// The page pool's block that [`memory_only`] rewrites: the Series S/X page counts, `shl ecx, 16` and the call that
+/// reserves the pool (+0x5eb2780).
+pub const PAGE_POOL_BLOCK: usize = 0x1d488ac;
+/// The length of [`PAGE_POOL_BLOCK`].
+pub const PAGE_POOL_BLOCK_LEN: usize = 24;
+
+/// The page pool's block as [`memory_only`] writes it, for a pool of `pages` 64 KB pages.
+fn page_pool_block(pages: u32) -> Vec<u8> {
+    let mut c = vec![0x90; 7];
+    c.push(0xbe);
+    c.extend(pages.to_le_bytes()); // mov esi, pages
+    c.extend(hex("4889f148c1e110e8")); // mov rcx, rsi ; shl rcx, 16 ; call
+    c.extend(rel(0x5eb2780, PAGE_POOL_BLOCK + c.len() + 4));
+    c
+}
+
+/// The pool's page count if `block` (the image's [`PAGE_POOL_BLOCK_LEN`] bytes at [`PAGE_POOL_BLOCK`]) is the block
+/// [`memory_only`] wrote; `None` for the title's own bytes or any other.
+pub fn rewritten_page_pool(block: &[u8]) -> Option<u32> {
+    let pages = u32::from_le_bytes(block.get(8..12)?.try_into().ok()?);
+    (block == page_pool_block(pages).as_slice()).then_some(pages)
+}
 // Every instruction that loads UI_SIZE (+0 or +4) through a rip-relative operand, with its bytes.
 const HUD_SITES: [(usize, &str); 66] = [(0x323910E, "4c8d350fe80906"), (0x323911C, "4c8d2505e80906"), (0x5B6D756, "488d15cba17603"), (0x5B6D7BF, "488d0d5ea17603"),(0x1204CA, "c5fa2a0552741b09"), (0x1204E1, "c5f22a0d3f741b09"), (0x20B464, "c5f96e05bcc40c09"), (0x20B46C, "c4e3792205aec40c0901"), (0x73C7C0, "c5fa2a055cb1b908"), (0x73C7C8, "c5f22a0d58b1b908"), (0x961776, "8b05ac619708"), (0x96177C, "448b0da1619708"), (0xCAB820, "8b05fec06208"), (0xCAB828, "8b05fac06208"), (0x156B7A7, "c5fa2a0575c1d607"), (0x156B7D7, "c5f22a0d49c1d607"), (0x17C0BFA, "3b05246db107"), (0x17C0C08, "3b051a6db107"), (0x1833FE3, "c5f22a0d3d39aa07"), (0x1833FED, "c5fa2a052f39aa07"), (0x1A4B883, "c5f96e0599c08807"), (0x1A4B88F, "c4e37922058fc0880701"), (0x1EDB02D, "8b0df5c83f07"), (0x1EDB046, "8b05d8c83f07"), (0x1EDC2B4, "448b0d6db63f07"), (0x1EDC2BB, "448b0562b63f07"), (0x1FB4E38, "8b35e62a3207"), (0x1FB4E3E, "8b2de42a3207"), (0x23402DD, "c5f96e053f76f906"), (0x23402F3, "c4e37922352b76f90601"), (0x25D3945, "8b05dd3fd006"), (0x25D394B, "448b0dd23fd006"), (0x25EFAD0, "8b054e7ece06"), (0x25EFAE0, "8b05427ece06"), (0x2627EEF, "8b052ffaca06"), (0x2627EF5, "8b0d2dfaca06"), (0x27F6BC7, "8b35570dae06"), (0x27F6BCD, "8b3d550dae06"), (0x28C0794, "c5f22a058871a106"), (0x28C07B1, "c5f22a0d6f71a106"), (0x28EDCBB, "c5f96e05619c9e06"), (0x28EDD00, "c4e37922051e9c9e0601"), (0x28FDE4A, "8b1dd89a9d06"), (0x28FDE50, "8b2dce9a9d06"), (0x32BCF46, "c5fa2a05d6a90106"), (0x32BCF56, "c5f22a0dcaa90106"), (0x32BE26D, "c5f22a05af960106"), (0x32BE275, "c5f22a0dab960106"), (0x3A00051, "c5f96e05cb788d05"), (0x3A00086, "c4e379220598788d0501"), (0x3C2DD60, "c5fa2a05bc9b6a05"), (0x3C2DD68, "c5f22a0db89b6a05"), (0x4F21F00, "8b05225a3b04"), (0x4F21F10, "8b050e5a3b04"), (0x5B67ADC, "448b0d45fe7603"), (0x5B67AE3, "448b053afe7603"), (0x5B67BBA, "448b0d67fd7603"), (0x5B67BC1, "448b055cfd7603"), (0x5B6D9CA, "c5fa2a35529f7603"), (0x5B6D9D2, "c5fa2a3d4e9f7603"), (0x5BC2A2C, "8b1df24e7103"), (0x5BC2A32, "8b2df04e7103"), (0x5BFA640, "8b05ded26d03"), (0x5BFA648, "448b05d9d26d03"), (0x5EFBD20, "8b05febb3d03"), (0x5EFBD28, "8b05fabb3d03")];
 
@@ -1400,6 +1416,19 @@ mod output_tests {
 
 #[cfg(test)]
 mod pool_tests {
+    #[test]
+    fn the_page_pool_block_is_read_back_only_where_it_was_written() {
+        let block = super::page_pool_block(0x6A03);
+        assert_eq!(block.len(), super::PAGE_POOL_BLOCK_LEN);
+        assert_eq!(super::rewritten_page_pool(&block), Some(0x6A03));
+        // The call still reserves through +0x5eb2780, relative to the end of the block.
+        let disp = i32::from_le_bytes(block[20..24].try_into().unwrap());
+        assert_eq!((super::PAGE_POOL_BLOCK + 24).wrapping_add_signed(disp as isize), 0x5eb2780);
+        // The title's own block, and a short read, are not ours.
+        assert_eq!(super::rewritten_page_pool(&super::hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604")), None);
+        assert_eq!(super::rewritten_page_pool(&block[..20]), None);
+    }
+
     fn pool_after(cur: &str) -> Option<Vec<u8>> {
         let cur = super::hex(cur);
         let read = |at: usize, n: usize| Some(if at == 0x247ad45 { cur.clone() } else { vec![0; n] });

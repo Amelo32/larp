@@ -601,7 +601,14 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         } {
             Ok(()) => true,
             Err(e) => {
-                tracing::warn!("hook: write-combined heap size at title+{rva:#x} not patched: {e}");
+                // SAFETY: the row's 8 bytes, compared above, are mapped.
+                let now = unsafe { ((base + rva) as *const u64).read_unaligned() };
+                if now > size {
+                    // The ultrawide mod (`larp_ultrawide`) grew it for its output first.
+                    tracing::info!("hook: write-combined heap size at title+{rva:#x} already grown to {now:#x} (the console's {size:#x}), kept");
+                } else {
+                    tracing::warn!("hook: write-combined heap size at title+{rva:#x} not patched: {e}");
+                }
                 false
             }
         })
@@ -611,6 +618,24 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         c.wc_heap.len()
     );
 
+    // For an output past 4K the ultrawide mod (`larp_ultrawide`) may have
+    // sized the pool first: its page table moved, its count in one block.
+    // That pool is the title's alias pool all the same, so it is reserved,
+    // not committed, as the one sized here would be.
+    if c.alias_pages[0].0 == larp_ultrawide::PAGE_POOL_BLOCK {
+        // SAFETY: the image is mapped at `base`; the block's bytes are read.
+        let block = unsafe {
+            std::slice::from_raw_parts((base + larp_ultrawide::PAGE_POOL_BLOCK) as *const u8, larp_ultrawide::PAGE_POOL_BLOCK_LEN)
+        };
+        if let Some(pages) = larp_ultrawide::rewritten_page_pool(block) {
+            larp_hle::alias_pool_pages(pages as usize);
+            tracing::info!(
+                "hook: alias pool of {pages:#x} pages ({} MiB) as the ultrawide mod sized it, reserved and not committed",
+                pages >> 4
+            );
+            return;
+        }
+    }
     let table = match larp_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
         Ok(table) => table,
         Err(e) => {

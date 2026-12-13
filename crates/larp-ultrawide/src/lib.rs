@@ -13,6 +13,8 @@
 #![allow(unsafe_code, clippy::all, unused_parens)]
 mod options;
 mod patches;
+
+pub use patches::{PAGE_POOL_BLOCK, PAGE_POOL_BLOCK_LEN, rewritten_page_pool};
 mod sys;
 mod tiles;
 mod window;
