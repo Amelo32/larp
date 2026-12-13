@@ -1553,7 +1553,7 @@ impl App {
             });
             ui.label(RichText::new(match self.cfg.channel {
                 update::Channel::Stable => "Stable: releases tested before they are called stable.",
-                update::Channel::PreRelease => "Pre-release: the next version early (larpcity's newest work merged in), for testing. Signed and checked like a stable release, but less tested: it can bring new bugs. A stable release newer than it is offered too; going back to Stable waits for a stable release newer than what is installed.",
+                update::Channel::PreRelease => "Pre-release: the next version early (larpcity's newest work merged in), for testing. Signed and checked like a stable release, but less tested: it can bring new bugs. A stable release newer than it is offered too. If it gives you trouble, choose Stable: the launcher offers the latest stable release to go back to.",
             }).weak());
             if ui.button("Check now").clicked() {
                 self.check_updates(ctx);
@@ -1567,8 +1567,18 @@ impl App {
                     ui.colored_label(RED, e);
                 }
                 Some(Ok(rel)) => {
-                    if update::newer(&rel.tag, &have) {
+                    // On Stable with a pre-release installed, the latest stable release is offered
+                    // even though it is older: the way back from a pre-release that misbehaves.
+                    let back = self.cfg.channel == update::Channel::Stable
+                        && update::is_pre_release(&have)
+                        && !update::newer(&rel.tag, &have);
+                    if back {
+                        ui.label(RichText::new(format!("Go back to the stable {}", rel.tag)).strong());
+                        ui.label(RichText::new(format!("{have} is a pre-release. Installing {} replaces it with the latest stable release, signed and checked like any update; your settings, saves and cache stay. The pipelines whose shaders differ are compiled again on the next start.", rel.tag)).weak());
+                    } else if update::newer(&rel.tag, &have) {
                         ui.label(RichText::new(format!("{} is available", rel.tag)).strong());
+                    }
+                    if back || update::newer(&rel.tag, &have) {
                         ui.label(RichText::new(&rel.notes).weak());
                         if rel.sig_url.is_none() {
                             ui.colored_label(
