@@ -309,6 +309,18 @@ pub fn start_upscale(default_upscale: u32, output: (u32, u32)) -> u32 {
     nearest.min(default_upscale)
 }
 
+/// A render size taken from play at output `from`, for output `to`: the percentage that renders
+/// as many pixels at `to` (58% at 3440x1440 is 43% at 4587x1920), so the load the player tuned
+/// for stays about the same. Never below the ladder's lowest, never above 100.
+pub fn rescale_upscale(pct: u32, from: (u32, u32), to: (u32, u32)) -> u32 {
+    let px = |(w, h): (u32, u32)| f64::from(w) * f64::from(h);
+    if from == to || px(from) <= 0.0 || px(to) <= 0.0 {
+        return pct;
+    }
+    let scaled = f64::from(pct) * (px(from) / px(to)).sqrt();
+    (scaled.round() as u32).clamp(LADDER[0], 100)
+}
+
 /// Whether `output` is larger than the standard size of its shape: a DSR / DLDSR desktop.
 pub fn is_dsr(output: (u32, u32)) -> bool {
     let shape = resolution_for(output);
@@ -710,6 +722,19 @@ mod tests {
         let rtx5070 = hw("NVIDIA GeForce RTX 5070", Vendor::Nvidia, 12, (4587, 1920));
         let slow = plan(&rtx5070, &b, None, Some((4587, 1920)));
         assert_eq!(value(&slow, "reflection_quality"), "medium");
+    }
+
+    #[test]
+    fn a_tuned_render_size_keeps_its_pixels_on_another_output() {
+        // The same rendered pixels: 58% of 3440x1440 is about the pixels of 43% of 4587x1920 (1.78x the output).
+        assert_eq!(rescale_upscale(58, (3440, 1440), (4587, 1920)), 43);
+        // Back to the monitor's size, and the reporter's 4K to DLDSR 1.78x.
+        assert_eq!(rescale_upscale(44, (4587, 1920), (3440, 1440)), 59);
+        assert_eq!(rescale_upscale(50, (3840, 2160), (5120, 2880)), 38);
+        // Unchanged output, and the bounds.
+        assert_eq!(rescale_upscale(58, (3440, 1440), (3440, 1440)), 58);
+        assert_eq!(rescale_upscale(40, (3840, 2160), (7680, 4320)), LADDER[0]);
+        assert_eq!(rescale_upscale(90, (3840, 2160), (1920, 1080)), 100);
     }
 
     #[test]
