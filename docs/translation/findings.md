@@ -38,6 +38,31 @@ These are the translation targets: the game's own programs as larp translated th
 
 ## The translator (larp-shader)
 
+- **Dumped DXIL of the 17 heaviest programs** (`LARP_DUMP_DXIL`, `Larp\dxil-dump`, disassembled with
+  `dxc -dumpbin`). Per program: lines, `legacyF16ToF32` (16-bit widenings), `binary.i32 40` (UMin, one
+  per RNE narrowing plus other uses), selects:
+  opaque 19acd330 15.3k / 96 / 279 / 2194; opaque 2af15279 16.4k / 122 / 298 / 2283; tree 659fe9ca
+  7.7k / 253 / 245 / 348; lighting 65de113e 23.2k / 0 / 74 / 6952; water 915ed81e 8.3k / 17 / 82 / 766;
+  final 7c649c42 2.7k / 0 / 33 / 186; grass ps d9fcb8a4 and 43fc2af1 1.3k / 19 / 13 / 149 (small
+  programs: their cost is how many pixels they run on, not their code).
+- **Lane pairs** (`emit/bitcode/pairs.rs`, rule `LanePairs` in `emit/by_hash/whole.rs`): the tiled
+  shadow programs `CS_ShadowRenderTiled*` (65de113e and ten more) run two console lanes per host
+  thread: every varying value twice, every lane branch taken by the wave with guarded writes
+  (65de113e: 5,646 of 6,952 selects take an `and` guard; 151 `waveAllTrue`). Chosen on purpose:
+  the cheaper forms gave 16x16-pixel staircase tiles in local-light shadows on NVIDIA (#391, #2549).
+  Not a first target.
+- **Legacy multiply** in the G-buffer pixel programs: about 670 selects of the form
+  `(a == 0 || b == 0) ? 0 : a * b` (the console's DX9-style multiply), about 5 instructions each.
+- **Lane-mask bookkeeping:** about 700 `i1` selects on `icmp ne 0, mask` in 19acd330.
+- **Correction to lead #1:** `f16_bits_rne` is already a tuned conversion-free form (a float add
+  rounds the mantissa; checked for all 2^32 inputs on an RTX 5070 Ti, `rne_tests`): about 20
+  instructions, not 26. The bigger cost is the shape: every 16-bit op widens its inputs and narrows
+  its result, so a chain of n half ops does n narrowings. Native 16-bit types (SM 6.2,
+  `UseNativeLowPrecision`) would compute the chain in half registers: add, sub, mul, div and sqrt
+  of halves rounded once equal f32-then-RNE (24 >= 2*11+2), so those match; FMA, the round-toward-
+  zero regions (`round16 == 3`) and NaN payloads need their own proof or keep the emulation.
+  Cache impact: FULL for programs with 16-bit math.
+
 - **16-bit float math is emulated in 32-bit, with a costly rounding step (lead #1).** The translator has no
   16-bit types (`emit/shader.rs` `Types`: i1, i32, f32; no `UseNativeLowPrecision` flag). Each console
   16-bit float operation (`v_add_f16`, `v_fma_f16`, the `v_pk_*` packed pairs via `packed16`, `valu16`)
