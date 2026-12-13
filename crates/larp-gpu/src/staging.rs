@@ -255,6 +255,24 @@ fn allocate_staging<T>(
     }
 }
 
+/// `LARP_CARD_STAGING=1`: on native Windows too, staging goes to card
+/// memory the CPU maps (resizable BAR, `D3D12_HEAP_TYPE_GPU_UPLOAD`) while
+/// card memory is within [`crate::cardmem::may_place`], so the copy queue
+/// copies card to card instead of reading system memory over PCIe; the
+/// graphics queue waits for those copies about 1 ms a frame on an RTX 5080
+/// at 4587x1920. A test switch: made the default where it measures faster
+/// and nothing looks wrong, removed otherwise.
+fn card_staging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_CARD_STAGING");
+        if on {
+            tracing::info!("staging: in card memory the CPU maps where it fits (LARP_CARD_STAGING=1)");
+        }
+        on
+    })
+}
+
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
@@ -262,7 +280,7 @@ impl Want {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
         let (buffer, data) = allocate_staging(
-            crate::host::on_wine(),
+            crate::host::on_wine() || card_staging(),
             || crate::cardmem::may_place(bytes),
             || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
             || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
