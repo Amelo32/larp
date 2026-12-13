@@ -5,6 +5,34 @@ Working notes for making larp's translated shaders use an RTX 5080 better. Refer
 section. Rules for changing the translator: `docs/agents/shaders.md` (exact results, `SWITCHES`,
 `sources()`, A/B timing, wave32 and wave64).
 
+## Three theoretical routes to a large gain (2026-12-13, from comparable problems)
+
+Whole-run numbers from `larp translate shaders.rpf`: 32.5 M vector instructions, **3.53 M guarded**
+(an EXEC guard as `select(old, new)`), 806 k per-lane branches of which 350 k uniform; 26,084 programs.
+
+1. **Recover the console's scalar registers as NVIDIA uniform registers** (divergence / uniformity
+   analysis). RDNA keeps per-wave values in SGPRs; Turing+ has a uniform datapath (UR registers) the
+   driver uses only for values it can prove warp-uniform. Comparable: LLVM AMDGPU divergence analysis,
+   Mesa ACO, Coutinho et al. 2011 (divergence analysis), dxil-spirv's SGPR handling. Route: carry the
+   lowering's scalar/vector split into the DXIL so every SGPR-derived value is provably uniform to the
+   driver (built only from constants, root constants, uniform loads and wave reductions; no
+   per-lane booleans mixed in). Expected: fewer per-thread registers in the 200+ programs, higher
+   occupancy. Verify first: Nsight registers per shader and UR usage.
+2. **Specialise the uber-shaders per draw** (Dolphin's ubershaders + specialised variants, yuzu /
+   Ryujinx state-keyed variants, DXVK spec constants). The heavy G-buffer programs are uber-shaders
+   (19acd330: 15k instructions, 2,194 selects) branching on values that are constant for a draw
+   (root constants, constant-buffer words). Route: record which such words each draw uses, compile a
+   variant with them folded in the background, draw with the generic one until it is ready. Exact by
+   construction (the same values, folded). Expected: large on the biggest programs; cost: variant
+   count, compile time, cache size.
+3. **Reverse if-conversion of EXEC guards** (Warter et al. 1993, 'Reverse If-Conversion'; LLVM
+   StructurizeCFG / divergent-branch lowering). A guarded run computes for every lane and keeps old and
+   new values; when a whole warp's guard is off it still runs. Route: turn long guarded runs into
+   branches (`if (guard)`), so a warp with no active lane skips them and the region's temporaries die
+   inside it; and fix the wave-wide exchange form so the tiled shadow programs no longer need lane
+   pairs (two lanes a thread). Expected: less executed work where guards are mostly off, half the
+   registers in the paired programs.
+
 ## Where the card's time goes (larp card times, no frame generation, uncapped, 46%)
 
 About 25.7 ms of graphics-queue work a frame; 34–37 base fps; GPU 94–99% busy.
