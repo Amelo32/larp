@@ -927,10 +927,10 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. `hudless`: the frame's
-/// colour without the interface (`crate::hudless`, a copy's destination at
-/// rest), tagged as DLSS-G's `HUDLessColor` where it is the back buffer's
-/// size. Call only on a swap chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12Resource>) {
+/// colour without the interface and the state it rests in, tagged as
+/// DLSS-G's `HUDLessColor` where it is the back buffer's size. Call only on
+/// a swap chain that is Streamline's ([`live`]).
+pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<(ID3D12Resource, D3D12_RESOURCE_STATES)>) {
     if !live() {
         return;
     }
@@ -967,8 +967,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         // DLSS-G reads the colour without the interface at the back buffer's
         // size; a copy of another size (bars, a smaller picture) is left out.
-        let hudless = hudless.as_ref().filter(|h| hudless_fits(h, size));
-        let mut hud = hudless.map(|h| abi::Resource::texture(h.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
+        let hudless = hudless.as_ref().filter(|(h, _)| hudless_fits(h, size));
+        let mut hud = hudless.map(|(h, state)| abi::Resource::texture(h.as_raw(), state.0 as u32));
         let hud_ptr = hud.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         // Where the picture is in the back buffer: all of it, or the middle
@@ -1006,9 +1006,6 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
             picture = ?picture,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
-        if hudless.is_some() {
-            once!(info, size = ?size, "Streamline: the first frame tagged with its colour without the interface (HUDLessColor)");
-        }
         true
     });
     if !tagged && state.on {
@@ -1019,7 +1016,10 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
-    if let Some(h) = hudless {
+    if let Some((h, at)) = hudless {
+        if tagged && hudless_fits(&h, size) {
+            once!(info, size = ?size, state = at.0, "Streamline: the first frame tagged with its colour without the interface (HUDLessColor)");
+        }
         // Read by DLSS-G's work at this present: kept as the input copies are.
         state.kept.push(Box::new(h));
     }

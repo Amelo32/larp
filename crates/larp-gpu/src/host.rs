@@ -20728,10 +20728,20 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    // The frame's colour without the interface (`crate::hudless`),
-                    // where the interface is no plane of the present: larp's own
-                    // present (`crate::dlssfg::present`) takes it otherwise.
-                    let hudless = crate::hudless::presented(&shown.texture).filter(|_| over.is_empty());
+                    // The frame's colour without the interface for DLSS-G. Where
+                    // the interface is no plane of the present, the copy taken in
+                    // front of its composite (`crate::hudless`), resting as a
+                    // copy's destination. Where it is a plane laid over the first
+                    // and the first is copied whole into the back buffer, the
+                    // first plane itself, in the common layout the display reads.
+                    let copied = crate::hudless::presented(&shown.texture);
+                    let hudless = if over.is_empty() {
+                        copied.map(|t| (t, D3D12_RESOURCE_STATE_COPY_DEST))
+                    } else if whole && crate::hudless::wanted() {
+                        Some((shown.texture.clone(), D3D12_RESOURCE_STATE_COMMON))
+                    } else {
+                        None
+                    };
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], hudless);
                 }
                 presented(self.present_swap_chain(&p.swap_chain));
