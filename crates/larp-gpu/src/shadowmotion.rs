@@ -14,12 +14,17 @@
 //! explains it: where the picture at the place the pixel's own vector
 //! points to in the last frame differs from it by much
 //! ([`MISMATCH`]), the vectors of pixels around it ([`RADII`], eight
-//! directions each) that move differently are tried, and the one whose
+//! directions each, sixteen from [`WIDE`] out) that move differently are
+//! tried, and the one whose
 //! place in the last frame matches it best is taken, if it matches well
 //! ([`MATCH`]) and much better than its own ([`BETTER`]). A rigid shadow
 //! goes with the car that casts it, so the car's vector explains its edges;
 //! the ground inside the shadow and around it keeps its own, as does
-//! anything its own vector explains. The comparison is of 3x3 patches of
+//! anything its own vector explains. A person's shadow goes the same way
+//! where their body or legs are among the pixels tried: a narrow caster is
+//! why the farther rings try sixteen directions. A walking person's shadow
+//! changes shape, so only its parts that move as a piece of the body does
+//! match. The comparison is of 3x3 patches of
 //! the smoothed log luminance, so a change of light counts by its ratio
 //! and texture detail and noise below a few pixels hardly.
 //!
@@ -67,6 +72,10 @@ const DIFFERENT: f32 = 1.0;
 /// Render pixels from the pixel to the neighbours tried; the farthest
 /// covers a low sun's shadow beside a car at 1080p render size.
 const RADII: [f32; 5] = [3.0, 8.0, 20.0, 48.0, 112.0];
+/// Render pixels: from this radius on, eight more directions are tried
+/// between the eight, so a narrow caster (a person, a pole) beside a long
+/// shadow falls between two tried pixels less often.
+const WIDE: f32 = 20.0;
 /// Views of one frame in our heap: each pass's four reads and one write.
 const VIEWS_PER_FRAME: u32 = 10;
 /// Frames whose views may be in flight at once.
@@ -240,6 +249,10 @@ static const float2 DIRS[8] = {
     float2(1.0, 0.0), float2(0.7071, 0.7071), float2(0.0, 1.0), float2(-0.7071, 0.7071),
     float2(-1.0, 0.0), float2(-0.7071, -0.7071), float2(0.0, -1.0), float2(0.7071, -0.7071)
 };
+static const float2 DIRS_BETWEEN[8] = {
+    float2(0.9239, 0.3827), float2(0.3827, 0.9239), float2(-0.3827, 0.9239), float2(-0.9239, 0.3827),
+    float2(-0.9239, -0.3827), float2(-0.3827, -0.9239), float2(0.3827, -0.9239), float2(0.9239, -0.3827)
+};
 static const float RADII_HLSL[RADII_COUNT] = RADII_LIST;
 
 bool inside(float2 at) {
@@ -276,6 +289,15 @@ void try_vector(int2 p, float2 own, float2 raw, inout float best, inout float2 b
     }
 }
 
+// The neighbour at `dir` times `radius` from p, tried where it is on the picture.
+void try_neighbour(int2 p, float2 own, float2 dir, float radius, inout float best, inout float2 best_raw) {
+    int2 q = p + int2(round(dir * radius));
+    if (any(q < 0) || any(q >= int2(width, height))) {
+        return;
+    }
+    try_vector(p, own, vectors.Load(int3(q, 0)), best, best_raw);
+}
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -300,12 +322,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     if ((flags & SHADOWS_FLAG) != 0u) {
         [loop] for (uint r = 0; r < RADII_COUNT; ++r) {
+            float radius = RADII_HLSL[r];
             [unroll] for (uint d = 0; d < 8; ++d) {
-                int2 q = p + int2(round(DIRS[d] * RADII_HLSL[r]));
-                if (any(q < 0) || any(q >= int2(width, height))) {
-                    continue;
+                try_neighbour(p, own, DIRS[d], radius, best, best_raw);
+            }
+            if (radius >= WIDE) {
+                [unroll] for (uint e = 0; e < 8; ++e) {
+                    try_neighbour(p, own, DIRS_BETWEEN[e], radius, best, best_raw);
                 }
-                try_vector(p, own, vectors.Load(int3(q, 0)), best, best_raw);
             }
         }
     }
@@ -324,7 +348,7 @@ fn source(luma: bool) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{}#define MISMATCH {MISMATCH:?}\n#define MATCH {MATCH:?}\n#define BETTER {BETTER:?}\n#define DIFFERENT {DIFFERENT:?}\n#define RADII_COUNT {}\n#define RADII_LIST {{ {radii} }}\n#define SHADOWS_FLAG {SHADOWS}u\n#define REFLECTIONS_FLAG {REFLECTIONS}u\n{SOURCE}",
+        "{}#define MISMATCH {MISMATCH:?}\n#define MATCH {MATCH:?}\n#define BETTER {BETTER:?}\n#define DIFFERENT {DIFFERENT:?}\n#define WIDE {WIDE:?}\n#define RADII_COUNT {}\n#define RADII_LIST {{ {radii} }}\n#define SHADOWS_FLAG {SHADOWS}u\n#define REFLECTIONS_FLAG {REFLECTIONS}u\n{SOURCE}",
         if luma { "#define LUMA 1\n" } else { "" },
         RADII.len(),
     )
@@ -757,6 +781,14 @@ mod tests {
         assert!(!history_holds(Some(41), 42, false, false));
         // No overflow at the end of the count.
         assert!(!history_holds(Some(u64::MAX), 0, true, false));
+    }
+
+    #[test]
+    fn the_farther_rings_try_sixteen_directions() {
+        // The rings at and past WIDE, where a narrow caster falls between eight directions.
+        assert_eq!(RADII.iter().filter(|&&r| r >= WIDE).count(), 3);
+        assert!(RADII.iter().any(|&r| r < WIDE));
+        assert!(source(false).contains(&format!("#define WIDE {WIDE:?}")));
     }
 
     #[test]
