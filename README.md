@@ -101,23 +101,23 @@ These are the settings of the **tuning baseline** ([`docs/tuning/baseline.ini`](
 | `vignette` | **off** | on |
 | `lighting_quality` | **default** | medium |
 | `reflection_quality` | **default** | low |
-| `directional_screen_space_shadow_quality` | **0** | 0 |
+| `directional_screen_space_shadow_quality` | **default** | 0 |
 | `hair_gpu_memory_budget` | **default** | high |
-| `object_detail_distance` | **1** | 1 |
-| `texture_distance_all` | **2** | 1 |
+| `object_detail_distance` | **default** | 1 |
+| `texture_distance_all` | **default** | 1 |
 | `texture_distance_high_mat` | **default** | 0.25 |
 | `texture_distance_medium_mat` | **default** | 0.5 |
-| `texture_upgrades_a_frame` | **40** | 5 |
-| `texture_streaming_quality` | **ultra** | medium |
-| `rt_directional_shadows` | **default** | low |
-| `rt_local_shadows` | **low** | low |
-| `rt_lod_light_shadows` | **off** | off |
+| `texture_upgrades_a_frame` | **20** | 5 |
+| `texture_streaming_quality` | **high** | medium |
+| `rt_directional_shadows` | **medium** | low |
+| `rt_local_shadows` | **default** | low |
+| `rt_lod_light_shadows` | **default** | off |
 | `ssro_sample_count` | **default** | 2 |
-| `imposter_quality` | **high** | medium |
-| `volumetrics_raymarch_resolution_unclamped` | **off** | off |
+| `imposter_quality` | **default** | medium |
+| `volumetrics_raymarch_resolution_unclamped` | **default** | off |
 | `water_reflection_res_x` | **default** | 512 |
 | `water_reflection_res_y` | **default** | 256 |
-| `texture_level_bias` | **0** | 0 |
+| `texture_level_bias` | **default** | 0 |
 
 **Set by the launcher** (not in F10):
 
