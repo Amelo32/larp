@@ -38,6 +38,20 @@ These are the translation targets: the game's own programs as larp translated th
 
 ## The translator (larp-shader)
 
+- **Native 16-bit narrowing: instruction counts (dumped DXIL, same programs, switch off -> on).** Tree
+  659fe9ca 7,338 -> 5,025 (-31.5%, 233 narrowings); grass mesh 0a2ea81c 2,945 -> 2,719 (-7.7%); opaque
+  19acd330 / 2af15279 -70 each (-0.5%: 7 narrowings; most of their `UMin` are other uses); lighting
+  2dc364df, 940c2635 unchanged (no 16-bit math). In-game A/B of 2026-12-13 inconclusive: the runs were
+  at different places and render sizes, and programs without 16-bit math moved as much as those with
+  it. An A/B needs the same spot and view, standing still.
+- **16-bit chains:** of the tree shader's 233 narrowed halves, 21 are widened straight back, 48 are
+  packed into a dword beside another half, 164 are masked and then merged through phis and selects
+  before a later read. A widen-of-narrow peephole would reach about 9%; the rest needs registers kept
+  as native half pairs across joins (a register-model change). Not next.
+- **Legacy multiply:** already narrowed upstream (`legacy_mul`: plain product where a factor is
+  proven nonzero-finite or both finite and non-negative, NVIDIA fast path dropping one compare). Little
+  exact headroom left. Off the list.
+
 - **Native 16-bit narrowing, verified (2026-12-13).** `f16_hardware_test` (larp-gpu, ignored): an RTX
   5080's `fptrunc float -> half` (SM 6.2 native 16-bit, compiled by dxc 1.8.2502) gives the exact
   path's bits for all 4,278,190,082 non-NaN f32 inputs (normals, denormal halves, overflow to
