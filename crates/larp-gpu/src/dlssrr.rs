@@ -1376,6 +1376,17 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             );
             float2 surf_mv_px = surf_mv_raw * MvScale;
             float2 parallax_px = prev_virt_px - prev_surf_px;
+            // The surface's own motion in the world (the car driven, another
+            // car): what its motion vector has past what the camera alone
+            // gives a still point there. A mirror moving along its own plane
+            // (a car's sides, bonnet, roof) leaves the reflected picture where
+            // it is in the world, so the reflection moves as the virtual point
+            // alone (`prev_virt_px - curr_px`), not with the surface. Below a
+            // couple of pixels it is taken for the camera's rounding and left.
+            float2 curr_px = float2(dtid.xy) + 0.5f;
+            float2 own_px = surf_mv_px - (prev_surf_px - curr_px);
+            float own_w = saturate((length(own_px) - 1.5f) / 2.5f);
+            parallax_px -= own_px * own_w;
             float max_delta = float(Width) * 0.35f;
             if (all(isfinite(parallax_px)) && dot(parallax_px, parallax_px) <= max_delta * max_delta) {
                 float spec_w = saturate((0.55f - r_out) / 0.25f) * flat_w;
