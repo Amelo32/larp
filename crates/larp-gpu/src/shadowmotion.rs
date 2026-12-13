@@ -25,8 +25,15 @@
 //! why the farther rings try sixteen directions. A walking person's shadow
 //! changes shape, so only its parts that move as a piece of the body does
 //! match. The comparison is of 3x3 patches of
-//! the smoothed log luminance, so a change of light counts by its ratio
-//! and texture detail and noise below a few pixels hardly.
+//! the log luminance smoothed over 5x5, 3 pixels apart, so a change of light
+//! counts by its ratio and texture detail and noise below a few pixels
+//! hardly: the colour compared is the one before Ray Reconstruction, where
+//! ray-traced light is still noisy.
+//!
+//! A pick stands only where most of the 3x3 around it ([`AGREE`]) picked
+//! the same move: noise makes lone picks that change from frame to frame,
+//! and frame generation would warp each such pixel apart from its
+//! neighbours, which flickers.
 //!
 //! Reflections are the same case: on a car the camera follows, the body's
 //! vectors are near zero while the street slides across its paint, so
@@ -76,8 +83,14 @@ const RADII: [f32; 5] = [3.0, 8.0, 20.0, 48.0, 112.0];
 /// between the eight, so a narrow caster (a person, a pole) beside a long
 /// shadow falls between two tried pixels less often.
 const WIDE: f32 = 20.0;
-/// Views of one frame in our heap: each pass's four reads and one write.
-const VIEWS_PER_FRAME: u32 = 10;
+/// Of the 3x3 around a pixel, how many must have picked the same move for
+/// its pick to stand (itself included).
+const AGREE: u32 = 6;
+/// Views of one frame in our heap: each of the three passes' four reads and
+/// one write.
+const VIEWS_PER_FRAME: u32 = 15;
+/// The picks of the motion pass, for the resolve pass: vector and a flag.
+const PICKED_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// Frames whose views may be in flight at once.
 const FRAMES: u32 = 32;
 const GROUP: u32 = 8;
@@ -215,7 +228,9 @@ cbuffer Constants : register(b0) {
 };
 
 #ifdef LUMA
-// The colour's luminance, 3x3 box, as log2: a change of light counts by its ratio.
+// The colour's luminance, 5x5 box, as log2: a change of light counts by its
+// ratio, and the noise of ray-traced light before Ray Reconstruction
+// denoises it mostly averages out.
 Texture2D<float4> color : register(t0);
 RWTexture2D<float> luma_out : register(u0);
 
@@ -227,22 +242,56 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     int2 last = int2(width - 1, height - 1);
     float sum = 0.0;
-    [unroll] for (int dy = -1; dy <= 1; ++dy) {
-        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+    [unroll] for (int dy = -2; dy <= 2; ++dy) {
+        [unroll] for (int dx = -2; dx <= 2; ++dx) {
             int2 q = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), last);
             float3 c = color.Load(int3(q, 0)).rgb;
             c = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
             sum += dot(c, float3(0.2126, 0.7152, 0.0722));
         }
     }
-    luma_out[id.xy] = log2(sum / 9.0 + 1e-4);
+    luma_out[id.xy] = log2(sum / 25.0 + 1e-4);
+}
+#elif defined(RESOLVE)
+// The motion pass's picks, kept only where most of the 3x3 around the pixel
+// picked the same move: a lone pick is noise, and frame generation would
+// warp it apart from its neighbours.
+Texture2D<float4> picked : register(t0);
+RWTexture2D<float2> vectors_out : register(u0);
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) {
+        return;
+    }
+    int2 p = int2(id.xy);
+    float4 mine = picked.Load(int3(p, 0));
+    if (mine.w < 0.5) {
+        return;
+    }
+    float2 move = mine.xy * mv_scale;
+    int2 last = int2(width - 1, height - 1);
+    uint agree = 0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            float4 other = picked.Load(int3(clamp(p + int2(dx, dy), int2(0, 0), last), 0));
+            if (other.w >= 0.5 && distance(other.xy * mv_scale, move) < DIFFERENT) {
+                ++agree;
+            }
+        }
+    }
+    if (agree >= AGREE) {
+        vectors_out[p] = mine.xy;
+    }
 }
 #else
 Texture2D<float> luma_now : register(t0);
 Texture2D<float> luma_last : register(t1);
 Texture2D<float2> vectors : register(t2);
 Texture2D<float2> reflections : register(t3);
-RWTexture2D<float2> vectors_out : register(u0);
+// xy: the vector picked, w: 1 where one was (`RESOLVE` keeps it or not).
+RWTexture2D<float4> picked_out : register(u0);
 SamplerState linear_clamp : register(s0);
 
 static const float2 DIRS[8] = {
@@ -259,7 +308,7 @@ bool inside(float2 at) {
     return all(at >= 0.0) && all(at < float2(width, height));
 }
 
-// Mean difference of the 3x3 patch (2 pixels apart) around p against the
+// Mean difference of the 3x3 patch (3 pixels apart) around p against the
 // last frame's, each tap moved by `shift` render pixels.
 float mismatch(int2 p, float2 shift) {
     int2 last = int2(width - 1, height - 1);
@@ -267,7 +316,7 @@ float mismatch(int2 p, float2 shift) {
     float sum = 0.0;
     [unroll] for (int dy = -1; dy <= 1; ++dy) {
         [unroll] for (int dx = -1; dx <= 1; ++dx) {
-            int2 q = clamp(p + int2(dx, dy) * 2, int2(0, 0), last);
+            int2 q = clamp(p + int2(dx, dy) * 3, int2(0, 0), last);
             float then = luma_last.SampleLevel(linear_clamp, (float2(q) + 0.5 + shift) / size, 0.0);
             sum += abs(luma_now.Load(int3(q, 0)) - then);
         }
@@ -305,6 +354,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     int2 p = int2(id.xy);
+    picked_out[p] = float4(0.0, 0.0, 0.0, 0.0);
     float2 centre = float2(p) + 0.5;
     float2 own_raw = vectors.Load(int3(p, 0));
     float2 own = own_raw * mv_scale;
@@ -334,22 +384,37 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
     if (best < MATCH && best < own_mismatch * BETTER) {
-        vectors_out[p] = best_raw;
+        picked_out[p] = float4(best_raw, 0.0, 1.0);
     }
 }
 #endif
 "#;
 
-/// The source of the luminance pass (`luma`) or the motion pass.
-fn source(luma: bool) -> String {
+/// The three passes, in their order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Variant {
+    /// The colour's smoothed log luminance.
+    Luma,
+    /// Each pixel's pick of a better vector.
+    Motion,
+    /// The picks that most of their neighbours share, into frame generation's vectors.
+    Resolve,
+}
+
+/// The source of one pass.
+fn source(variant: Variant) -> String {
     let radii = RADII
         .iter()
         .map(|r| format!("{r:?}"))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{}#define MISMATCH {MISMATCH:?}\n#define MATCH {MATCH:?}\n#define BETTER {BETTER:?}\n#define DIFFERENT {DIFFERENT:?}\n#define WIDE {WIDE:?}\n#define RADII_COUNT {}\n#define RADII_LIST {{ {radii} }}\n#define SHADOWS_FLAG {SHADOWS}u\n#define REFLECTIONS_FLAG {REFLECTIONS}u\n{SOURCE}",
-        if luma { "#define LUMA 1\n" } else { "" },
+        "{}#define MISMATCH {MISMATCH:?}\n#define MATCH {MATCH:?}\n#define BETTER {BETTER:?}\n#define DIFFERENT {DIFFERENT:?}\n#define WIDE {WIDE:?}\n#define AGREE {AGREE}u\n#define RADII_COUNT {}\n#define RADII_LIST {{ {radii} }}\n#define SHADOWS_FLAG {SHADOWS}u\n#define REFLECTIONS_FLAG {REFLECTIONS}u\n{SOURCE}",
+        match variant {
+            Variant::Luma => "#define LUMA 1\n",
+            Variant::Motion => "",
+            Variant::Resolve => "#define RESOLVE 1\n",
+        },
         RADII.len(),
     )
 }
@@ -358,6 +423,7 @@ struct Pass {
     root: ID3D12RootSignature,
     luma: ID3D12PipelineState,
     motion: ID3D12PipelineState,
+    resolve: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -379,10 +445,12 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 impl Pass {
     fn new(device: &ID3D12Device) -> Result<Pass, String> {
         use windows::core::s;
-        let luma = crate::host::compile(&source(true), s!("main"), s!("cs_5_1"))
+        let luma = crate::host::compile(&source(Variant::Luma), s!("main"), s!("cs_5_1"))
             .map_err(|e| format!("its luminance shader ({e})"))?;
-        let motion = crate::host::compile(&source(false), s!("main"), s!("cs_5_1"))
+        let motion = crate::host::compile(&source(Variant::Motion), s!("main"), s!("cs_5_1"))
             .map_err(|e| format!("its motion shader ({e})"))?;
+        let resolve = crate::host::compile(&source(Variant::Resolve), s!("main"), s!("cs_5_1"))
+            .map_err(|e| format!("its resolve shader ({e})"))?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         // SAFETY: compiled blobs that carry the same `[RootSignature(RS)]`;
         // the descriptions point at live code and root signature through
@@ -405,6 +473,7 @@ impl Pass {
             };
             let luma = pipeline(&luma).map_err(|e| format!("its luminance pipeline ({e})"))?;
             let motion = pipeline(&motion).map_err(|e| format!("its motion pipeline ({e})"))?;
+            let resolve = pipeline(&resolve).map_err(|e| format!("its resolve pipeline ({e})"))?;
             let views: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
@@ -422,16 +491,18 @@ impl Pass {
                 root,
                 luma,
                 motion,
+                resolve,
             })
         }
     }
 }
 
 /// The luminance of the last frame and this one: textures of the render
-/// size, written in turn.
+/// size, written in turn; and this frame's picks.
 struct History {
     size: [u32; 2],
     textures: [ID3D12Resource; 2],
+    picked: ID3D12Resource,
     /// The texture this frame writes.
     write: usize,
     /// The title's frame that last wrote one.
@@ -462,8 +533,14 @@ fn history(slot: &mut Option<History>, size: [u32; 2]) -> Option<&mut History> {
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         };
-        let made = crate::dlssfg::texture(&desc, REST).zip(crate::dlssfg::texture(&desc, REST));
-        let Some((a, b)) = made else {
+        let picked_desc = D3D12_RESOURCE_DESC {
+            Format: PICKED_FORMAT,
+            ..desc
+        };
+        let made = crate::dlssfg::texture(&desc, REST)
+            .zip(crate::dlssfg::texture(&desc, REST))
+            .zip(crate::dlssfg::texture(&picked_desc, REST));
+        let Some(((a, b), picked)) = made else {
             give_up(format!("its luminance textures ({}x{})", size[0], size[1]));
             return None;
         };
@@ -474,6 +551,7 @@ fn history(slot: &mut Option<History>, size: [u32; 2]) -> Option<&mut History> {
         *slot = Some(History {
             size,
             textures: [a, b],
+            picked,
             write: 0,
             last: None,
         });
@@ -545,6 +623,8 @@ pub(crate) fn record(
     let (write, read) = (&h.textures[h.write], &h.textures[1 - h.write]);
     list.keep(write);
     list.keep(read);
+    list.keep(&h.picked);
+    let picked = &h.picked;
     if let Some(r) = reflection {
         list.keep(r);
     }
@@ -687,13 +767,49 @@ pub(crate) fn record(
                 "as shadow motion's view of Ray Reconstruction's reflection motion",
             );
             host.device.CreateUnorderedAccessView(
+                picked,
+                None::<&ID3D12Resource>,
+                Some(&uav(PICKED_FORMAT)),
+                cpu(9),
+            );
+            crate::shows::wrote(cpu(9), Some(picked), "as shadow motion's view of its picks");
+            l.ResourceBarrier(&[transition(
+                picked,
+                REST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            l.SetPipelineState(&pass.motion);
+            l.SetComputeRootDescriptorTable(1, gpu(5));
+            l.Dispatch(groups[0], groups[1], 1);
+            l.ResourceBarrier(&[transition(
+                picked,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                REST,
+            )]);
+
+            host.device
+                .CreateShaderResourceView(picked, Some(&srv(PICKED_FORMAT)), cpu(10));
+            crate::shows::wrote(
+                cpu(10),
+                Some(picked),
+                "as shadow motion's view of its picks",
+            );
+            for at in 11..14 {
+                host.device.CreateShaderResourceView(
+                    None::<&ID3D12Resource>,
+                    Some(&srv(LUMA_FORMAT)),
+                    cpu(at),
+                );
+                crate::shows::wrote(cpu(at), None, "as shadow motion's unused view");
+            }
+            host.device.CreateUnorderedAccessView(
                 copy,
                 None::<&ID3D12Resource>,
                 Some(&uav(vectors_format)),
-                cpu(9),
+                cpu(14),
             );
             crate::shows::wrote(
-                cpu(9),
+                cpu(14),
                 Some(copy),
                 "as shadow motion's view of frame generation's motion vectors",
             );
@@ -702,8 +818,8 @@ pub(crate) fn record(
                 crate::dlssfg::INPUT_REST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
-            l.SetPipelineState(&pass.motion);
-            l.SetComputeRootDescriptorTable(1, gpu(5));
+            l.SetPipelineState(&pass.resolve);
+            l.SetComputeRootDescriptorTable(1, gpu(10));
             l.Dispatch(groups[0], groups[1], 1);
             l.ResourceBarrier(&[transition(
                 copy,
@@ -747,19 +863,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_passes_compile_under_fxc() {
-        for luma in [true, false] {
+    fn every_pass_compiles_under_fxc() {
+        for variant in [Variant::Luma, Variant::Motion, Variant::Resolve] {
             let code = crate::host::compile(
-                &source(luma),
+                &source(variant),
                 windows::core::s!("main"),
                 windows::core::s!("cs_5_1"),
             );
             assert!(
                 code.is_ok_and(|c| !c.is_empty()),
-                "the {} pass must compile under FXC cs_5_1",
-                if luma { "luminance" } else { "motion" }
+                "the {variant:?} pass must compile under FXC cs_5_1"
             );
         }
+    }
+
+    #[test]
+    fn a_pick_stands_only_where_most_of_its_neighbours_agree() {
+        // More than half of the 3x3, the pixel itself included.
+        assert!(AGREE > 9 / 2 && AGREE <= 9);
+        assert!(source(Variant::Resolve).contains(&format!("#define AGREE {AGREE}u")));
+        // Each pass's table: the root signature's four SRVs and one UAV.
+        assert!(SOURCE.contains("SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=1)"));
+        assert_eq!(VIEWS_PER_FRAME, 3 * 5);
     }
 
     #[test]
@@ -788,7 +913,7 @@ mod tests {
         // The rings at and past WIDE, where a narrow caster falls between eight directions.
         assert_eq!(RADII.iter().filter(|&&r| r >= WIDE).count(), 3);
         assert!(RADII.iter().any(|&r| r < WIDE));
-        assert!(source(false).contains(&format!("#define WIDE {WIDE:?}")));
+        assert!(source(Variant::Motion).contains(&format!("#define WIDE {WIDE:?}")));
     }
 
     #[test]
@@ -801,8 +926,10 @@ mod tests {
         assert_eq!(flags(false, true, false), 0);
         assert_eq!(flags(true, true, false), SHADOWS);
         // The HLSL tests the same bits.
-        assert!(source(false).contains(&format!("#define SHADOWS_FLAG {SHADOWS}u")));
-        assert!(source(false).contains(&format!("#define REFLECTIONS_FLAG {REFLECTIONS}u")));
+        assert!(source(Variant::Motion).contains(&format!("#define SHADOWS_FLAG {SHADOWS}u")));
+        assert!(
+            source(Variant::Motion).contains(&format!("#define REFLECTIONS_FLAG {REFLECTIONS}u"))
+        );
         // Two separate bits.
         assert_eq!(SHADOWS & REFLECTIONS, 0);
     }
