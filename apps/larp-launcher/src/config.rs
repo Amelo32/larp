@@ -30,6 +30,9 @@ pub struct Config {
     pub auto_adjust: bool,
     /// The render size corrected from play: the tuned one from then on.
     pub tuned_upscale: Option<u32>,
+    /// The game's output when [`Self::tuned_upscale`] was taken: another output rescales it
+    /// (`tune::rescale_upscale`). `None` for a size taken before this was kept.
+    pub tuned_output: Option<(u32, u32)>,
     /// Start the game with the mod SDK (`LARP_MOD_SDK`), which loads `mods\sdk\*.dll`.
     pub mods_sdk: bool,
     /// VI-Ultrawide (`LARP_ULTRAWIDE`): unset = on for a screen wider than 16:9.
@@ -55,6 +58,7 @@ impl Default for Config {
             on_top_while_playing: false,
             auto_adjust: false,
             tuned_upscale: None,
+            tuned_output: None,
             mods_sdk: false,
             ultrawide: None,
             discord_reports: false,
@@ -109,11 +113,8 @@ impl Config {
                 "discord_reports" => c.discord_reports = v == "yes",
                 "github_reports" => c.github_reports = v == "yes",
                 "scan_updates" => c.scan_updates = v != "no",
-                "ultrawide_size" => {
-                    c.ultrawide_size = v
-                        .split_once('x')
-                        .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
-                }
+                "ultrawide_size" => c.ultrawide_size = size(v),
+                "tuned_output" => c.tuned_output = size(v),
                 "ultrawide" => {
                     c.ultrawide = match v {
                         "yes" => Some(true),
@@ -140,7 +141,7 @@ impl Config {
         };
         let yes = |b: bool| if b { "yes" } else { "no" };
         let text = format!(
-            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\n",
+            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\ntuned_output = {}\r\n",
             if self.updates { "on" } else { "off" },
             self.last_update_check,
             yes(self.nvidia_app_done),
@@ -155,10 +156,40 @@ impl Config {
                 .map_or("desktop".to_owned(), |(w, h)| format!("{w}x{h}")),
             yes(self.github_reports),
             yes(self.scan_updates),
+            self.tuned_output
+                .map_or("none".to_owned(), |(w, h)| format!("{w}x{h}")),
         );
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(path, text);
+    }
+}
+
+/// A `WxH` size; `None` for anything else (`desktop`, `none`).
+fn size(v: &str) -> Option<(u32, u32)> {
+    v.split_once('x')
+        .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+}
+
+#[cfg(test)]
+mod tuned_output_tests {
+    use super::Config;
+
+    #[test]
+    fn the_output_of_a_tuned_render_size_is_kept_and_an_old_file_has_none() {
+        let dir = std::env::temp_dir().join(format!("larp-launcher-config-{}", std::process::id()));
+        let path = dir.join("launcher.ini");
+        let mut c = Config::default();
+        c.tuned_upscale = Some(58);
+        c.tuned_output = Some((3440, 1440));
+        c.save(&path);
+        let back = Config::load(&path);
+        assert_eq!((back.tuned_upscale, back.tuned_output), (Some(58), Some((3440, 1440))));
+        // A file from before tuned_output: the size stays, its output is unknown.
+        std::fs::write(&path, "tuned_upscale = 58%\r\n").unwrap();
+        let old = Config::load(&path);
+        assert_eq!((old.tuned_upscale, old.tuned_output), (Some(58), None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

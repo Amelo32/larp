@@ -361,10 +361,107 @@ impl App {
         tune::refine(Some(now), &self.tail.city(), self.baseline.target_busy)
     }
 
+    /// Rows where the player already chose something other than the game's default are left
+    /// unticked at first (once, when settings.ini is first read): a tuning should not undo their
+    /// own change unasked. The Play tab's recommendation and Graphics share it.
+    fn seed_skip(&mut self) {
+        if self.skip_seeded || self.settings_text.is_empty() {
+            return;
+        }
+        for l in &self.plan.lines {
+            let now = tune::read_value(&self.settings_text, l.key).unwrap_or_else(|| "default".into());
+            if now != l.value && now != "default" && !matches!(l.key, "resolution" | "upscaler" | "frame_generation") {
+                self.skip.insert(l.key);
+            }
+        }
+        self.skip_seeded = true;
+    }
+
+    /// The ticked rows whose value differs from settings.ini (a missing file is the game's
+    /// defaults): what Apply writes, from Graphics or the Play tab.
+    fn ticked_changes(&self) -> Vec<(String, String)> {
+        self.plan
+            .lines
+            .iter()
+            .filter(|l| {
+                let now = tune::read_value(&self.settings_text, l.key).unwrap_or_else(|| "default".into());
+                now != l.value && !self.skip.contains(l.key)
+            })
+            .map(|l| (l.key.to_owned(), l.value.clone()))
+            .collect()
+    }
+
+    /// The Play tab's recommendation: shown on a first install (the game keeps its own defaults
+    /// until the player applies), and when the recommended render size changed for a DSR / DLDSR
+    /// output. Apply writes settings.ini, which the game reads when it starts, so not while it
+    /// runs; the same settings change in the game (F10).
+    fn recommend_panel(&mut self, ui: &mut egui::Ui) {
+        let first = !self.paths.settings_ini().is_file();
+        let render_now = tune::read_value(&self.settings_text, "upscaler_mode");
+        let render_new = format!("{}%", self.plan.upscale);
+        let dsr = !first
+            && tune::is_dsr(self.plan.resolution)
+            && render_now.as_deref() != Some(render_new.as_str());
+        if !first && !dsr {
+            return;
+        }
+        self.seed_skip();
+        let mut chosen = self.ticked_changes();
+        // (the render size is what the DSR output changed: in, even where the player had set their own)
+        if dsr && !chosen.iter().any(|c| c.0 == "upscaler_mode") {
+            chosen.push(("upscaler_mode".into(), render_new.clone()));
+        }
+        if chosen.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.label(RichText::new("Recommended settings for this PC").strong());
+            let (w, h) = self.plan.resolution;
+            ui.label(if first {
+                format!(
+                    "The game starts with its own default settings. The launcher recommends {} changes tuned for this PC (render size {render_new}); Graphics shows each with its reason.",
+                    chosen.len()
+                )
+            } else {
+                format!(
+                    "Your output is now a DSR / DLDSR size ({w}x{h}), so the recommendation changed: render size {} to {render_new}, {} changes in all.",
+                    render_now.as_deref().unwrap_or("default"),
+                    chosen.len()
+                )
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.game_running, egui::Button::new("Apply recommended"))
+                    .clicked()
+                {
+                    self.message = Some(match tune::apply(&self.paths, &chosen) {
+                        Ok(s) => (true, s),
+                        Err(e) => (false, e),
+                    });
+                    self.settings_at = long_ago();
+                }
+                if ui.button("Review in Graphics").clicked() {
+                    self.tab = Tab::Graphics;
+                }
+            });
+            ui.label(
+                RichText::new(if self.game_running {
+                    "Close the game to apply them here; in the game, F10 changes the same settings."
+                } else {
+                    "The same settings can also be changed in the game (F10)."
+                })
+                .weak(),
+            );
+        });
+    }
+
     /// Sets the render size from play: in settings.ini, and as the tuned value.
     fn set_upscale(&mut self, pct: u32, why: &str) -> Result<String, String> {
         tune::apply(&self.paths, &[("upscaler_mode".into(), format!("{pct}%"))])?;
         self.cfg.tuned_upscale = Some(pct);
+        // (the output it was taken at: another output rescales it, `plan_for`)
+        self.cfg.tuned_output = Some(self.plan.resolution);
         self.cfg.save(&self.paths.config_file());
         self.plan = plan_for(&self.hw, &self.baseline, &self.cfg);
         self.settings_text = std::fs::read_to_string(self.paths.settings_ini()).unwrap_or_default();
@@ -828,10 +925,7 @@ impl App {
                 self.tab = Tab::Setup;
             }
         }
-        if !self.paths.settings_ini().is_file() {
-            ui.add_space(6.0);
-            ui.colored_label(GREY, "No settings yet: Graphics > Apply sets them for this PC (recommended before the first start).");
-        }
+        self.recommend_panel(ui);
         ui.add_space(8.0);
         self.ultrawide_panel(ui);
         ui.add_space(8.0);
@@ -1132,8 +1226,8 @@ impl App {
                 )).weak());
                 if ui.small_button("Use the estimate").clicked() {
                     self.cfg.tuned_upscale = None;
+                    self.cfg.tuned_output = None;
                     self.cfg.save(&self.paths.config_file());
-                    self.cfg.tuned_upscale = None;
                     self.plan = plan_for(&self.hw, &self.baseline, &self.cfg);
                 }
             });
@@ -1168,30 +1262,8 @@ impl App {
             });
         }
         ui.add_space(6.0);
-        let current = |key: &str| {
-            tune::read_value(&self.settings_text, key).unwrap_or_else(|| "default".into())
-        };
-        // Rows where the player already chose something other than the game's default are
-        // left unticked at first: a tuning should not undo their own change unasked.
-        if !self.skip_seeded && !self.settings_text.is_empty() {
-            for l in &self.plan.lines {
-                let now = current(l.key);
-                if now != l.value
-                    && now != "default"
-                    && !matches!(l.key, "resolution" | "upscaler" | "frame_generation")
-                {
-                    self.skip.insert(l.key);
-                }
-            }
-            self.skip_seeded = true;
-        }
-        let chosen: Vec<(String, String)> = self
-            .plan
-            .lines
-            .iter()
-            .filter(|l| current(l.key) != l.value && !self.skip.contains(l.key))
-            .map(|l| (l.key.to_owned(), l.value.clone()))
-            .collect();
+        self.seed_skip();
+        let chosen = self.ticked_changes();
         let changes = chosen.len();
         ui.horizontal(|ui| {
             let text = if changes == 0 {
@@ -1623,7 +1695,24 @@ fn plan_for(hw: &hw::Hardware, base: &tune::Baseline, cfg: &Config) -> tune::Pla
     let output = cfg
         .ultrawide_on(hw.display)
         .then(|| cfg.ultrawide_size.unwrap_or(hw.display));
-    let mut plan = tune::plan(hw, base, cfg.tuned_upscale, output);
+    // A render size taken from play at another output (a DSR / DLDSR desktop since, or back):
+    // the one that renders as many pixels at this output.
+    let now = output.unwrap_or_else(|| tune::resolution_for(hw.display));
+    let tuned = cfg.tuned_upscale.map(|pct| match cfg.tuned_output {
+        Some(from) if from != now => (tune::rescale_upscale(pct, from, now), Some((pct, from))),
+        _ => (pct, None),
+    });
+    let mut plan = tune::plan(hw, base, tuned.map(|t| t.0), output);
+    if let Some((pct, Some((was, from)))) = tuned {
+        let note = format!(
+            "Your render size {was}% was taken at {}x{}; at {}x{} it is {pct}%, which renders as many pixels.",
+            from.0, from.1, now.0, now.1
+        );
+        if let Some(l) = plan.lines.iter_mut().find(|l| l.key == "upscaler_mode") {
+            l.why = note.clone();
+        }
+        plan.notes.push(note);
+    }
     if cfg.ultrawide_on(hw.display) {
         if let Some(l) = plan.lines.iter_mut().find(|l| l.key == "resolution") {
             l.value = "default".into();
