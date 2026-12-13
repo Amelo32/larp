@@ -147,6 +147,14 @@ jobs:
           $sums
           ``````
           "@
+          # The release's own description, when the repository has one for this version
+          # (tools/release-notes/1.6.0.md, 1.6.0-pre.6.md): written with the change, so a release
+          # needs no edit after it is built. The SHA-256 list follows it.
+          $written = Join-Path 'tools/release-notes' "$($v.TrimStart('v')).md"
+          if (Test-Path -LiteralPath $written) {
+            $fence = '```'
+            $notes = (Get-Content -Raw -Encoding utf8 -LiteralPath $written).TrimEnd() + "`n`nSHA-256:`n$fence`n" + $sums.TrimEnd() + "`n$fence`n"
+          }
           $files = @(Get-ChildItem dist/*.zip, dist/SHA256SUMS.txt* | ForEach-Object { $_.FullName })
           # A suffixed version (1.6.0-pre.1) is a pre-release: the launcher's Stable channel never sees it.
           if ($v.Contains('-')) {

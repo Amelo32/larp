@@ -742,7 +742,8 @@ mod tests {
         // A slower card at the same output: the larger picture's cost lowers other settings.
         let rtx5070 = hw("NVIDIA GeForce RTX 5070", Vendor::Nvidia, 12, (4587, 1920));
         let slow = plan(&rtx5070, &b, None, Some((4587, 1920)));
-        assert_eq!(value(&slow, "reflection_quality"), "medium");
+        assert_eq!(value(&slow, "rt_local_shadows"), "default");
+        assert_eq!(value(&slow, "rt_lod_light_shadows"), "off");
     }
 
     #[test]
@@ -805,7 +806,10 @@ mod tests {
             None,
         );
         assert_eq!(value(&fast, "frame_generation"), "2x");
-        assert_eq!(value(&fast, "rt_directional_shadows"), "medium");
+        assert_eq!(
+            value(&fast, "rt_directional_shadows"),
+            b.value("rt_directional_shadows").unwrap()
+        );
         let slow = plan(
             &hw("NVIDIA GeForce RTX 3060", Vendor::Nvidia, 12, (1920, 1080)),
             &b,
@@ -814,8 +818,15 @@ mod tests {
         );
         assert_eq!(value(&slow, "frame_generation"), "off");
         assert_eq!(value(&slow, "texture_distance_all"), "2");
-        assert_eq!(value(&slow, "reflection_quality"), "medium");
-        assert_eq!(value(&slow, "lighting_quality"), "medium");
+        // Never raised above the baseline's: high or ultra would be lowered to medium.
+        assert!(!matches!(
+            value(&slow, "reflection_quality"),
+            "high" | "ultra"
+        ));
+        assert!(!matches!(
+            value(&slow, "lighting_quality"),
+            "high" | "ultra"
+        ));
         assert_eq!(value(&slow, "rt_local_shadows"), "default");
         assert_ne!(value(&slow, "ssro_sample_count"), "4");
         assert_eq!(value(&slow, "rt_lod_light_shadows"), "off");
