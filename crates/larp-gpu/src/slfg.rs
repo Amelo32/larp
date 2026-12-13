@@ -926,9 +926,11 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
-/// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+/// generation switched as the layer's setting asks. `hudless`: the frame's
+/// colour without the interface (`crate::hudless`, a copy's destination at
+/// rest), tagged as DLSS-G's `HUDLessColor` where it is the back buffer's
+/// size. Call only on a swap chain that is Streamline's ([`live`]).
+pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12Resource>) {
     if !live() {
         return;
     }
@@ -963,6 +965,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             return false;
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
+        // DLSS-G reads the colour without the interface at the back buffer's
+        // size; a copy of another size (bars, a smaller picture) is left out.
+        let hudless = hudless.as_ref().filter(|h| hudless_fits(h, size));
+        let mut hud = hudless.map(|h| abi::Resource::texture(h.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
+        let hud_ptr = hud.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         // Where the picture is in the back buffer: all of it, or the middle
         // with bars where the window's aspect differs (`planes::aspect_viewport`).
@@ -975,6 +982,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
+            abi::ResourceTag::new(hud_ptr, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -998,16 +1006,23 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             picture = ?picture,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
+        if hudless.is_some() {
+            once!(info, size = ?size, "Streamline: the first frame tagged with its colour without the interface (HUDLessColor)");
+        }
         true
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER, abi::BUFFER_HUDLESS_COLOR]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    if let Some(h) = hudless {
+        // Read by DLSS-G's work at this present: kept as the input copies are.
+        state.kept.push(Box::new(h));
+    }
     if let Some(f) = inputs {
         state.kept.push(f.keep);
         let keep_limit = kept_limit(buffers());
@@ -1138,6 +1153,17 @@ fn apply_after_present_state(fg_per: &AtomicU32, presented: Option<u32>) -> u32 
     let value = presented.map_or(1, |n| n.max(1));
     fg_per.store(value, Relaxed);
     extra_generated(value)
+}
+
+/// Whether `hudless` is the back buffer's size, as DLSS-G reads it.
+fn hudless_fits(hudless: &ID3D12Resource, size: [u32; 2]) -> bool {
+    // SAFETY: a live resource.
+    let desc = unsafe { hudless.GetDesc() };
+    sizes_match(desc.Width, desc.Height, size)
+}
+
+fn sizes_match(width: u64, height: u32, size: [u32; 2]) -> bool {
+    width == u64::from(size[0]) && height == size[1]
 }
 
 fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
@@ -1379,6 +1405,14 @@ mod tests {
         assert_eq!(apply_after_present_state(&fg_per, None), 0);
         assert_eq!(fg_per.load(Relaxed), 1);
         assert_eq!(shown_per_frame_from(true, &fg_per), 1);
+    }
+
+    #[test]
+    fn hudless_is_tagged_only_at_the_back_buffers_size() {
+        assert!(sizes_match(4587, 1920, [4587, 1920]));
+        assert!(!sizes_match(3440, 1440, [4587, 1920]));
+        assert!(!sizes_match(4587, 1919, [4587, 1920]));
+        assert!(!sizes_match(u64::from(u32::MAX) + 4587, 1920, [4587, 1920]));
     }
 
     #[test]
