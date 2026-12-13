@@ -376,7 +376,7 @@ fn extract(root: &Path, zip: Vec<u8>, tag: &str) -> Result<String, String> {
     std::fs::write(root.join("VERSION.txt"), tag.trim_start_matches("fork-"))
         .map_err(|e| e.to_string())?;
     Ok(format!(
-        "{written} files updated to {tag} ({same} already up to date, left as they were). The replaced ones are in {}. Restart the launcher.",
+        "{written} files updated to {tag} ({same} already up to date, left as they were). The replaced ones are in {}. The launcher restarts.",
         backup.display()
     ))
 }
