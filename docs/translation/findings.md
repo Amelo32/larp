@@ -38,6 +38,17 @@ These are the translation targets: the game's own programs as larp translated th
 
 ## The translator (larp-shader)
 
+- **Native 16-bit narrowing, verified (2026-12-13).** `f16_hardware_test` (larp-gpu, ignored): an RTX
+  5080's `fptrunc float -> half` (SM 6.2 native 16-bit, compiled by dxc 1.8.2502) gives the exact
+  path's bits for all 4,278,190,082 non-NaN f32 inputs (normals, denormal halves, overflow to
+  infinity, signed zeros); every NaN comes out `0x7FFF` (16,760,830 differ from the console's
+  quieted payload). Built as `LARP_NATIVE_F16` (`f16_bits_rne_native`: fptrunc, bitcast, zext, and a
+  select for NaNs: about 10 instructions against about 20). Needs flags bit 5 and 23, `SFI0`
+  0x40000 and the data layout `i8:8-i16:16-f16:16`. `larp translate --validate shaders.rpf`: the
+  same 25,542 programs validate with and without it; the 152 that fail do so the same way both times
+  (mesh output over 32768, signature parts, interpolation packing: pre-existing). In-game A/B: to do.
+  Not yet checked on AMD.
+
 - **Dumped DXIL of the 17 heaviest programs** (`LARP_DUMP_DXIL`, `Larp\dxil-dump`, disassembled with
   `dxc -dumpbin`). Per program: lines, `legacyF16ToF32` (16-bit widenings), `binary.i32 40` (UMin, one
   per RNE narrowing plus other uses), selects:
