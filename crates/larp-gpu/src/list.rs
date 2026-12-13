@@ -2385,16 +2385,15 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
-/// The title's shading-rate call (slot 124, `0x3e0`): still nothing set on the host. Its first
-/// calls' first two arguments are logged as they are (nothing is read through them), to learn
-/// what the title passes before variable-rate shading is mapped to the host's.
-extern "system" fn shading_rate(_: This, a: usize, b: usize) {
-    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if n < 32 {
-        tracing::info!(call = n, a = format_args!("{a:#x}"), b = format_args!("{b:#x}"), "shading rate: the title's call");
-    }
+/// `LARP_VRS`: the title's shading-rate calls are set on the host list (variable-rate
+/// shading). Off unless asked for while it is measured; made the default where it measures
+/// faster with no visible loss, removed otherwise.
+fn vrs_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_VRS"))
 }
+
+
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
@@ -2436,6 +2435,36 @@ mod state {
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
+    }
+    /// The title's shading rate (`RSSetShadingRate`: a D3D12 rate and an optional pointer to
+    /// two combiners), on the host with `LARP_VRS`. A rate D3D12 does not have, or combiners
+    /// past D3D12's, is taken as no rate call: nothing is set, and the first such call is said.
+    pub(super) extern "system" fn shading_rate(this: This, rate: u32, combiners: *const u32) {
+        if !super::vrs_asked() {
+            return;
+        }
+        // D3D12_SHADING_RATE: 1x1, 1x2, 2x1, 2x2, 2x4, 4x2, 4x4.
+        if !matches!(rate, 0x0 | 0x1 | 0x4 | 0x5 | 0x6 | 0x9 | 0xa) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("shading rate: a rate D3D12 has not: {rate:#x}; left unset"));
+            return;
+        }
+        let read = (!combiners.is_null() && combiners.is_aligned()).then(|| {
+            // SAFETY: the title passes two D3D12_SHADING_RATE_COMBINER values here or null.
+            unsafe { [*combiners, *combiners.add(1)] }
+        });
+        let combiners = match read {
+            Some(c) if c.iter().all(|&k| k <= 4) => Some(c),
+            Some(c) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!("shading rate: combiners D3D12 has not: {c:?}; the base rate alone"));
+                None
+            }
+            None => None,
+        };
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("shading rate: the title's first rate {rate:#x}, combiners {combiners:?} (LARP_VRS)"));
+        with_state(this, |list, s| s.set_shading_rate(list, rate, combiners));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
@@ -3192,7 +3221,7 @@ const METHODS: [(usize, *const ()); 55] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, shading_rate as *const ()),             // 0x3e0 shading rate
+    (124, state::shading_rate as *const ()),      // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.

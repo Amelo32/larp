@@ -9471,6 +9471,28 @@ impl Host {
     }
 
     /// Whether the host GPU supports the depth bounds test; logged once.
+    /// The device's variable-rate shading tier: 0 none, 1 a rate per draw, 2 combiners,
+    /// per-primitive rates and a screen-space rate image.
+    pub(crate) fn shading_rate_tier(&self) -> u32 {
+        static TIER: OnceLock<u32> = OnceLock::new();
+        *TIER.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS6,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let tier = if ok { options.VariableShadingRateTier.0 as u32 } else { 0 };
+            tracing::info!(tier, "host device: variable-rate shading tier");
+            tier
+        })
+    }
+
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
         *BOUNDS.get_or_init(|| {

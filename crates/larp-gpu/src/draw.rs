@@ -418,6 +418,9 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// The title's shading rate and its two combiners, as last set on the host list
+    /// ([`State::set_shading_rate`]).
+    shading_rate: Option<(u32, Option<[u32; 2]>)>,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -2704,6 +2707,7 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            shading_rate,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2765,6 +2769,7 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *shading_rate = None;
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -3278,6 +3283,16 @@ impl State {
         true
     }
 
+    /// The title's shading rate for the draws that follow (`LARP_VRS`), with its combiners
+    /// (per-primitive and screen-image rates) where it gave them: set on the host list when
+    /// it changes, and again on a host list that continues this one ([`State::replay`]).
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, rate: u32, combiners: Option<[u32; 2]>) {
+        if self.shading_rate != Some((rate, combiners)) {
+            self.shading_rate = Some((rate, combiners));
+            crate::draw::shading_rate(list, rate, combiners);
+        }
+    }
+
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         if self.cache_depth_bounds(min, max) {
             crate::draw::depth_bounds(list, min, max);
@@ -3349,6 +3364,9 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((rate, combiners)) = self.shading_rate {
+            crate::draw::shading_rate(list, rate, combiners);
         }
     }
 
@@ -8378,6 +8396,20 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
+}
+
+/// The title's shading rate on the host list (`RSSetShadingRate`), where the device has
+/// variable-rate shading: D3D12's rates and combiners are the console's own numbers. Without
+/// tier 2 the combiners are left out (tier 1 takes the base rate alone).
+pub(crate) fn shading_rate(list: &HostList, rate: u32, combiners: Option<[u32; 2]>) {
+    let tier = crate::host::host().map_or(0, |h| h.shading_rate_tier());
+    if tier == 0 {
+        return;
+    }
+    let combiners = combiners.filter(|_| tier >= 2).map(|c| c.map(|k| D3D12_SHADING_RATE_COMBINER(k as i32)));
+    // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList5) on a device with
+    // variable-rate shading; the combiners live through the call.
+    unsafe { list.list7.RSSetShadingRate(D3D12_SHADING_RATE(rate as i32), combiners.as_ref().map(|c| c.as_ptr())) };
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
