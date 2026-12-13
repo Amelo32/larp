@@ -2740,10 +2740,13 @@ fn presents_ahead_line() {
         return;
     }
     let n = p.presents as f64;
-    tracing::debug!(
+    let [waits, waited_us, behind_present_us] = GRAPHICS_LOCK_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let text = format!(
         "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
          average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
-         to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
+         to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed); sends to the graphics \
+         queue that waited for its lock {:.1} a present, {:.2} ms a present, {:.2} ms of it behind the swap chain's \
+         Present",
         p.presents,
         p.air.0 as f64 / n,
         p.air.1,
@@ -2752,7 +2755,17 @@ fn presents_ahead_line() {
         if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
         p.land.2 as f64 / 1000.0,
         p.land.0,
+        waits as f64 / n,
+        waited_us as f64 / n / 1000.0,
+        behind_present_us as f64 / n / 1000.0,
     );
+    // With `LARP_CARD_TIMES` at info, beside the card's clock line: a
+    // present that holds the title's submit thread is idle time on the card.
+    if crate::cardzones::times() {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 
@@ -12610,8 +12623,11 @@ impl Host {
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+            PRESENT_HOLDS_LOCK.store(true, Ordering::Relaxed);
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            unsafe { swap_chain.Present(0, present_flags()) }
+            let hr = unsafe { swap_chain.Present(0, present_flags()) };
+            PRESENT_HOLDS_LOCK.store(false, Ordering::Relaxed);
+            hr
         })
     }
 
@@ -24292,10 +24308,32 @@ mod fullscreen_tests {
     }
 }
 
+/// Sends to the graphics queue that found its lock held, the microseconds
+/// they waited, and of those the microseconds while the swap chain's
+/// `Present` held it ([`PRESENT_HOLDS_LOCK`]); taken by the presents line.
+static GRAPHICS_LOCK_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// The swap chain's `Present` holds the graphics queue's lock.
+static PRESENT_HOLDS_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[inline]
 fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() -> R) -> R {
     if queue == crate::queues::GRAPHICS {
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let behind_present = PRESENT_HOLDS_LOCK.load(Ordering::Relaxed);
+                let since = std::time::Instant::now();
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let us = since.elapsed().as_micros() as u64;
+                GRAPHICS_LOCK_WAITS[0].fetch_add(1, Ordering::Relaxed);
+                GRAPHICS_LOCK_WAITS[1].fetch_add(us, Ordering::Relaxed);
+                if behind_present {
+                    GRAPHICS_LOCK_WAITS[2].fetch_add(us, Ordering::Relaxed);
+                }
+                guard
+            }
+        };
         f()
     } else {
         f()
