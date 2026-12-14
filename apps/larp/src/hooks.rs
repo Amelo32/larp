@@ -3155,12 +3155,27 @@ fn first_other_code<'a>(base: usize, fs: &[&'a larp_game::hooks::Function]) -> O
     })
 }
 
+/// Whether [`own_upscaler_sizes`] places its detours. Not placed: with the
+/// upscaler off and the render scale at 1/1, the title rendering and
+/// resolving at the whole output (2560x1440 of a 2560x1440 output, RTX
+/// 5080, build 1.0.2.1) read address 0xc at title+0xbfb84c about two seconds
+/// after start, on every start, since the setting is kept. The title's own
+/// two thirds started every time before the detours.
+const PLACE_OWN_SIZES: bool = false;
+
 /// Detours the title's own upscaler's render and resolve sizes in the
 /// image at `base`, so that a render scale set in the settings counts on
 /// that path. Both or neither: both entries are checked before either is
 /// placed, and the sizes change only once both are. False if they do not,
 /// which leaves the title's sizes. Call before the title runs.
 pub fn own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    if !PLACE_OWN_SIZES {
+        tracing::info!(
+            "upscaler: the title's own upscaler keeps its two thirds of the output with the upscaler off; the render \
+             scale applies to DLSS and FSR"
+        );
+        return false;
+    }
     if let Some(f) = first_other_code(base, &[&mode.own_render_size, &mode.own_resolve_size]) {
         tracing::warn!(
             "upscaler: the title's own upscaler's sizes not placed: the code at title+{:#x} is not the code the \
@@ -4141,5 +4156,26 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+}
+
+#[cfg(test)]
+mod own_upscaler_size_tests {
+    use super::{RETAIL_BUILD, own_sizes_if_both, own_upscaler_sizes};
+
+    /// With the upscaler off and the render scale at 1/1, the title read address 0xc at
+    /// title+0xbfb84c on every start (build 1.0.2.1). The title's own sizes are kept: the
+    /// detours are not placed (at base 0, placing would read the image's code there) and no size
+    /// of ours replaces the title's, whatever scale is asked.
+    #[test]
+    fn the_titles_own_sizes_are_kept_whatever_the_render_scale() {
+        let mode = larp_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.upscaler_mode)
+            .expect("build 1.0.2.1 upscaler mode");
+        assert!(!own_upscaler_sizes(0, &mode));
+        larp_hle::dlss::ask_own_scale(Some((1, 1)));
+        let kept = own_sizes_if_both(2560, 1440);
+        larp_hle::dlss::ask_own_scale(None);
+        assert_eq!(kept, None);
     }
 }
