@@ -2697,11 +2697,13 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 extern "system" fn ignored_state(_: This) {}
 
 /// `LARP_VRS`: the title's shading-rate calls are set on the host list (variable-rate
-/// shading; the game asks for rates only with F10 Variable-rate shading on). On unless
-/// `LARP_VRS=0`/`off`, since full game sessions ran with it on the reference RTX 5080.
+/// shading; the game asks for rates only with F10 Variable-rate shading on). Off unless
+/// `LARP_VRS=1`: on the reference RTX 5080 it ran only beside the constant cache test switch,
+/// whose sessions hung the GPU, and the arguments' layout (a rate, then a pointer to two
+/// combiners) is taken from D3D12, not checked in the game.
 fn vrs_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::asked("LARP_VRS").unwrap_or(true))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_VRS"))
 }
 
 
