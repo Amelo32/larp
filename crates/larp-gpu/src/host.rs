@@ -21838,7 +21838,26 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(self.present_swap_chain(&p.swap_chain));
+                // With a present queue of its own (`crate::slfg::present_queue`) the
+                // swap chain's queue waits on the card for every list sent to the
+                // frames' queue so far, the present's copy last, and presents there:
+                // the wait Streamline puts on the presenting queue while frame
+                // generation runs then holds that queue, not the next frame's lists.
+                let own_queue = if streamline { crate::slfg::present_queue() } else { None };
+                match own_queue {
+                    Some(queue) => {
+                        let value = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                        // (In this function's unsafe block: a queue and a fence of ours.)
+                        if let Err(e) = queue.Wait(&self.fences[crate::queues::GRAPHICS], value) {
+                            fail(format_args!("the present queue could not wait for the frame's copy ({e})"));
+                        }
+                        // (Our swap chain, made on that queue.)
+                        presented(p.swap_chain.Present(0, present_flags()));
+                    }
+                    None => {
+                        presented(self.present_swap_chain(&p.swap_chain));
+                    }
+                }
                 if streamline {
                     crate::slfg::after_present();
                 }
