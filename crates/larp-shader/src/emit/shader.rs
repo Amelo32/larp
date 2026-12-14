@@ -714,6 +714,10 @@ impl Shader {
     /// The handle of list window `window` (below [`LIST_WINDOWS`], the same
     /// in every lane), in `block` ([`LIST_WINDOW_REGISTER`]).
     pub fn list_window_handle(&mut self, block: usize, window: V) -> V {
+        // The windows are part of the lists' table, which the host binds for a stage that
+        // declares the lists' raw view ([`SLOT_TABLES`]): declared here even where no word is
+        // read through it.
+        self.root_srv_handle(SLOT_TABLES);
         let (first, last) = (LIST_WINDOW_REGISTER, LIST_WINDOW_REGISTER + LIST_WINDOWS - 1);
         let bind = [self.m.i32(first), self.m.i32(last), self.m.i32(ROOT_CBV_SPACE), self.m.i8(2)];
         let bind = self.m.aggregate(self.t.bind, &bind);
