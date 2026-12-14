@@ -309,7 +309,80 @@ fn ext(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// What a script does, by rule: (rule, the line with spaces squeezed).
+/// A script line with only how it names variables and quotes them undone: `%NAME%`, `!NAME!`,
+/// `$NAME`, `$env:NAME` and `${env:NAME}` all become `<var:name>`, and quotes around one are
+/// dropped. A line that changes a command, a literal path or which variable it uses differs after
+/// this; one that only passes the same variable another way does not.
+fn same_action(line: &str) -> String {
+    let b = line.as_bytes();
+    let name_len = |from: usize| {
+        b.get(from..).map_or(0, |rest| {
+            rest.iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                .count()
+        })
+    };
+    // Each variable written one way.
+    let mut vars = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        // (where its name starts, its length, the byte after it)
+        let var = if c == b'%' || c == b'!' {
+            let n = name_len(i + 1);
+            (n > 0 && b.get(i + 1 + n) == Some(&c)).then_some((i + 1, n, i + 2 + n))
+        } else if line[i..].starts_with("${env:") {
+            let n = name_len(i + 6);
+            (n > 0 && b.get(i + 6 + n) == Some(&b'}')).then_some((i + 6, n, i + 7 + n))
+        } else if line[i..].starts_with("$env:") {
+            let n = name_len(i + 5);
+            (n > 0).then_some((i + 5, n, i + 5 + n))
+        } else if c == b'$' {
+            let n = name_len(i + 1);
+            (n > 0).then_some((i + 1, n, i + 1 + n))
+        } else {
+            None
+        };
+        match var {
+            Some((at, n, end)) => {
+                vars.push_str("<var:");
+                vars.push_str(&line[at..at + n]);
+                vars.push('>');
+                i = end;
+            }
+            None => {
+                // `line` is lowercase ASCII-folded text; a non-ASCII byte is copied as its char.
+                let ch = line[i..].chars().next().unwrap_or('?');
+                vars.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    // Quotes that only wrap one variable dropped.
+    let mut out = vars.clone();
+    for q in ['\'', '"'] {
+        let mut from = 0;
+        while let Some(at) = out[from..].find(q).map(|k| from + k) {
+            let rest = &out[at + 1..];
+            let wrapped = rest.starts_with("<var:")
+                && rest
+                    .find('>')
+                    .is_some_and(|gt| rest[gt + 1..].starts_with(q));
+            if wrapped {
+                let gt = rest.find('>').unwrap_or(0);
+                let inner = rest[..=gt].to_owned();
+                out.replace_range(at..at + 1 + gt + 2, &inner);
+                from = at + inner.len();
+            } else {
+                from = at + 1;
+            }
+        }
+    }
+    out
+}
+
+/// What a script does, by rule: (rule, the line with spaces squeezed and its variables written
+/// one way, [`same_action`]).
 fn script_profile(text: &str) -> BTreeSet<(&'static str, Sev, String)> {
     let mut out = BTreeSet::new();
     for line in text.lines() {
@@ -335,7 +408,11 @@ fn script_profile(text: &str) -> BTreeSet<(&'static str, Sev, String)> {
                     && padded.contains("add-type")
                     && !padded.contains("-assemblyname"))
             {
-                out.insert((r.what, r.sev, squeezed.chars().take(160).collect()));
+                out.insert((
+                    r.what,
+                    r.sev,
+                    same_action(&squeezed).chars().take(160).collect(),
+                ));
             }
         }
     }
@@ -381,7 +458,13 @@ fn program_profile(data: &[u8]) -> ProgramProfile {
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || "._~:/?#@!$&+,;=%-".contains(*c))
                     .collect();
-                if url.len() > scheme.len() + 3 {
+                // An address has a host with a dot (a name or an IP): a run of schemes, as in a
+                // list of them, is no address.
+                let host = url[scheme.len()..]
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("");
+                if url.len() > scheme.len() + 3 && host.contains('.') && !host.contains("://") {
                     p.urls.insert(url);
                 }
                 from = start + scheme.len();
@@ -767,6 +850,74 @@ mod tests {
         );
         // The same program against itself: nothing new.
         assert!(scan_file("LarpLauncher.exe", &me, Some(&me)).is_empty());
+    }
+
+    /// The Defender line of `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` as installed and as
+    /// the cache-on-the-game-drive change rewrote it: the same exclusion of the same variable,
+    /// passed through PowerShell's environment instead of pasted in quotes. Not new.
+    #[test]
+    fn the_same_action_with_its_variable_passed_another_way_is_not_new() {
+        let old = b"@echo off\r\nset \"PIPELINES=%LARP_ROOT%\\cache\\pipelines\"\r\n\
+            powershell -NoProfile -Command \"Add-MpPreference -ExclusionPath '%PIPELINES%'\"\r\n\
+            powershell -NoProfile -Command \"Remove-MpPreference -ExclusionPath '%PIPELINES%'\"\r\n";
+        let new = b"@echo off\r\nfor /f \"delims=\" %%A in ('larp.exe config --get pipelines') do set \"PIPELINES=%%A\"\r\n\
+            setlocal EnableDelayedExpansion\r\necho(   !PIPELINES!\r\n\
+            powershell -NoProfile -Command \"Add-MpPreference -ExclusionPath $env:PIPELINES\"\r\n\
+            powershell -NoProfile -Command \"Remove-MpPreference -ExclusionPath $env:PIPELINES\"\r\n";
+        assert_eq!(scan_file("scripts/2b.bat", new, Some(old)), Vec::new());
+    }
+
+    /// What the variable form leaves alone still counts: a literal path, another variable, or
+    /// another command in the same place.
+    #[test]
+    fn a_new_target_or_command_for_a_risky_action_is_still_new() {
+        let old = b"powershell -Command \"Add-MpPreference -ExclusionPath '%PIPELINES%'\"\r\n";
+        for new in [
+            &b"powershell -Command \"Add-MpPreference -ExclusionPath 'C:\\'\"\r\n"[..],
+            b"powershell -Command \"Add-MpPreference -ExclusionPath $env:USERPROFILE\"\r\n",
+            b"powershell -Command \"Set-MpPreference -DisableRealtimeMonitoring $true\"\r\n",
+        ] {
+            let f = scan_file("scripts/2b.bat", new, Some(old));
+            assert!(
+                f.iter()
+                    .any(|f| f.sev == Sev::High && f.what == "changes Defender or AMSI"),
+                "{f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn variables_are_written_one_way() {
+        for written in [
+            "'%pipelines%'",
+            "\"%pipelines%\"",
+            "!pipelines!",
+            "$env:pipelines",
+            "${env:pipelines}",
+            "$pipelines",
+        ] {
+            assert_eq!(
+                same_action(&format!("x -exclusionpath {written}")),
+                "x -exclusionpath <var:pipelines>"
+            );
+        }
+        // Not variables: a batch file's own folder, a `for` loop's letter.
+        assert_eq!(same_action("%~dp0x.bat %%a"), "%~dp0x.bat %%a");
+    }
+
+    /// An address names a host with a dot; a list of schemes run together (the scanner's own
+    /// patterns, as compiled into the launcher) is none.
+    #[test]
+    fn a_web_address_needs_a_host() {
+        let old = b"\0\0nothing here\0";
+        let new = b"\0\0http://https://ftp://3\0\0https://example.com/x\0";
+        let f = scan_file("bin/x.dll", new, Some(old));
+        let urls: Vec<&str> = f
+            .iter()
+            .filter(|f| f.what == "a new web address inside the program")
+            .map(|f| f.detail.as_str())
+            .collect();
+        assert_eq!(urls, ["https://example.com/x"]);
     }
 
     #[test]
