@@ -9095,6 +9095,37 @@ impl<'a> Lower<'a> {
 
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
+    /// Whether basic block `b`'s start offset falls inside this program's
+    /// `LOCAL_WAVE_BODY` range on a Wave32 host (`exchange.is_some()` and not
+    /// already `self.local`). Every cross-lane site checks the block's start
+    /// offset so all instructions and ballots in a block are classified alike.
+    /// The kind of program being translated, as `LARP_CONSTANT_CACHE_SKIP` names it.
+    fn program_kind(&self) -> &'static str {
+        if self.s.mesh.is_some() {
+            "mesh"
+        } else if self.s.threads.is_some() {
+            "compute"
+        } else if self.s.pixel {
+            "pixel"
+        } else {
+            "vertex"
+        }
+    }
+
+    /// [`super::constant_cache_here`], and not for a kind of program `LARP_CONSTANT_CACHE_SKIP`
+    /// names.
+    fn cache_here(&self) -> bool {
+        super::constant_cache_here() && !super::cache_skipped_kind(self.program_kind())
+    }
+
+    fn in_local_wave_body(&self, b: usize) -> bool {
+        self.exchange.is_some()
+            && !self.local
+            && super::by_hash::current_lowering()
+                .local_wave_body
+                .is_some_and(|(from, to)| (from..to).contains(&self.x.p.blocks[b].offset))
+    }
+
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
         let (lo, high) = match self.x.st.highs.get(&v) {
             Some(&lo) => (lo, true),
@@ -9105,8 +9136,12 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
-        if !self.x.st.active.contains(&lo) && !whole {
+        let local_body = made.is_some_and(|b| self.in_local_wave_body(b));
+        let whole = self.exchange.is_some()
+            && !self.local
+            && !local_body
+            && made.is_none_or(|b| self.all_lanes(b));
+        if !self.x.st.active.contains(&lo) && !whole && !local_body {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
@@ -9124,7 +9159,7 @@ impl<'a> Lower<'a> {
                 if !self.balloting.insert(lo) {
                     return Err("a lane mask whose lanes depend on its own value");
                 }
-                let xy = if self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local {
+                let xy = if self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local && !local_body {
                     if !made.is_none_or(|b| self.all_lanes(b)) {
                         self.balloting.remove(&lo);
                         need(made.unwrap_or(0));
@@ -9146,7 +9181,14 @@ impl<'a> Lower<'a> {
                         .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
                     self.s.flags |= flags::WAVE_OPS;
                     let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
-                    if self.exchange.is_some() {
+                    if self.exchange.is_some() && local_body {
+                        // In a `LOCAL_WAVE_BODY` range the host wave's ballot stands for
+                        // its own half alone: its 32 bits in that half's dword, no exchange.
+                        let cl = self.console_lane();
+                        let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
+                        let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
+                        xy = (self.s.m.select(at, upper, z, xy.0), self.s.m.select(at, upper, xy.0, z));
+                    } else if self.exchange.is_some() {
                         // a host wave's ballot is its half's 32 bits: the halves exchange them
                         if self.local && !self.local_ok && !self.local_any {
                             return Err("a lane mask read as data in a half-wave");
@@ -10496,7 +10538,7 @@ impl<'a> Lower<'a> {
             Some(b) if b == self.cur_ir => self.cur,
             Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
         };
-        if !self.exchange.as_ref().is_some_and(|e| !e.1) {
+        if !self.exchange.as_ref().is_some_and(|e| !e.1) || made.is_some_and(|b| self.in_local_wave_body(b)) {
             let bit = self.boolean(m, at)?;
             let i1t = self.s.t.i1;
             let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
@@ -14922,7 +14964,7 @@ impl<'a> Lower<'a> {
         // clamped to the null slot like every other list word, see `listed`.)
         let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
         let cbv = match super::shader::cbv_window_slot() {
-            Some(windows) if !per_lane && super::constant_cache_here() => Some(self.constants_cbv(entry, in_heap, windows)),
+            Some(windows) if !per_lane && self.cache_here() => Some(self.constants_cbv(entry, in_heap, windows)),
             _ => None,
         };
         let placed = Placed { h, at, cbv };
@@ -15093,7 +15135,7 @@ impl<'a> Lower<'a> {
     /// each lane picks, bytes past the window's first half).
     fn bytes_cbv(&mut self, src: &Source, at: u32, count: u32) -> Result<Option<(V, Vec<V>)>, Why> {
         use super::shader::CBV_WINDOW_ROWS;
-        let Some(windows) = super::shader::cbv_window_slot().filter(|_| super::constant_cache_here()) else {
+        let Some(windows) = super::shader::cbv_window_slot().filter(|_| self.cache_here()) else {
             return Ok(None);
         };
         let Source::Loaded { load, first } = *src else {
@@ -16025,7 +16067,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                if uniform && super::list_windows_here() {
+                if uniform && super::list_windows_here() && !super::cache_skipped_kind(self.program_kind()) {
                     use super::shader::{CBV_WINDOW_ROWS, LIST_WINDOWS};
                     let shift = self.s.m.i32((CBV_WINDOW_ROWS * 16).trailing_zeros());
                     let window = self.s.m.bin(c, Bin::LShr, byte, shift);
@@ -17031,7 +17073,7 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
-                    if self.local && self.local_any {
+                    if (self.local && self.local_any) || self.in_local_wave_body(self.cur_ir) {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
                         let k31 = self.s.m.i32(31);
                         let here = self.s.m.bin(self.cur, Bin::And, lane, k31);
@@ -17087,7 +17129,13 @@ impl<'a> Lower<'a> {
                 if self.local && !self.local_any {
                     return Err("a lane write in a half-wave");
                 }
-                let me = self.console_lane();
+                let mut me = self.console_lane();
+                if self.in_local_wave_body(self.cur_ir) {
+                    // Mirror wave-uniform scalar lane spills into both host waves (0..31)
+                    // so body-local `v_readlane_b32` reads the exact spilled scalar on each half.
+                    let k31 = self.s.m.i32(31);
+                    me = self.s.m.bin(c, Bin::And, me, k31);
+                }
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
@@ -17152,7 +17200,9 @@ impl<'a> Lower<'a> {
                     // is asked, so it does not matter which lanes the host runs together.
                     return int(self, a);
                 }
-                let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                let halves = self.exchange.as_ref().is_some_and(|e| !e.1)
+                    && !self.local
+                    && !self.in_local_wave_body(self.cur_ir);
                 let g_bool = self.x.st.guards[self.cur_ir][self.cur_inst];
                 let can_cache_guard = guard.is_some()
                     && g_bool.is_some()

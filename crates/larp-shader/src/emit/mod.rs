@@ -351,6 +351,24 @@ fn cache_skipped(hash: u64) -> bool {
     .contains(&hash)
 }
 
+/// Whether `LARP_CONSTANT_CACHE_SKIP` names the program kind `kind` (`compute`, `mesh`,
+/// `pixel` or `vertex`) among its words: every program of that kind is translated without the
+/// constant cache.
+pub(crate) fn cache_skipped_kind(kind: &str) -> bool {
+    static WORDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    WORDS
+        .get_or_init(|| {
+            std::env::var("LARP_CONSTANT_CACHE_SKIP")
+                .unwrap_or_default()
+                .split([',', ' ', ';'])
+                .map(|w| w.trim().to_ascii_lowercase())
+                .filter(|w| matches!(w.as_str(), "compute" | "mesh" | "pixel" | "vertex"))
+                .collect()
+        })
+        .iter()
+        .any(|w| w == kind)
+}
+
 /// [`constant_cache`] for the program being translated: not for one
 /// `LARP_CONSTANT_CACHE_SKIP` names.
 pub(crate) fn constant_cache_here() -> bool {

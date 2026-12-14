@@ -394,6 +394,15 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// `Rule::WaveWide` compute programs whose cross-lane operations inside the byte-offset range
+/// `[from, to)` are wave-local early-outs or wave-uniform scalar spills rather than 64-lane
+/// tile reductions: on a Wave32 host (`exchange.is_some()`), masks, mask-SCC tests, lane
+/// reads/writes, and `v_readfirstlane_b32` inside `[from, to)` run per host wave with no
+/// cross-wave LDS barriers and no outer branch widening, while everything outside `[from, to)`
+/// (the tile reduction and first-lane atomic epilogue) keeps exact 64-lane `WaveWide`.
+/// (Ported from VODKA PR 1850, GPL-3.0-or-later.)
+const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_body.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -417,6 +426,8 @@ pub(super) struct Lowering {
     pub rounded_points: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`LOCAL_WAVE_BODY`]: byte-offset range `[from, to)` kept wave-local on Wave32 hosts.
+    pub local_wave_body: Option<(usize, usize)>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
     /// Table view of a constant-cost local shadow final atlas (Atlas B) whose
@@ -454,6 +465,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        local_wave_body: LOCAL_WAVE_BODY.iter().find(|e| e.0 == h).map(|e| (e.1, e.2)),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -481,6 +493,7 @@ thread_local! {
             exchanged_adds: false,
             rounded_points: false,
             bounded_scalar_reads: false,
+            local_wave_body: None,
             uint_buffer: None,
             linear_shadow_atlas_b: None,
         }) };
@@ -950,6 +963,7 @@ fn feed_lowering_fields(l: Lowering, f: &mut Feed) {
         linear_shadow_atlas_b,
         rounded_points,
         bounded_scalar_reads,
+        local_wave_body,
     } = l;
     for on in [alike, halves, batch, counted, chosen_samplers] {
         f.bool(on);
@@ -983,6 +997,12 @@ fn feed_lowering_fields(l: Lowering, f: &mut Feed) {
         f.u64(12);
         f.u64(u64::from(user_data));
         f.u32(dword);
+    }
+    // 13: VODKA PR 1850's wave-local body (its own 11 is taken upstream's way here).
+    if let Some((from, to)) = local_wave_body {
+        f.u64(13);
+        f.usize(from);
+        f.usize(to);
     }
 }
 
@@ -1106,7 +1126,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1120,6 +1140,7 @@ mod tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("LOCAL_WAVE_BODY", LOCAL_WAVE_BODY.iter().map(|e| e.0).collect()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -1692,6 +1713,24 @@ mod tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    /// The three `CS_GenerateShadowMasks*` `WaveWide` programs keep their shadow-sampling body
+    /// wave-local on Wave32 while their 64-lane epilogues stay exchanged (VODKA PR 1850).
+    #[test]
+    fn local_wave_body_names_the_three_shadow_mask_programs_only() {
+        let expected = [
+            (0x0a5e_cfee_6b79_e13b, 0x10b0, 0x7048),
+            (0xbc76_c37f_9fa3_672b, 0x1080, 0x7018),
+            (0x12b0_005a_30bc_18a9, 0x1250, 0x6fb8),
+        ];
+        assert_eq!(LOCAL_WAVE_BODY.len(), expected.len());
+        for (h, from, to) in expected {
+            assert!(from < to && from % 4 == 0 && to % 4 == 0, "{h:016x}");
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
+            assert_eq!(lowering_of(h).local_wave_body, Some((from, to)), "{h:016x}");
+        }
+        assert_eq!(lowering_of(0x0a5e_cfee_6b79_e13c).local_wave_body, None);
     }
 }
 
