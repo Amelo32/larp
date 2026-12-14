@@ -80,7 +80,23 @@ fn bytes_in(dir: &Path) -> u64 {
         .sum()
 }
 
-/// The saves in `saves`: the containers with a committed version, in every user's folder.
+/// The blob files of a container in the old layout: files in the container's own folder, its
+/// `.display` file left out.
+fn old_blobs(container: &Path) -> Vec<std::fs::Metadata> {
+    let Ok(read) = std::fs::read_dir(container) else {
+        return Vec::new();
+    };
+    read.filter_map(Result::ok)
+        .filter(|e| e.file_name() != ".display")
+        .filter_map(|e| e.metadata().ok())
+        .filter(std::fs::Metadata::is_file)
+        .collect()
+}
+
+/// The saves in `saves`: the containers with a committed version, in every user's folder, and the
+/// containers of the old layout that VIctory, FoxHound, Darner and older builds of the layer write
+/// (a folder whose name has no `~`, holding the blobs as files; the layer moves such a container
+/// into a committed version when it opens it, `larp_hle::modules::xgamesave`).
 pub fn summary(saves: &Path) -> Summary {
     let mut s = Summary::default();
     for (user, user_dir) in subdirs(saves) {
@@ -88,12 +104,21 @@ pub fn summary(saves: &Path) -> Summary {
             continue;
         }
         for (_, config_dir) in subdirs(&user_dir) {
-            for (_, container) in subdirs(&config_dir) {
+            for (name, container) in subdirs(&config_dir) {
                 let versions: Vec<_> = subdirs(&container)
                     .into_iter()
                     .filter(|(n, _)| is_version(n))
                     .collect();
                 if versions.is_empty() {
+                    let blobs = if name.contains('~') { Vec::new() } else { old_blobs(&container) };
+                    if blobs.is_empty() {
+                        continue;
+                    }
+                    s.containers += 1;
+                    s.bytes += blobs.iter().map(std::fs::Metadata::len).sum::<u64>();
+                    for t in blobs.iter().filter_map(|m| m.modified().ok()) {
+                        s.newest = Some(s.newest.map_or(t, |n| n.max(t)));
+                    }
                     continue;
                 }
                 s.containers += 1;
@@ -327,6 +352,27 @@ mod tests {
         std::fs::write(dir.join("manifest"), name).unwrap();
         std::fs::write(dir.join("0"), b"abcd").unwrap();
         std::fs::write(dir.join("1"), b"ef").unwrap();
+    }
+
+    /// VIctory's layout (the blobs as files in a container folder without `~`, a `.display` file)
+    /// counts as saves, so its saves are found and imported; an empty folder of that kind does not.
+    #[test]
+    fn summary_counts_old_layout_containers() {
+        let saves = scratch("old-layout");
+        let config = saves.join(USER).join("default");
+        let old = config.join("Player");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(".display"), "Player").unwrap();
+        std::fs::write(old.join("Data"), b"abcdef").unwrap();
+        std::fs::create_dir_all(config.join("Empty")).unwrap();
+        std::fs::write(config.join("Empty").join(".display"), "Empty").unwrap();
+        let s = summary(&saves);
+        assert_eq!(s.containers, 1);
+        assert_eq!(s.bytes, 6);
+        assert!(s.newest.is_some());
+        // Found from the folder a player picks above it.
+        assert_eq!(find_in(&saves), Some(saves.clone()));
+        std::fs::remove_dir_all(&saves).unwrap();
     }
 
     #[test]
