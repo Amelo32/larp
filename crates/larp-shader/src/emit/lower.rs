@@ -1852,6 +1852,10 @@ struct Lower<'a> {
     /// Inside a guarded run ([`Self::guarded_run`]): the run's branch already holds the
     /// lanes outside its guard back, so its instructions write without a guard.
     in_guarded_run: bool,
+    /// The program neither flushes the scalar data cache (`s_dcache_inv`, `s_dcache_wb`)
+    /// nor writes through it (scalar stores and atomics): its scalar loads' reads may be
+    /// marked as reading a place once (`bitcode::opt::SCALAR`).
+    scalar_cache_kept: bool,
     /// Index of the instruction being lowered in its IR block.
     cur_inst: usize,
     /// With `exchange` and [`with_made`]: the values made of scalars alone and the first-lane
@@ -6974,6 +6978,15 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let scalar_cache_kept = !p.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+            let name = inst.name();
+            name.starts_with("s_dcache")
+                || name.starts_with("s_store")
+                || name.starts_with("s_buffer_store")
+                || name.starts_with("s_atomic")
+                || name.starts_with("s_buffer_atomic")
+                || name.starts_with("s_scratch")
+        });
         Lower {
             s,
             x,
@@ -7086,6 +7099,7 @@ impl<'a> Lower<'a> {
             made_phis: Vec::new(),
             unguarded: false,
             in_guarded_run: false,
+            scalar_cache_kept,
             cur_inst: 0,
             scalars,
             free: FxHashMap::default(),
@@ -13637,7 +13651,20 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// A scalar memory load: [`Self::smem_reads`], whose buffer reads are then
+    /// marked as the console's scalar reads where the scalar data cache may
+    /// keep them ([`Self::scalar_cache_kept`], not `glc`).
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        let from = self.s.m.inst_count();
+        self.smem_reads(inst, site)?;
+        let glc = matches!(&inst.fields, Fields::Smem { cache, .. } if cache.glc);
+        if self.scalar_cache_kept && !glc {
+            self.s.m.mark_scalar_reads(from);
+        }
+        Ok(())
+    }
+
+    fn smem_reads(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Fields::Smem {
             data,
             offset,

@@ -82,6 +82,7 @@ impl Hasher for FxHasher {
 }
 
 pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(super) type FxHashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -303,6 +304,10 @@ pub(crate) struct Module {
     /// The module uses native 16-bit types (`half`, `i16`): written with the data layout
     /// that keeps them 16 bits wide, as the validator requires with `UseNativeLowPrecision`.
     pub(crate) native16: bool,
+    /// Reads the lowering made for the console's scalar loads (`s_load`,
+    /// `s_buffer_load`) without `glc`, in a program that neither flushes the
+    /// scalar data cache nor stores through it ([`opt::SCALAR`]).
+    pub(crate) scalar_reads: FxHashSet<u32>,
 }
 
 impl Module {
@@ -1690,6 +1695,25 @@ impl Module {
                     .map(|t| Ty(*t))
                     .as_ref()
                     .expect("function pointer type")
+            }
+        }
+    }
+
+    /// How many instructions the module has: where the next one will be.
+    pub(crate) fn inst_count(&self) -> u32 {
+        self.insts.len() as u32
+    }
+
+    /// Marks the buffer reads made from instruction `from` on as reads of a
+    /// console scalar load ([`Module::scalar_reads`]).
+    pub(crate) fn mark_scalar_reads(&mut self, from: u32) {
+        for i in from..self.insts.len() as u32 {
+            if let Op::Call(f, _) = &self.insts[i as usize].op {
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                if short.starts_with("rawBufferLoad") || short.starts_with("bufferLoad") {
+                    self.scalar_reads.insert(i);
+                }
             }
         }
     }

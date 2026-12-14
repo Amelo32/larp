@@ -36,6 +36,16 @@
 //!   stays there. Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
+//! - [`SCALAR`]: with [`FIXED`], the reads made for the console's scalar
+//!   loads ([`super::Module::scalar_reads`]) are reads of a buffer the program
+//!   cannot change, also in a program that stores. On GFX10 a scalar load
+//!   reads through the scalar data cache, which the program's own vector
+//!   stores and other waves' stores do not update: without `s_dcache_inv`
+//!   (or a `glc` load, which misses), a scalar read after a store to its
+//!   address may give the bytes from before it. A later scalar read of the
+//!   same place giving the first one's value is one of the results the
+//!   console itself can give. The lowering marks no read of a program that
+//!   flushes or writes through the scalar cache, and no `glc` load.
 //! - [`HOIST`]: a `dx.op.createHandleFromHeap` of a uniform index, its
 //!   `dx.op.annotateHandle`, and the pure instructions that cannot trap
 //!   its index is made from move up to a block that dominates them: out of
@@ -94,8 +104,11 @@ pub const FIRST: u32 = 32;
 pub const HOIST: u32 = 128;
 /// Backward demand propagation of dominating branch/select/conjunction facts (opt-in).
 pub const GUARDED: u32 = 512;
+/// With [`FIXED`]: the console's scalar loads read their place once (opt-in: the
+/// shadow cascades' programs keep more values live with it; measure first).
+pub const SCALAR: u32 = 1024;
 /// The passes over the module (including opt-in [`HOIST`], [`LICM`] and [`GUARDED`]).
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED | SCALAR;
 /// The passes enabled by default (everything except opt-in [`HOIST`], [`LICM`] and [`GUARDED`]).
 pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
 /// Every recognized pass bit, including opt-in [`HOIST`], [`LICM`] and [`GUARDED`].
@@ -3250,6 +3263,7 @@ impl Module {
         let mut alt_joins: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let tree = &*tree.get_or_insert_with(|| self.dominator_tree());
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        let scalar = passes & SCALAR != 0;
         let raw_buf_load_fn: Vec<bool> = self
             .funcs
             .iter()
@@ -3491,7 +3505,9 @@ impl Module {
                     Effect::Pure => passes & REUSE != 0,
                     Effect::Reads => fixed
                         .as_ref()
-                        .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
+                        .is_some_and(|(every, ff)| {
+                            (scalar && self.scalar_reads.contains(&i)) || self.fixed_read(i, *every, ff)
+                        }),
                     _ => false,
                 };
                 let raw_info = if has_raw_load && class == Effect::Reads {
@@ -7573,6 +7589,93 @@ mod tests {
         m.write();
     }
 
+    /// A title buffer read twice, a block apart, with a store to another
+    /// buffer between: the reads (of one place) left after `passes`, with the
+    /// two reads marked as a console scalar load's (`scalar`) or not.
+    fn title_reads_left(passes: u32, scalar: bool) -> usize {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let f_heap_ty = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(f_heap_ty);
+        let f_heap = m.function("dx.op.createHandleFromHeap", f_heap_ty, Some(Attr::ReadNone), false);
+        let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(f_ann_ty);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_ty);
+        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let f_store_ty =
+            m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(f_store_ty);
+        let f_store =
+            m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+
+        let (b, next) = (m.new_block(), m.new_block());
+        let c0 = m.i32(0);
+        let c4 = m.i32(4);
+        let c11 = m.i32(11);
+        let c4107 = m.i32(4107);
+        let (view, out) = (m.i32(7), m.i32(8));
+        let props_srv = m.aggregate(props_ty, &[c11, c0]);
+        let props_uav = m.aggregate(props_ty, &[c4107, c0]);
+        let b_false = m.bool(false);
+        let (op_heap, op_ann, op_load, op_store) = (m.i32(218), m.i32(216), m.i32(139), m.i32(140));
+        let undef = m.undef(i32t);
+        let mask15 = m.i8(15);
+        let h_raw = m.call(b, f_heap, vec![op_heap, view, b_false, b_false]);
+        let h = m.call(b, f_ann, vec![op_ann, h_raw, props_srv]);
+        let u_raw = m.call(b, f_heap, vec![op_heap, out, b_false, b_false]);
+        let u = m.call(b, f_ann, vec![op_ann, u_raw, props_uav]);
+        let first = m.inst_count();
+        let r1 = m.call(b, f_load, vec![op_load, h, c0, undef, mask15, c4]);
+        if scalar {
+            m.mark_scalar_reads(first);
+        }
+        let v1 = m.extract(b, r1, 0);
+        m.call(b, f_store, vec![op_store, u, c0, undef, v1, v1, v1, v1, mask15, c4]);
+        m.terminate(b, Term::Br(next));
+        let second = m.inst_count();
+        let r2 = m.call(next, f_load, vec![op_load, h, c0, undef, mask15, c4]);
+        if scalar {
+            m.mark_scalar_reads(second);
+        }
+        let v2 = m.extract(next, r2, 0);
+        m.call(next, f_store, vec![op_store, u, c4, undef, v2, v2, v2, v2, mask15, c4]);
+        m.terminate(next, Term::Ret);
+        m.optimise(passes);
+        let loads = m
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&id| {
+                matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32")
+            })
+            .count();
+        m.write();
+        loads
+    }
+
+    #[test]
+    fn scalar_reads_of_one_place_are_one_read_in_a_program_that_stores() {
+        // A program that stores may change a title buffer: its reads stay apart...
+        assert_eq!(title_reads_left(FIXED | REUSE | DEAD, false), 2);
+        // ...unless they are a console scalar load's, which the scalar cache may keep.
+        assert_eq!(title_reads_left(FIXED | SCALAR | REUSE | DEAD, true), 1);
+        // Without the pass, marked reads stay apart too.
+        assert_eq!(title_reads_left(FIXED | REUSE | DEAD, true), 2);
+    }
+
     #[test]
     fn s2_select_i1_collapse_algebra_and_learn_select() {
         // 1. select i1 collapse, CondBr inversion, xor/and/or identities, pow2 udiv/urem.
@@ -9525,10 +9628,11 @@ mod tests {
         assert_eq!((DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED) & HOIST, 0);
         assert_eq!(MODULE & HOIST, HOIST);
         assert_eq!(DEFAULT, 127);
-        assert_eq!(ALL, 1023);
+        assert_eq!(ALL, 2047);
         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")), DEFAULT);
+        assert_eq!(crate::emit::parse_shader_opt(Some("1151")), DEFAULT | SCALAR);
         assert_eq!(crate::emit::parse_shader_opt(Some("0x80")), HOIST);
 
         // The module `Shader::finish` optimises, by `LARP_SHADER_OPT`.
@@ -10738,14 +10842,14 @@ mod tests {
     fn guarded_demand_opt_in_default_mask_is_127() {
         assert_eq!(GUARDED, 512);
         assert_eq!(DEFAULT, 127);
-        assert_eq!(MODULE, 991);
-        assert_eq!(ALL, 1023);
+        assert_eq!(MODULE, 991 | SCALAR);
+        assert_eq!(ALL, 2047);
         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & GUARDED, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("512")), GUARDED);
         assert_eq!(crate::emit::parse_shader_opt(Some("639")), DEFAULT | GUARDED);
-        assert_eq!(crate::emit::parse_shader_opt(Some("1023")), ALL);
+        assert_eq!(crate::emit::parse_shader_opt(Some("2047")), ALL);
     }
 
     #[test]
@@ -10894,14 +10998,14 @@ mod tests {
     #[test]
     fn licm_bit_off_leaves_loops_as_main_does() {
         assert_eq!(LICM, 256);
-        assert_eq!(MODULE, 991);
+        assert_eq!(MODULE, 991 | SCALAR);
         assert_eq!(DEFAULT, 127);
-        assert_eq!(ALL, 1023);
-        assert_eq!(ALL & !(HOIST | LICM | GUARDED), 127);
+        assert_eq!(ALL, 2047);
+        assert_eq!(ALL & !(HOIST | LICM | GUARDED | SCALAR), 127);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & LICM, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("256")), LICM);
         assert_eq!(crate::emit::parse_shader_opt(Some("383")), DEFAULT | LICM);
-        assert_eq!(crate::emit::parse_shader_opt(Some("1023")), ALL);
+        assert_eq!(crate::emit::parse_shader_opt(Some("2047")), ALL);
         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
 

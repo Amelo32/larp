@@ -272,7 +272,7 @@ pub fn join_edges() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `LARP_SHADER_OPT`:
-/// - unset: the established passes (`127`); handle hoisting is opt-in.
+/// - unset: the established passes (`127`); the others are opt-in.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -283,13 +283,14 @@ pub fn join_edges() -> bool {
 ///   over the blocks above it.
 ///   128 a heap handle of a uniform index, and what its index is made
 ///   from, made once in a block above the loops and branches that use it
-///   (opt-in; `255` enables it with every established pass).
+///   (opt-in; `255` enables it with the default passes).
 ///   256 loop-invariant instructions computed once, before their loop
-///   (opt-in; default `127` keeps it off, `383` enables it with the
-///   established passes).
-///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `1023`
-///   enables all passes).
+///   (opt-in; `383` enables it with the default passes).
+///   512 backward guarded-demand simplification (opt-in; `639` enables it
+///   with the default passes, `2047` enables all passes).
+///   1024 with 64: the reads of the console's scalar loads read their place
+///   once, also in a program that stores (the scalar data cache may keep
+///   them; opt-in, `1151` enables it with the default passes).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
