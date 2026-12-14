@@ -61,7 +61,22 @@ enum Eval {
 struct Placed {
     h: V,
     at: V,
-    cbv: Option<(V, V)>,
+    cbv: Option<Cbv>,
+}
+
+/// A table's constants as a constant buffer view ([`Lower::constants_cbv`]):
+/// the view `h` and the row `row` in it at which they begin, and what picks
+/// the view for another row: whether they lie in the heap view (`in_heap`),
+/// their row there (`low`), the slot read outside it (`other`) and the first
+/// window's slot (`windows`).
+#[derive(Debug, Clone, Copy)]
+struct Cbv {
+    h: V,
+    row: V,
+    low: V,
+    in_heap: V,
+    other: V,
+    windows: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -13763,7 +13778,7 @@ impl<'a> Lower<'a> {
                         let row = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
                             None => {
-                                let r = match self.constants_row_cbv(cbv, byte >> 4) {
+                                let r = match self.constants_row_cbv(cbv.map(|v| (v.h, v.row)), byte >> 4) {
                                     Some(r) => r,
                                     None => self.constants_row(h, at, byte >> 4),
                                 };
@@ -13776,11 +13791,13 @@ impl<'a> Lower<'a> {
                     }
                 }
                 None => {
-                    for (k, x) in self
-                        .constants_dwords(h, at, addr, count)
-                        .into_iter()
-                        .enumerate()
-                    {
+                    // (At an offset the code computes, the same in every
+                    // lane: through the window that holds each dword.)
+                    let xs = match cbv {
+                        Some(cbv) => self.constants_dwords_cbv(cbv, addr, count),
+                        None => self.constants_dwords(h, at, addr, count),
+                    };
+                    for (k, x) in xs.into_iter().enumerate() {
                         self.write(inst, Reg::S(code + k as u8), x, None);
                     }
                 }
@@ -14945,7 +14962,7 @@ impl<'a> Lower<'a> {
     /// ([`super::shader::CONSTANTS_TWIN`]), from row 0; else a null view
     /// (the word names no constants: the null slot, or another kind of
     /// view, whose bytes are not the title's constants).
-    fn constants_cbv(&mut self, entry: V, in_heap: V, windows: u32) -> (V, V) {
+    fn constants_cbv(&mut self, entry: V, in_heap: V, windows: u32) -> Cbv {
         use super::shader::{CBV_WINDOW_ROWS, CBV_WINDOWS, CONSTANTS_TWIN};
         let c = self.cur;
         let mask = self.s.m.i32(0x0fff_ffff);
@@ -14975,7 +14992,53 @@ impl<'a> Lower<'a> {
         let slot = self.s.m.select(c, in_heap, heap_slot, other);
         let row = self.s.m.select(c, in_heap, row, zero);
         let h = self.heap_handle(c, slot, false, false, (13, 0x1_0000), false);
-        (h, row)
+        Cbv { h, row, low, in_heap, other, windows }
+    }
+
+    /// The `count` dwords from byte `a` (computed by the code, the same in
+    /// every lane) of a table's constants `cbv`, in the current block: each
+    /// through the window of the heap view that holds it, or from the view
+    /// outside it ([`Self::constants_cbv`]). Where a raw view of them
+    /// reads (`Self::constants_dwords`): the same bytes, up to 64 KiB of a view
+    /// outside the heap view.
+    fn constants_dwords_cbv(&mut self, cbv: Cbv, a: V, count: u32) -> Vec<V> {
+        use super::shader::{CBV_WINDOW_ROWS, CBV_WINDOWS};
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let whole = self.s.m.i32(!3);
+        let aligned = self.s.m.bin(c, Bin::And, a, whole);
+        let (four, eleven) = (self.s.m.i32(4), self.s.m.i32(CBV_WINDOW_ROWS.trailing_zeros()));
+        let (last, within) = (self.s.m.i32(CBV_WINDOWS - 1), self.s.m.i32(CBV_WINDOW_ROWS - 1));
+        let (first, rows) = (self.s.m.i32(cbv.windows), self.s.m.i32(2 * CBV_WINDOW_ROWS - 1));
+        (0..count)
+            .map(|k| {
+                let off = match k {
+                    0 => aligned,
+                    _ => {
+                        let d = self.s.m.i32(4 * k);
+                        self.s.m.bin(c, Bin::Add, aligned, d)
+                    }
+                };
+                let rel = self.s.m.bin(c, Bin::LShr, off, four);
+                // In the heap view: its row there, the window that holds it and the row in that.
+                let at = self.s.m.bin(c, Bin::Add, cbv.low, rel);
+                let window = self.s.m.bin(c, Bin::LShr, at, eleven);
+                let window = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[window, last]); // UMin
+                let heap_slot = self.s.m.bin(c, Bin::Add, window, first);
+                let heap_row = self.s.m.bin(c, Bin::And, at, within);
+                let other_row = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[rel, rows]); // UMin
+                let slot = self.s.m.select(c, cbv.in_heap, heap_slot, cbv.other);
+                let row = self.s.m.select(c, cbv.in_heap, heap_row, other_row);
+                let h = self.heap_handle(c, slot, false, false, (13, 0x1_0000), false);
+                // (`cbuffer_dword` takes a byte: the row's, plus the dword's place in it.)
+                let sixteen = self.s.m.i32(16);
+                let byte = self.s.m.bin(c, Bin::Mul, row, sixteen);
+                let twelve = self.s.m.i32(12);
+                let in_row = self.s.m.bin(c, Bin::And, off, twelve);
+                let byte = self.s.m.bin(c, Bin::Or, byte, in_row);
+                self.cbuffer_dword(h, byte)
+            })
+            .collect()
     }
 
     /// Under `LARP_CONSTANT_CACHE`, the `count` dwords from byte `at` (fixed
@@ -15003,7 +15066,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
-        let (h, base) = self.constants_cbv(entry, in_heap, windows);
+        let Cbv { h, row: base, .. } = self.constants_cbv(entry, in_heap, windows);
         let mut rows: HashMap<u32, V> = HashMap::new();
         let mut xs = Vec::with_capacity(count as usize);
         for k in 0..count {
@@ -15850,7 +15913,7 @@ impl<'a> Lower<'a> {
             .m
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
-        Ok(self.heap_slot(root, at, sampler))
+        Ok(self.heap_slot(root, at, sampler, false))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -15889,7 +15952,7 @@ impl<'a> Lower<'a> {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
-        Ok(self.heap_slot(root, addr, sampler))
+        Ok(self.heap_slot(root, addr, sampler, true))
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
@@ -15899,7 +15962,11 @@ impl<'a> Lower<'a> {
     /// ([`super::shader::SLOT_TABLES`]), and an index the program computes
     /// into the view heap stops at the end of the title's slots
     /// ([`super::shader::view_title_limit`], a null slot).
-    fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool) -> V {
+    ///
+    /// `uniform`: every lane names the same `addr` (a scalar load's). Under
+    /// `LARP_CONSTANT_CACHE` a list's word is then read through the list
+    /// window that holds it ([`super::shader::LIST_WINDOW_REGISTER`]).
+    fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool, uniform: bool) -> V {
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);
@@ -15911,6 +15978,17 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
+                if uniform && super::constant_cache() {
+                    use super::shader::{CBV_WINDOW_ROWS, LIST_WINDOWS};
+                    let shift = self.s.m.i32((CBV_WINDOW_ROWS * 16).trailing_zeros());
+                    let window = self.s.m.bin(c, Bin::LShr, byte, shift);
+                    let last = self.s.m.i32(LIST_WINDOWS - 1);
+                    let window = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[window, last]); // UMin
+                    let within = self.s.m.i32(CBV_WINDOW_ROWS * 16 - 1);
+                    let local = self.s.m.bin(c, Bin::And, byte, within);
+                    let h = self.s.list_window_handle(c, window);
+                    return self.cbuffer_dword(h, local);
+                }
                 let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
                 // `index = addr >> 5 <= 0x07ff_ffff`, so `byte <= 0x1fff_fffc <= 0x7fff_ffc0`.
                 let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);

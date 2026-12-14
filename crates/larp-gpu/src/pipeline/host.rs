@@ -875,6 +875,8 @@ impl HostPipeline {
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        // The lists' table under `LARP_CONSTANT_CACHE`: its raw view and the list windows.
+        let mut list_ranges: Vec<Box<[D3D12_DESCRIPTOR_RANGE1; 2]>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         // Each stage's static samplers, for their places (`super::samplers`).
@@ -992,6 +994,39 @@ impl HostPipeline {
                     } else {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
                     };
+                    if tabled && !uav && larp_shader::emit::constant_cache() {
+                        // The lists' raw view, then the list windows that show the same chunk
+                        // as constant buffers (`larp_shader::emit::LIST_WINDOW_REGISTER`,
+                        // `crate::draw` makes them after the raw view).
+                        let flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+                        list_ranges.push(Box::new([
+                            D3D12_DESCRIPTOR_RANGE1 {
+                                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                                NumDescriptors: 1,
+                                BaseShaderRegister: u32::from(slot),
+                                RegisterSpace: ROOT_CBV_SPACE,
+                                Flags: flags,
+                                OffsetInDescriptorsFromTableStart: 0,
+                            },
+                            D3D12_DESCRIPTOR_RANGE1 {
+                                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                                NumDescriptors: larp_shader::emit::LIST_WINDOWS,
+                                BaseShaderRegister: larp_shader::emit::LIST_WINDOW_REGISTER,
+                                RegisterSpace: ROOT_CBV_SPACE,
+                                Flags: flags,
+                                OffsetInDescriptorsFromTableStart: 1,
+                            },
+                        ]));
+                        let range: *const D3D12_DESCRIPTOR_RANGE1 = list_ranges.last().expect("just pushed").as_ptr();
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 2, pDescriptorRanges: range },
+                            },
+                            ShaderVisibility: visibility,
+                        });
+                        continue;
+                    }
                     if tabled {
                         ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {

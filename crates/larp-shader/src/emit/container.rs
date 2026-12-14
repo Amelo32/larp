@@ -141,6 +141,8 @@ pub(crate) struct Binding {
     pub register: u32,
     /// DXIL resource kind (13 cbuffer, 14 sampler).
     pub dxil_kind: u32,
+    /// Registers from `register` on (1 for a single view).
+    pub count: u32,
 }
 
 pub(crate) struct Psv<'a> {
@@ -226,7 +228,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         for b in p.bindings {
             u32s(
                 &mut out,
-                &[b.kind, b.space, b.register, b.register, b.dxil_kind, 0],
+                &[b.kind, b.space, b.register, b.register + b.count.max(1) - 1, b.dxil_kind, 0],
             );
         }
     }

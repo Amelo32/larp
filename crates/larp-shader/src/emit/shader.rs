@@ -148,6 +148,19 @@ pub const CBV_WINDOW_ROWS: u32 = 2048;
 /// `CBV_WINDOWS * CBV_WINDOW_ROWS * 16` bytes (512 MiB).
 pub const CBV_WINDOWS: u32 = 1 << 14;
 
+/// Under `LARP_CONSTANT_CACHE` ([`super::constant_cache`]), the first of
+/// [`LIST_WINDOWS`] constant buffer registers in [`ROOT_CBV_SPACE`] that the
+/// table of the stage's lists ([`SLOT_TABLES`]) holds after its raw view:
+/// `b<LIST_WINDOW_REGISTER + w>` shows the lists' scratch chunk from byte
+/// `w * CBV_WINDOW_ROWS * 16`, `2 * CBV_WINDOW_ROWS` rows. A list's word at a
+/// byte every lane names alike is read through the window that holds it, from
+/// the card's constant cache.
+pub const LIST_WINDOW_REGISTER: u32 = 256;
+
+/// The list windows ([`LIST_WINDOW_REGISTER`]): they show a 4 MiB scratch
+/// chunk.
+pub const LIST_WINDOWS: u32 = 128;
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// whose constants are not in the heap view ([`CONSTANTS_IN_HEAP`] clear)
 /// that says the slot after the one the dword names holds a constant buffer
@@ -383,6 +396,8 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// The list windows are read ([`LIST_WINDOW_REGISTER`]).
+    pub list_windows: bool,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
@@ -478,6 +493,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            list_windows: false,
             flags: 0,
             ordered_views: false,
             coherent_views: false,
@@ -693,6 +709,20 @@ impl Shader {
         let h = self.annotate(block, h, 13, 65536);
         self.root_cbvs.push((slot, h));
         h
+    }
+
+    /// The handle of list window `window` (below [`LIST_WINDOWS`], the same
+    /// in every lane), in `block` ([`LIST_WINDOW_REGISTER`]).
+    pub fn list_window_handle(&mut self, block: usize, window: V) -> V {
+        let (first, last) = (LIST_WINDOW_REGISTER, LIST_WINDOW_REGISTER + LIST_WINDOWS - 1);
+        let bind = [self.m.i32(first), self.m.i32(last), self.m.i32(ROOT_CBV_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let base = self.m.i32(first);
+        let index = self.m.bin(block, super::bitcode::Bin::Add, window, base);
+        let f = self.m.bool(false);
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, index, f]);
+        self.list_windows = true;
+        self.annotate(block, h, 13, 65536)
     }
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
@@ -1048,6 +1078,7 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || self.list_windows
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1073,6 +1104,7 @@ impl Shader {
                     space: USER_DATA_SPACE,
                     register: 0,
                     dxil_kind: 13,
+                    count: 1,
                 });
             }
             let blob = self.m.array(16384, self.t.i32);
@@ -1096,6 +1128,30 @@ impl Shader {
                     space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
                     dxil_kind: 13,
+                    count: 1,
+                });
+            }
+            if self.list_windows {
+                let windows = self.m.array(LIST_WINDOWS, ty);
+                let p = self.m.ptr(windows);
+                let u = self.m.undef(p);
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                    Some(i32c(&mut self, LIST_WINDOW_REGISTER)),
+                    Some(i32c(&mut self, LIST_WINDOWS)),
+                    Some(i32c(&mut self, 65536)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: ROOT_CBV_SPACE,
+                    register: LIST_WINDOW_REGISTER,
+                    dxil_kind: 13,
+                    count: LIST_WINDOWS,
                 });
             }
             if !cbv_list.is_empty() {
@@ -1138,6 +1194,7 @@ impl Shader {
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
                         dxil_kind: shape,
+                        count: 1,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -1175,6 +1232,7 @@ impl Shader {
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
                         dxil_kind: 11,
+                        count: 1,
                     });
                 }
                 uavs = Some(self.m.md_node(list));
@@ -1204,6 +1262,7 @@ impl Shader {
                         space: SAMPLER_SPACE,
                         register: n,
                         dxil_kind: 14,
+                        count: 1,
                     });
                 }
                 samplers = Some(self.m.md_node(list));

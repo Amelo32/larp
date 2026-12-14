@@ -7174,9 +7174,29 @@ impl State {
         };
         let chunk = buffer.as_raw() as usize;
         if !self.list_views.contains_key(&(heap_key, chunk)) {
-            let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
+            let view = if larp_shader::emit::constant_cache() {
+                // Then the list windows (`larp_shader::emit::LIST_WINDOW_REGISTER`):
+                // window `w` shows 64 KiB of the chunk from `w` times 32 KiB, none past its end.
+                let windows = larp_shader::emit::LIST_WINDOWS;
+                let Some(view) = host.dynamic(1 + windows) else {
+                    once!("draw: dropped, no run of free slots for a chunk's lists and their windows (LARP_CONSTANT_CACHE)");
+                    return None;
+                };
+                self.dynamic.push((heap_key, view, 1 + windows));
+                let stride = u64::from(larp_shader::emit::CBV_WINDOW_ROWS) * 16;
+                for w in 0..windows {
+                    let at = u64::from(w) * stride;
+                    match width.saturating_sub(at).min(2 * stride) & !255 {
+                        0 => host.null_cbv_at(view + 1 + w),
+                        bytes => host.cbv_at(view + 1 + w, &buffer, at, bytes),
+                    }
+                }
+                view
+            } else {
+                self.single(heap_key, host)?
+            };
             host.raw_at(view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
         }
