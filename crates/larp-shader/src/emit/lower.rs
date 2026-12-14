@@ -77,6 +77,11 @@ struct Cbv {
     in_heap: V,
     other: V,
     windows: u32,
+    /// Whether the view `h` shows the constants (else they are read through
+    /// the raw view): in the heap view unless its word says the card writes
+    /// them ([`super::shader::HEAP_RAW_ONLY`]); outside it where the word
+    /// names a twin ([`super::shader::CONSTANTS_TWIN`]).
+    ok: V,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -13727,24 +13732,8 @@ impl<'a> Lower<'a> {
             let xs = match windowed {
                 // In the heap view, through its window (`Self::bytes_cbv`);
                 // else through the raw view, on a branch every lane takes alike.
-                Some((in_heap, xs)) => {
-                    let head = self.cur;
-                    let (raw, join) = (self.s.m.new_block(), self.s.m.new_block());
-                    self.s.m.terminate(head, Term::CondBr(in_heap, join, raw));
-                    self.cur = raw;
-                    let ys = self.raw_buffer_load_dwords(h, addr, shift, root_bias, count);
-                    let raw = self.cur;
-                    self.s.m.terminate(raw, Term::Br(join));
-                    self.cur = join;
-                    let i32t = self.s.t.i32;
-                    xs.into_iter()
-                        .zip(ys)
-                        .map(|(x, y)| {
-                            let phi = self.s.m.phi(join, i32t);
-                            self.s.m.set_phi(phi, vec![(x, head), (y, raw)]);
-                            phi
-                        })
-                        .collect()
+                Some((ok, xs)) => {
+                    self.unless_cbv(ok, xs, |l| l.raw_buffer_load_dwords(h, addr, shift, root_bias, count))
                 }
                 None => self.raw_buffer_load_dwords(h, addr, shift, root_bias, count),
             };
@@ -13772,21 +13761,7 @@ impl<'a> Lower<'a> {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
             match constant {
                 Some(base) => {
-                    let mut rows: HashMap<u32, V> = HashMap::new();
-                    for k in 0..count {
-                        let byte = base + 4 * k;
-                        let row = match rows.get(&(byte >> 4)) {
-                            Some(&r) => r,
-                            None => {
-                                let r = match self.constants_row_cbv(cbv.map(|v| (v.h, v.row)), byte >> 4) {
-                                    Some(r) => r,
-                                    None => self.constants_row(h, at, byte >> 4),
-                                };
-                                rows.insert(byte >> 4, r);
-                                r
-                            }
-                        };
-                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                    for (k, x) in self.constants_fixed(h, at, cbv, base, count).into_iter().enumerate() {
                         self.write(inst, Reg::S(code + k as u8), x, None);
                     }
                 }
@@ -13794,7 +13769,10 @@ impl<'a> Lower<'a> {
                     // (At an offset the code computes, the same in every
                     // lane: through the window that holds each dword.)
                     let xs = match cbv {
-                        Some(cbv) => self.constants_dwords_cbv(cbv, addr, count),
+                        Some(cbv) => {
+                            let xs = self.constants_dwords_cbv(cbv, addr, count);
+                            self.unless_cbv(cbv.ok, xs, |l| l.constants_dwords(h, at, addr, count))
+                        }
                         None => self.constants_dwords(h, at, addr, count),
                     };
                     for (k, x) in xs.into_iter().enumerate() {
@@ -14992,7 +14970,72 @@ impl<'a> Lower<'a> {
         let slot = self.s.m.select(c, in_heap, heap_slot, other);
         let row = self.s.m.select(c, in_heap, row, zero);
         let h = self.heap_handle(c, slot, false, false, (13, 0x1_0000), false);
-        Cbv { h, row, low, in_heap, other, windows }
+        // Bit 30 is the heap word's raw-only mark and the other word's twin: the view serves
+        // where exactly one of the two holds.
+        let ok = self.s.m.bin(c, Bin::Xor, in_heap, has_twin);
+        Cbv { h, row, low, in_heap, other, windows, ok }
+    }
+
+    /// `cbv`, values read through a constant buffer view in the current block,
+    /// where `ok` holds; else what `raw` reads through the raw view, on a branch
+    /// every lane takes alike (`ok` is the same in every lane). Each value is
+    /// an `i32`.
+    fn unless_cbv(&mut self, ok: V, cbv: Vec<V>, raw: impl FnOnce(&mut Self) -> Vec<V>) -> Vec<V> {
+        let head = self.cur;
+        let (raw_block, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(ok, join, raw_block));
+        self.cur = raw_block;
+        let ys = raw(self);
+        let raw_end = self.cur;
+        self.s.m.terminate(raw_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        cbv.into_iter()
+            .zip(ys)
+            .map(|(x, y)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(x, head), (y, raw_end)]);
+                phi
+            })
+            .collect()
+    }
+
+    /// The `count` dwords from byte `base` (fixed in the code) of a table's
+    /// constants: through their constant buffer view where `cbv` has one
+    /// and the dwords lie in its window, else through the raw view `h` from
+    /// byte `at`.
+    fn constants_fixed(&mut self, h: V, at: V, cbv: Option<Cbv>, base: u32, count: u32) -> Vec<V> {
+        let raw = |l: &mut Self| -> Vec<V> {
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            (0..count)
+                .map(|k| {
+                    let byte = base + 4 * k;
+                    let row = *rows.entry(byte >> 4).or_insert_with(|| l.constants_row(h, at, byte >> 4));
+                    l.s.m.extract(l.cur, row, (byte >> 2) & 3)
+                })
+                .collect()
+        };
+        let windowed = base.checked_add(4 * count).is_some_and(|end| end <= super::shader::CBV_WINDOW_ROWS * 16);
+        let Some(cbv) = cbv.filter(|_| windowed) else {
+            return raw(self);
+        };
+        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut xs = Vec::with_capacity(count as usize);
+        for k in 0..count {
+            let byte = base + 4 * k;
+            let row = match rows.get(&(byte >> 4)) {
+                Some(&r) => r,
+                None => {
+                    let r = self
+                        .constants_row_cbv(Some((cbv.h, cbv.row)), byte >> 4)
+                        .expect("a row in the window");
+                    rows.insert(byte >> 4, r);
+                    r
+                }
+            };
+            xs.push(self.s.m.extract(self.cur, row, (byte >> 2) & 3));
+        }
+        self.unless_cbv(cbv.ok, xs, raw)
     }
 
     /// The `count` dwords from byte `a` (computed by the code, the same in
@@ -15066,7 +15109,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
-        let Cbv { h, row: base, .. } = self.constants_cbv(entry, in_heap, windows);
+        let Cbv { h, row: base, ok, .. } = self.constants_cbv(entry, in_heap, windows);
         let mut rows: HashMap<u32, V> = HashMap::new();
         let mut xs = Vec::with_capacity(count as usize);
         for k in 0..count {
@@ -15081,7 +15124,8 @@ impl<'a> Lower<'a> {
             };
             xs.push(self.s.m.extract(c, row, (byte >> 2) & 3));
         }
-        Ok(Some((in_heap, xs)))
+        // (A buffer view's word names no twin: outside the heap view `ok` is false.)
+        Ok(Some((ok, xs)))
     }
 
     /// Row `row` of a table's constants read through their constant buffer

@@ -170,6 +170,14 @@ pub const LIST_WINDOWS: u32 = 128;
 /// masks with `0x0FFF_FFFF`, which drops this bit too.
 pub const CONSTANTS_TWIN: u32 = 1 << 30;
 
+/// The same bit of a word with [`CONSTANTS_IN_HEAP`] / [`BYTES_IN_HEAP`]
+/// set (`LARP_CONSTANT_CACHE`): its bytes lie where the card writes the
+/// heap (the title's frame heaps 4 and 5), and are read through the raw heap
+/// view only. A constant buffer view may serve a read from its constant cache
+/// that a write before it in the same submission changed. The offset in the
+/// word's low 28 bits is unchanged; the raw view's reads shift it out.
+pub const HEAP_RAW_ONLY: u32 = CONSTANTS_TWIN;
+
 /// Under `LARP_CONSTANT_CACHE` ([`super::constant_cache`]), the view-heap
 /// slot of the first of [`CBV_WINDOWS`] constant buffer views of the heap
 /// view ([`heap_view_slot`]): window `w` shows its bytes from

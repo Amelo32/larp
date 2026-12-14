@@ -1273,7 +1273,22 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = joined.clone();
     feed().cards_own = joined;
+}
+
+/// [`cards_own`]'s ranges, read without the feed's lock (by each draw's binds).
+static CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether title memory `[at, at + len)` overlaps a range the card alone
+/// writes ([`cards_own`], as of the last frame flip).
+pub(crate) fn card_written(at: u64, len: u64) -> bool {
+    let end = at.saturating_add(len);
+    CARDS_OWN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(a, b)| (a as u64) < end && at < b as u64)
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers

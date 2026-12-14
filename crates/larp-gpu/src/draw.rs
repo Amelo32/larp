@@ -7430,7 +7430,7 @@ impl State {
                         list.heap_constants(address, size, self.pipeline);
                         drawstat::add(drawstat::CONSTANTS_OTHER_KIND, u64::from(kind != ResourceType::Cbv));
                     }
-                    constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
+                    constants(larp_shader::emit::CONSTANTS_IN_HEAP | units | raw_only(host, address, size))
                 }
                 Some(Constants::At(buffer, offset)) if host.twins() => {
                     // A raw view and, in the slot after it, a constant buffer
@@ -8511,7 +8511,19 @@ fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle:
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
-    Some(larp_shader::emit::BYTES_IN_HEAP | units)
+    Some(larp_shader::emit::BYTES_IN_HEAP | units | raw_only(host, at, len))
+}
+
+/// [`larp_shader::emit::HEAP_RAW_ONLY`] for a heap word of the `len` bytes at
+/// title address `at` under the constant cache (`HostHeap::twins`) where the card
+/// writes them ([`crate::heapfeed::card_written`]): shaders read them through the
+/// raw heap view, not a constant buffer view's cache. 0 otherwise.
+fn raw_only(host: &crate::descriptor::host::HostHeap, at: u64, len: u32) -> u32 {
+    if host.twins() && crate::heapfeed::card_written(at, u64::from(len)) {
+        larp_shader::emit::HEAP_RAW_ONLY
+    } else {
+        0
+    }
 }
 
 /// A list's entry (its index and class) with what a walk found: what its
