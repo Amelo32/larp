@@ -187,6 +187,7 @@ pub fn other_builds(root: &Path, own: &Path) -> Vec<(String, PathBuf)> {
             ("larp", "Other builds (LarpCity's default data folder)"),
             ("darner", "Darner"),
             ("victory", "VIctory / FoxHound"),
+            ("revictory", "ReVIctory"),
         ] {
             let saves = PathBuf::from(&local)
                 .join(folder)
@@ -196,6 +197,13 @@ pub fn other_builds(root: &Path, own: &Path) -> Vec<(String, PathBuf)> {
             if !same(&saves, own) && summary(&saves).containers > 0 {
                 out.push((label.to_owned(), saves));
             }
+        }
+    }
+    // A VIctory build told where its data lies (`VICTORY_DATA_DIR`, as its launch scripts set it).
+    if let Some(dir) = std::env::var_os("VICTORY_DATA_DIR").filter(|d| !d.is_empty()) {
+        let saves = PathBuf::from(dir).join(TITLE).join("saves");
+        if !same(&saves, own) && !out.iter().any(|(_, s)| same(s, &saves)) && summary(&saves).containers > 0 {
+            out.push(("VIctory (its VICTORY_DATA_DIR)".to_owned(), saves));
         }
     }
     out
