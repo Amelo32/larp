@@ -29,6 +29,91 @@ which shares `shaders`, `dstorage`, `images` but holds no pipeline list, else th
   the L1TEX path (Long Scoreboard) instead of the constant cache. Route: give uniform constant reads
   a real constant buffer view where the bytes allow it.
 
+## Why the shaders wait on memory: measured causes and routes (2026-12-14)
+
+Static profile of the 12 heaviest programs' DXIL (`larp translate --list`, `LARP_EMIT_DUMP`, NVIDIA
+host, wave32, native 16-bit, guarded branches; `dxc -dumpbin`, counted per instruction).
+
+| program | instr. | selects | buffer reads (same address in all lanes) | list / shift / data reads, distinct | max live values |
+|---|---|---|---|---|---|
+| shadow cascades be6ce5d8 | 21,812 | 2,640 | 575 (553) | 134/45, 29/9, 408/93 | 197 |
+| vehicle livery 19acd330 | 14,612 | 2,222 | 317 (186) | 40/16, 38/14, 239/196 | 172 |
+| terrain mesh df4b2c77 | 9,576 | 980 | 306 (287) | 59/39, 25/19, 221/196 | 194 |
+| scattering 915ed81e | 7,743 | 770 | 275 (275) | 68/55, 9/6, 195/150 | 236 |
+| material masks f0c91b4d | 6,001 | 706 | 128 (122) | 42/35, 8/7, 77/50 | 246 |
+| final gather 940c2635 | 5,331 | 597 | 174 (142) | 65/38, 23/7, 76/66 | 116 |
+| scattering c7feccae | 4,813 | 535 | 174 (174) | 57/50, 8/6, 108/98 | 195 |
+
+("Max live values": SSA values live at once in program order, a lower bound on the registers the
+driver needs before spilling; "distinct": reads of the same value number, i.e. the same address
+from the same operands.)
+
+**Three causes, in order of likely weight**
+
+1. **Too few warps to hide the wait (occupancy).** Little's law: the loads a core must keep in
+   flight = latency x issue rate. With an L2 hit ~300 cycles and DRAM ~600+, only many warps (or
+   many independent loads per warp) hide it. On Blackwell (64 Ki registers per SM, at most 48 warps)
+   the warps an SM holds are about 65,536 / (32 x registers per thread): 64 registers -> 32 warps,
+   128 -> 16, 168 -> 12, 200 -> 10, 255 -> 8. The heavy programs keep 100-250 values live, so they
+   run at 8-16 warps of 48: when those all wait, the SM idles (the 40% Long Scoreboard). SSA
+   interference graphs are chordal (Hack and Goos 2006): the registers needed equal the most values
+   live at one point, so lowering that maximum is the lever, not a cleverer allocator.
+2. **Reads repeated and chained.** A table's resource costs a chain: list word (`t252`) -> shift
+   (`t253`) -> data, each waiting on the one before. And the same read is repeated: be6ce5d8 reads
+   one 16-byte row of a table's constants (heap view, fixed offset +48) 92 times in 92 of its 731
+   blocks, 424 of its 571 buffer reads repeat an earlier one. `FIXED` (`emit/bitcode/opt.rs`) merges
+   repeated reads only in programs that store to no buffer: a program that stores may hold a
+   writable view over the graphics heap its constants lie in. be6ce5d8 has 7 stores, so nothing
+   merges.
+3. **Per-pixel work proper** (textures, vertex data): the title's own; only more warps hide it.
+
+The constant cache (`LARP_CONSTANT_CACHE`) aimed at a part of cause 2 and measured slower: the
+lighting computes took 1.7-3.7x their time (card times, consts run against the `SKIP=all` run), fps
+about the same. Its fallback branches and dword selects grew the programs 15-30%, which works
+against cause 1.
+
+**Routes, with what each costs and why it is exact**
+
+- **A. Measure first (one Nsight session):** registers per thread and warps per SM for the 10
+  heaviest programs. Confirms or refutes cause 1 before any building.
+- **B. Scalar reads read once per program.** On GFX10 the console's scalar loads (`s_load`,
+  `s_buffer_load`) go through the scalar data cache, which a program's own vector stores do not
+  update: without `s_dcache_inv` (or a `glc` scalar load) a scalar read after a store may return the
+  old bytes. So giving every scalar read of the same address the first read's value is a result the
+  console itself can give, also in a program that stores. Route: the lowering marks the reads it
+  makes for scalar loads; `FIXED` treats those as fixed when the program has no `s_dcache_inv` and
+  no `glc` scalar load. be6ce5d8 alone would drop about 400 dependent reads. Needs maintainers'
+  agreement that "a value the console may give" meets `docs/agents/shaders.md`.
+- **C. The opt-in passes (`HOIST`, `LICM`, `GUARDED`; `LARP_SHADER_OPT=1023`).** Already written and
+  exact; off by default. Hoisting trades repeated work for longer live ranges (Briggs, Cooper and
+  Torczon 1992 on rematerialization). Measured on the 10 heaviest programs: 1-4% fewer
+  instructions, not one buffer read fewer, the most values live at once equal or up to 7 more. A
+  small lever: they do not reach the repeated reads, which `FIXED`'s store rule keeps (see B).
+- **D. Reverse if-conversion (`LARP_GUARD_BRANCHES`).** 10-15% of the instructions are selects; a
+  guarded write keeps the old value alive across the region. The switch exists; it has not been
+  timed alone.
+- **E. Shorter chains: the shift in the list word.** The raw-view shift (0, 4, 8 or 12 bytes) took
+  2 bits of the list word until it moved to `t253`, because a slot rewritten after its word was
+  built gave the old shift. Rebuilding the words that name a rewritten slot (or never rewriting a
+  slot a live list names) would drop one dependent read per access.
+- **F. Resolve descriptors on the CPU at bind time** (yuzu and Ryujinx "constant buffer tracking":
+  the translator records where a texture handle comes from, the CPU reads it at draw time and binds
+  the real texture). larp builds the lists on the CPU already: for entries a program reads at fixed
+  places, the host can pass the final heap index as a root constant. Removes the list read.
+- **G. Uniform values kept provably uniform** (divergence analysis: Sampaio et al. 2013; Mesa NIR,
+  AMD ACO). NVIDIA keeps values it can prove warp-uniform in uniform registers (UR), off the vector
+  register budget. The console's SGPRs are uniform by definition; the lowering mixes them with lane
+  values in places (`select`s on lane conditions). Uniform constant-buffer results also land in UR:
+  this is the part of the constant cache worth keeping, as reads made once at the top (with B),
+  without fallback branches.
+- **H. Specialisation per draw** (Dolphin's ubershaders plus specialised shaders; yuzu/Ryujinx;
+  partial evaluation, the first Futamura projection). Fold the constant words a draw keeps fixed,
+  compile in the background, draw with the generic program until ready. Exact by construction.
+  Largest gain on the uber-shaders (19acd330: 2,222 selects), largest cost (variants, cache size).
+  Which words to fold: the ones with few distinct values per program in a capture (low entropy).
+- **Order:** A, then C and D (switches that exist, two short sessions each), then B (small, exact,
+  large on programs like be6ce5d8), then E or F, then G, then H.
+
 ## Constant reads (lead for the 40% memory waits)
 
 Loads in the dumped heavy programs, by whether the address is warp-uniform (built from constants,
