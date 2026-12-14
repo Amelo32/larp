@@ -374,6 +374,25 @@ pub(crate) fn cache_skipped_kind(kind: &str) -> bool {
         .any(|w| w == kind)
 }
 
+/// Whether `LARP_CONSTANT_CACHE_SKIP` names the part `part` of the constant cache among its words:
+/// `fixed` (a table's constants at offsets the code fixes), `computed` (at offsets it computes),
+/// `bytes` (buffer views' bytes) or `lists` (the lists' windows). That part is translated as
+/// without the cache in every program.
+pub(crate) fn cache_skipped_part(part: &str) -> bool {
+    static WORDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    WORDS
+        .get_or_init(|| {
+            std::env::var("LARP_CONSTANT_CACHE_SKIP")
+                .unwrap_or_default()
+                .split([',', ' ', ';'])
+                .map(|w| w.trim().to_ascii_lowercase())
+                .filter(|w| matches!(w.as_str(), "fixed" | "computed" | "bytes" | "lists"))
+                .collect()
+        })
+        .iter()
+        .any(|w| w == part)
+}
+
 /// [`constant_cache`] for the program being translated: not for one
 /// `LARP_CONSTANT_CACHE_SKIP` names.
 pub(crate) fn constant_cache_here() -> bool {
