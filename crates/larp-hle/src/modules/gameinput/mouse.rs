@@ -1556,6 +1556,44 @@ fn sync_atomics(s: &LiveStore) {
     STORE_INIT.store(true, Ordering::Release);
 }
 
+/// Whether an already-read switch value (`controls.ini`) is on, under the
+/// shared [`larp_core::switch`] policy: `1`/`on`/`true`/`yes` are on,
+/// `0`/`off`/`false`/`no`/empty are off, and any other value is on with a
+/// warning (never silently off), so a typo fails visibly like every other
+/// `LARP_*` switch. `name` identifies the controls.ini key in the
+/// warning.
+fn switch_on(name: &str, v: &str) -> bool {
+    larp_core::switch::value_on(name, Some(std::ffi::OsStr::new(v)))
+}
+
+/// Whether a switch is on from the environment, trying `darner` only when
+/// `larp` is not set at all (an explicitly set `LARP_*`, even off or
+/// non-text, wins). Each variable is read once and the value already read
+/// decides, through the shared [`larp_core::switch::value_on`], so unknown
+/// words warn and read as on.
+fn env_switch_on(larp: &str, darner: &str) -> bool {
+    let larp_value = std::env::var_os(larp);
+    let darner_value = std::env::var_os(darner);
+    env_switch_on_values(larp, larp_value.as_deref(), darner, darner_value.as_deref())
+}
+
+/// [`env_switch_on`] of values already read: a set `larp` value decides on
+/// its own, and `darner` is consulted only when `larp` is unset.
+fn env_switch_on_values(
+    larp: &str,
+    larp_value: Option<&std::ffi::OsStr>,
+    darner: &str,
+    darner_value: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(value) = larp_value {
+        larp_core::switch::value_on(larp, Some(value))
+    } else if let Some(value) = darner_value {
+        larp_core::switch::value_on(darner, Some(value))
+    } else {
+        false
+    }
+}
+
 fn store() -> &'static Mutex<LiveStore> {
     static STORE: OnceLock<Mutex<LiveStore>> = OnceLock::new();
     STORE.get_or_init(|| {
@@ -1565,12 +1603,8 @@ fn store() -> &'static Mutex<LiveStore> {
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
-        let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
-            .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
-            .is_ok_and(|v| v.trim() == "1");
-        let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
-            .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
-            .is_ok_and(|v| v.trim() == "1");
+        let mut invert_y = env_switch_on("LARP_MOUSE_INVERT_Y", "DARNER_MOUSE_INVERT_Y");
+        let mut wheel_inv = env_switch_on("LARP_WHEEL_SCROLL_INVERT", "DARNER_WHEEL_SCROLL_INVERT");
         let mut auto_center = default_vehicle_auto_center();
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
@@ -1622,10 +1656,10 @@ fn store() -> &'static Mutex<LiveStore> {
             }
         }
         if let Some(v) = custom.get("invert_y") {
-            invert_y = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+            invert_y = switch_on("controls.ini (invert_y)", v);
         }
         if let Some(v) = custom.get("wheel_invert") {
-            wheel_inv = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+            wheel_inv = switch_on("controls.ini (wheel_invert)", v);
         }
         if let Some(v) = custom.get("vehicle_auto_center")
             && let Some(mode) = AutoCenterMode::parse(v)
@@ -1638,11 +1672,10 @@ fn store() -> &'static Mutex<LiveStore> {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
         let profile = load_profile(&mut raw_text, &mut custom);
-        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
-            on_off(v)
-        } else if let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
-            v.trim() == "1"
+            switch_on("controls.ini (keyboard_driving)", v)
+        } else if let Some(value) = std::env::var_os("LARP_KEYBOARD_DRIVING") {
+            larp_core::switch::value_on("LARP_KEYBOARD_DRIVING", Some(&value))
         } else {
             // Preserve the resolved option if the user later changes profile or rebinds a key.
             let on = profile == Profile::Classic;
@@ -1659,8 +1692,8 @@ fn store() -> &'static Mutex<LiveStore> {
         };
         let lmb_melee = custom
             .get("lmb_melee")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
+            .map(|v| switch_on("controls.ini (lmb_melee)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_LMB_MELEE"));
         let ads_sens = custom
             .get("ads_sensitivity")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1677,14 +1710,12 @@ fn store() -> &'static Mutex<LiveStore> {
             .clamp(0.1, 0.95);
         let flight_mouse = custom
             .get("flight_mouse")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+            .map(|v| switch_on("controls.ini (flight_mouse)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_FLIGHT_MOUSE"));
         let wheel_radial_panels = custom
             .get("wheel_radial_panels")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| {
-                std::env::var("LARP_WHEEL_RADIAL_PANELS").is_ok_and(|v| on_off(v.trim()))
-            });
+            .map(|v| switch_on("controls.ini (wheel_radial_panels)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_WHEEL_RADIAL_PANELS"));
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1693,6 +1724,9 @@ fn store() -> &'static Mutex<LiveStore> {
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
         // #4559: on by default; `wheel_phone_back = 0` keeps Ctrl a lean key at the wheel.
+        // Ini words here are `1`/`true`/`on` only, no trimming; the shared
+        // switch reader above is for env vars.
+        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
         let smooth_steering_ms = custom
             .get("smooth_steering")
@@ -5139,6 +5173,73 @@ mod tests {
         assert_eq!(map.get("sensitivity").map(String::as_str), Some("2.5"));
         assert_eq!(map.get("jump").map(String::as_str), Some("E"));
         assert_eq!(map.get("sprint").map(String::as_str), Some("LSHIFT"));
+    }
+
+    #[test]
+    fn switch_values_take_1_on_true_and_yes_as_on() {
+        // The environment and `controls.ini` readers for invert_y,
+        // wheel_invert and keyboard_driving all take these words, through
+        // the shared `larp_core::switch` parser.
+        for word in ["1", "on", "ON", "true", "True", "yes", "YES", " on ", "1 "] {
+            assert!(switch_on("LARP_TEST", word), "{word:?} should be on");
+        }
+        for word in ["0", "off", "OFF", "false", "no", "", " off "] {
+            assert!(!switch_on("LARP_TEST", word), "{word:?} should be off");
+        }
+        // The shared contract: an unknown word is on (with a warning), not
+        // silently off, so a typo such as `LARP_KEYBOARD_DRIVING=maybe`
+        // fails visibly here exactly as it does for other switches.
+        for word in ["2", "garbage", "maybe"] {
+            assert!(
+                switch_on("LARP_TEST", word),
+                "{word:?} (unknown) should read as on under the shared switch policy"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_larp_value_wins_over_darner_while_unset_larp_falls_back() {
+        use std::ffi::OsStr;
+        // The selection contract `env_switch_on` applies: an explicitly set
+        // `LARP_*` -- even empty, off, or not text at all -- wins over
+        // `DARNER_*`; only an unset `LARP_*` falls back to it.
+        for larp_value in ["", "0", "off"] {
+            assert!(
+                !env_switch_on_values(
+                    "LARP_X",
+                    Some(OsStr::new(larp_value)),
+                    "DARNER_X",
+                    Some(OsStr::new("1"))
+                ),
+                "set LARP_X={larp_value:?} must win over DARNER_X=1"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                !env_switch_on_values(
+                    "LARP_X",
+                    Some(OsStr::from_bytes(&[0xFF])),
+                    "DARNER_X",
+                    Some(OsStr::new("1"))
+                ),
+                "non-text LARP_X must win over DARNER_X=1"
+            );
+        }
+        assert!(env_switch_on_values(
+            "LARP_X",
+            None,
+            "DARNER_X",
+            Some(OsStr::new("1"))
+        ));
+        assert!(!env_switch_on_values(
+            "LARP_X",
+            None,
+            "DARNER_X",
+            Some(OsStr::new("0"))
+        ));
+        assert!(!env_switch_on_values("LARP_X", None, "DARNER_X", None));
     }
 
     /// A controls.ini in UTF-16 (PowerShell 5's `>` and `Out-File`, Notepad's
