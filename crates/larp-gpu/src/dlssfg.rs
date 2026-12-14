@@ -3129,6 +3129,16 @@ fn takes_hudless(
         && ready()
 }
 
+/// DittoSR may use the HUD-less image only when the matching interface can be restored.
+#[inline]
+fn fsr_hudless_input<'a, T>(
+    ditto: bool,
+    hudless: Option<&'a T>,
+    bare: Option<&'a T>,
+) -> Option<&'a T> {
+    if ditto { bare } else { hudless }
+}
+
 /// What keeps the frames of a generation given the picture without the
 /// interface (`bare`) off the screen: the generation's own failure, or else
 /// the failure of the pass that puts the interface back over them
@@ -3202,6 +3212,17 @@ fn takes_hudless_only_when_it_matches_the_picture_and_the_interface_pass_can_run
         assert!(!takes_hudless(&other, &kept, ask));
     }
     assert!(!asked.get(), "a picture that does not match must not compile the interface pass");
+}
+
+#[cfg(test)]
+#[test]
+fn ditto_fsr_only_receives_hudless_when_the_interface_pass_can_restore_it() {
+    let hudless = 1u8;
+    let bare = 2u8;
+
+    assert_eq!(fsr_hudless_input(true, Some(&hudless), None), None);
+    assert_eq!(fsr_hudless_input(true, Some(&hudless), Some(&bare)), Some(&bare));
+    assert_eq!(fsr_hudless_input(false, Some(&hudless), None), Some(&hudless));
 }
 
 /// The title presents `shown` (a title texture's host copy of `size`)
@@ -3539,7 +3560,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: fsr_hudless_input(ditto, hudless.as_ref(), bare),
                         };
                         failure = bare_failure(context.generate(list, &frame), bare, |bare| {
                             crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated[..1], size, format)
