@@ -298,16 +298,21 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// `LARP_NATIVE_F16` (off unless asked for; [`larp_core::switch::on`]): a 32-bit result
+/// `LARP_NATIVE_F16` (on NVIDIA hosts unless `0`/`off`, elsewhere off unless asked for;
+/// [`larp_core::switch::asked`]): a 32-bit result
 /// narrowed to the console's 16-bit float is narrowed by the host's own `fptrunc` in native
 /// 16-bit types, a NaN given the console's quieted payload with a select, in place of the
 /// integer form of `lower::Lower::f16_bits_rne`. The same bits for every f32 on an RTX 5080
 /// (`larp-gpu` `f16_hardware_test`: all 2^32 inputs; NaNs alone differ there, which the select
-/// puts right). A test switch while it is measured: made the default where it measures faster
-/// on NVIDIA and AMD alike, removed otherwise. Part of the translation (`SWITCHES`).
+/// puts right). The host's conversion must round to nearest even as the console's does: WARP
+/// truncates instead (`buffer_tests` `f16_narrowing_to_nearest_even_matches_its_model_on_the_gpu`),
+/// so the default is on for NVIDIA hosts alone ([`host_nvidia`]), where full game sessions ran
+/// with it; `LARP_NATIVE_F16=0` gives back the integer form. Part of the translation
+/// (`SWITCHES`).
 pub fn native_f16() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_NATIVE_F16"))
+    // (The asking is read once; the host's vendor is known by the first translation.)
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| larp_core::switch::asked("LARP_NATIVE_F16")).unwrap_or_else(host_nvidia)
 }
 
 /// `LARP_CONSTANT_CACHE` (off unless asked for; [`larp_core::switch::on`]): a table's
@@ -387,15 +392,16 @@ pub fn list_windows() -> bool {
     constant_cache() && !constants_only()
 }
 
-/// `LARP_GUARD_BRANCHES` (off unless asked for; [`larp_core::switch::on`]): a run of vector
+/// `LARP_GUARD_BRANCHES` (on unless `0`/`off`; [`larp_core::switch::asked`]): a run of vector
 /// instructions under one lane guard is one branch, with a join of each VGPR it writes,
 /// instead of a `select` for each write (`lower::Lower::guarded_run`): the same bits in every
 /// lane, and a wave with none of its lanes in the guard skips the run (reverse
-/// if-conversion). A test switch while it is measured: made the default where it measures
-/// faster, removed otherwise. Part of the translation (`SWITCHES`).
+/// if-conversion). On by default since full game sessions ran with it on the reference RTX
+/// 5080; `LARP_GUARD_BRANCHES=0` gives back a select per write. Part of the translation
+/// (`SWITCHES`).
 pub fn guard_branches() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_GUARD_BRANCHES"))
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_GUARD_BRANCHES").unwrap_or(true))
 }
 
 /// Whether mesh primitive exports strip edge flags from their vertex indices.
