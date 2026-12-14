@@ -335,6 +335,11 @@ fn constants_only() -> bool {
 /// test switch while a hang under the constant cache is narrowed down; removed with it. Part of
 /// the translation (`SWITCHES`).
 fn cache_skipped(hash: u64) -> bool {
+    // `all`: every program, so only the host's part of the constant cache runs.
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var("LARP_CONSTANT_CACHE_SKIP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"))) {
+        return true;
+    }
     static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     SKIP.get_or_init(|| {
         std::env::var("LARP_CONSTANT_CACHE_SKIP")
