@@ -20,6 +20,8 @@ concurrency:
 jobs:
   package:
     name: Build and pack (Windows, NVIDIA)
+    # The signing key lives in the "release" environment: a run that uses it waits for the owner's approval.
+    environment: release
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always

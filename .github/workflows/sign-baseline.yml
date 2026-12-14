@@ -21,6 +21,8 @@ jobs:
   sign:
     name: Sign docs/tuning/baseline.ini
     if: github.repository == 'Amelo32/larp'
+    # The signing key lives in the "release" environment: a run that uses it waits for the owner's approval.
+    environment: release
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
