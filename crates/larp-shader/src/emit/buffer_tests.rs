@@ -1176,6 +1176,52 @@ pub(super) mod gpu {
         }
     }
 
+    #[test]
+    fn packed_fma_chain_rounds_at_each_instruction() {
+        // v5 = a*b, v6 = c*d + v5 (fused), v7 = v6.lo + v6.hi, v0 = v7 + a.lo.
+        // Each operation rounds separately. A change of MODE affects the
+        // consumer, while its source already has the producer's rounding.
+        let cases = [
+            // -2^-14 * 2^-10 gives the smallest negative subnormal in v5.
+            // Adding -2^-14 in the last step is exact in f32.
+            ([0x0000_8400, 0x0000_1400, 0x0000_3e00, 0x0000_3c01], [0x3e01, 0x3e00, 0x3e00, 0x3e01]),
+            ([0x8001_0000, 0x3c00_0000, 0x3e00_0000, 0x3c01_0000], [0x3e01; 4]),
+            ([0x3c00_0000, 0x3c00_0000, 0x2014_0000, 0x2bd9_0000], [0x3c01, 0x3c00, 0x3c00, 0x3c01]),
+            ([0x8000_8000, 0x3c00_3c00, 0x8000_8000, 0x3c00_3c00], [0x8000; 4]),
+            ([0x7bff_0000, 0x4000_0000, 0xfbff_0000, 0x4000_0000], [0x7c00, 0xfbff, 0x7c00, 0xfbff]),
+            ([0x7bff_0000, 0x3c00_0000, 0x4c00_0000, 0x3c00_0000], [0x7c00, 0x7bff, 0x7bff, 0x7c00]),
+            ([0x7c00_0000, 0, 0, 0], [0x7e00; 4]),
+            ([0x3c00_0001, 0x3c00_3c00, 0x0000_1000, 0x0000_3c00], [0x3c00; 4]),
+            ([0x0400_0001, 0x3c00_3c00, 0x8001_8001, 0x0001_0001], [0x0402, 0x0400, 0x0400, 0x0402]),
+        ];
+        let inputs = cases.map(|(input, _)| input);
+        let mut sum = vop3(0x132, 7, vgpr(6), vgpr(6), 0);
+        sum[0] |= 1 << 12; // op_sel for src1
+        let mode = |m: u32| 0xbfa4_0000 | (m << 2);
+        for (column, (first, second)) in [(0, 0), (3, 3), (0, 3), (3, 0)].into_iter().enumerate() {
+            let body = [
+                vop1(1, 0, vgpr(4)), // preserve the upper half of d
+                mode(first), 0xcc10_0005, 0x1802_0501, // v_pk_mul_f16 v5, v1, v2
+                mode(second), 0xcc0e_4006, 0x1c16_0903, // v_pk_fma_f16 v6, v3, v4, v5
+                mode(first), sum[0], sum[1],
+                mode(second), (0x32 << 25) | (1 << 9) | u32::from(vgpr(7)),
+            ];
+            for wave64 in [false, true] {
+                let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                run_cases(&shader, &inputs, |backend, input, got| {
+                    let (_, answers) = cases.iter().find(|(row, _)| *row == input).unwrap();
+                    let want = answers[column];
+                    let lo = got & 0xffff;
+                    assert_eq!(got >> 16, input[3] >> 16);
+                    assert!(
+                        lo == want || (want == 0x7e00 && lo & 0x7fff > 0x7c00),
+                        "{backend} wave64={wave64} modes={first}/{second} {input:08x?} got {lo:04x}, expected {want:04x}"
+                    );
+                });
+            }
+        }
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.
