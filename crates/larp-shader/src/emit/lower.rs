@@ -14922,7 +14922,7 @@ impl<'a> Lower<'a> {
         // clamped to the null slot like every other list word, see `listed`.)
         let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
         let cbv = match super::shader::cbv_window_slot() {
-            Some(windows) if !per_lane && super::constant_cache() => Some(self.constants_cbv(entry, in_heap, windows)),
+            Some(windows) if !per_lane && super::constant_cache_here() => Some(self.constants_cbv(entry, in_heap, windows)),
             _ => None,
         };
         let placed = Placed { h, at, cbv };
@@ -15093,7 +15093,7 @@ impl<'a> Lower<'a> {
     /// each lane picks, bytes past the window's first half).
     fn bytes_cbv(&mut self, src: &Source, at: u32, count: u32) -> Result<Option<(V, Vec<V>)>, Why> {
         use super::shader::CBV_WINDOW_ROWS;
-        let Some(windows) = super::shader::cbv_window_slot().filter(|_| super::constant_cache()) else {
+        let Some(windows) = super::shader::cbv_window_slot().filter(|_| super::constant_cache_here()) else {
             return Ok(None);
         };
         let Source::Loaded { load, first } = *src else {
@@ -16025,7 +16025,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                if uniform && super::list_windows() {
+                if uniform && super::list_windows_here() {
                     use super::shader::{CBV_WINDOW_ROWS, LIST_WINDOWS};
                     let shift = self.s.m.i32((CBV_WINDOW_ROWS * 16).trailing_zeros());
                     let window = self.s.m.bin(c, Bin::LShr, byte, shift);

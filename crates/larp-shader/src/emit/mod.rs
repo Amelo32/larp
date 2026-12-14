@@ -330,6 +330,33 @@ fn constants_only() -> bool {
         .is_some()
 }
 
+/// `LARP_CONSTANT_CACHE_SKIP=<hash>,<hash>,...` (program hashes in hex, as the logs print
+/// them): programs translated without the constant cache, as if it were off for them alone. A
+/// test switch while a hang under the constant cache is narrowed down; removed with it. Part of
+/// the translation (`SWITCHES`).
+fn cache_skipped(hash: u64) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    SKIP.get_or_init(|| {
+        std::env::var("LARP_CONSTANT_CACHE_SKIP")
+            .unwrap_or_default()
+            .split([',', ' ', ';'])
+            .filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok())
+            .collect()
+    })
+    .contains(&hash)
+}
+
+/// [`constant_cache`] for the program being translated: not for one
+/// `LARP_CONSTANT_CACHE_SKIP` names.
+pub(crate) fn constant_cache_here() -> bool {
+    constant_cache() && !cache_skipped(by_hash::current_hash())
+}
+
+/// [`list_windows`] for the program being translated (see [`constant_cache_here`]).
+pub(crate) fn list_windows_here() -> bool {
+    list_windows() && !cache_skipped(by_hash::current_hash())
+}
+
 /// Under [`constant_cache`], whether a list's words are read through the list windows
 /// (`shader::LIST_WINDOW_REGISTER`): not with `LARP_CONSTANT_CACHE=consts`. The host makes the
 /// windows and their root range under the same answer.
