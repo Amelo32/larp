@@ -70,6 +70,18 @@ Built (`LARP_CONSTANT_CACHE`, off unless set; part of `SWITCHES`):
   34fb51b8 99/1 -> 70/42; tree 659fe9ca 24/2 -> 15/17; mesh 0a2ea81c 94/3 -> 85/28. DXIL grows
   3-10% (the fallback branches). Still raw: the table lists (`t252`, about 60 per mesh program),
   offsets the code computes, per-lane views.
+- First game run (build 0b406839, all switches): about 23 minutes on the loading screen
+  translating (at most 16 draws a frame), then a GPU hang (TDR, device removed) as the world
+  began to draw. No DRED in that run; VRS saw only rate 0x0 with combiners [0, 0]. Not yet
+  known whether the constant cache causes it. The installed replacement shaders were older than
+  the build's (190 files differed); now installed from the build.
+- Added after the upstream merge: the table lists (`t252`) through 128 windows of the scratch
+  chunk in the lists' descriptor table (`b256..b383` space1), and constants at computed offsets
+  through the heap view's windows. Loads (raw / constant buffer): mesh df4b2c77 217/185 (no
+  `t252` raw load left); mesh a6a6702e 175/161; water 915ed81e 44/279; lighting 940c2635 72/119,
+  f0c91b4d 66/118, 34fb51b8 17/102. DXIL grows 15-30% (dword selects, fallback branches).
+  Validation unchanged. The `larp-shader` GPU tests build their own root signature without the
+  windows and fail with the switch on; they pass with it off.
 
 ## Variable-rate shading
 
