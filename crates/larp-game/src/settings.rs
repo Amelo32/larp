@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// NVIDIA Reflex 2 Frame Warp (`larp_gpu::framewarp`): off or on.
+    FrameWarp,
     /// AMD Radeon Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
     AntiLag2,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
@@ -126,6 +128,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale | Target::DrawScale => Some("100%"),
             Target::Reflex => Some("on"),
+            Target::FrameWarp => Some("off"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -148,6 +151,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
@@ -765,6 +769,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_REFLEX"),
     },
     Setting {
+        key: "frame_warp",
+        page: Page::Picture,
+        label: "Reflex 2 Frame Warp",
+        about: "Experimental. NVIDIA Reflex 2 Frame Warp turns the finished picture to your newest stick aim just before it is shown, with the HUD left as it was, so aiming feels quicker. Needs nvngx_latewarp.dll in the dlss or streamline folder beside larp.exe (not included); without it nothing changes. Stands down while frame generation makes frames. Off by default.",
+        target: Target::FrameWarp,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "antilag2",
         page: Page::Picture,
         label: "AMD Anti-Lag 2",
@@ -1196,6 +1210,23 @@ mod renamed_tests {
             assert_eq!(s.title_only_choice(4.0), None, "{key}");
             assert_eq!(s.title_only_choice(5.0), None, "{key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_warp_tests {
+    use super::{SETTINGS, Target};
+
+    /// Reflex 2 Frame Warp is the layer's own off/on option, off unless set:
+    /// left at default, the present path stays as it was.
+    #[test]
+    fn frame_warp_is_an_off_on_option_off_by_default() {
+        let s = SETTINGS.iter().find(|s| s.key == "frame_warp").expect("frame_warp");
+        assert_eq!(s.target, Target::FrameWarp);
+        assert!(!s.target.in_block());
+        assert_eq!(s.target.layer_default(), Some("off"));
+        let choices: Vec<(&str, f64)> = s.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, [("off", 0.0), ("on", 1.0)]);
     }
 }
 

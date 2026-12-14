@@ -494,6 +494,8 @@
         "setting.frame_generation.label": "Generazione di frame",
         "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 6x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler.",
         "setting.frame_generator.label": "Generatore di frame",
+        "setting.frame_warp.about": "Experimental. NVIDIA Reflex 2 Frame Warp turns the finished picture to your newest stick aim just before it is shown, with the HUD left as it was, so aiming feels quicker. Needs nvngx_latewarp.dll in the dlss or streamline folder beside larp.exe (not included); without it nothing changes. Stands down while frame generation makes frames. Off by default. Cost: about 0.1 to 0.3 ms of GPU time a frame while on. AI-written description: costs are estimates.",
+        "setting.frame_warp.label": "Reflex 2 Frame Warp",
         "setting.frame_rate.about": "Frame al secondo a cui punta il gioco: l'intervallo tra i frame che richiede e il passo minimo del suo orologio di gioco.",
         "setting.frame_rate.label": "Limite di frame rate",
         "setting.fur_display_quality.about": "Qualità del pelo.",

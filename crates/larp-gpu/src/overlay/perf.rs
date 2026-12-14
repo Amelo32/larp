@@ -710,6 +710,12 @@ mod sampler {
                     ));
                 }
             }
+            // Frame Warp (`crate::framewarp`), while it is on.
+            if let Some(fw) = crate::framewarp::overlay_stats() {
+                for (label, value, tone) in framewarp_rows(fw) {
+                    rows.push(line(label, value, tone));
+                }
+            }
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
@@ -725,6 +731,27 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+
+    /// Frame Warp's rows, one to three, each within [`COLUMNS`]: whether the
+    /// runtime is there and calibrated, then how old the input it warps to
+    /// is, and what the warp costs on the card and turns.
+    fn framewarp_rows(fw: crate::framewarp::OverlayStats) -> Vec<(&'static str, String, Tone)> {
+        if fw.missing_dll {
+            return vec![("frame warp", "no latewarp DLL".into(), Tone::Fixed)];
+        }
+        if !fw.trusted {
+            return vec![("frame warp", "calibrating".into(), Tone::Dim)];
+        }
+        if fw.backend == 0 && fw.warped_frames == 0 {
+            return vec![("frame warp", "Reflex 2 ready".into(), Tone::Dim)];
+        }
+        let gpu_ms = fw.gpu_us as f64 / 1000.0;
+        vec![
+            ("frame warp", "Reflex 2".into(), Tone::Rgb(GENERATED)),
+            ("input age", format!("{:.1} ms", fw.age_ms), Tone::Value),
+            ("warp gpu", format!("{gpu_ms:.2} ms  {:.1} deg", fw.warp_deg), Tone::Value),
+        ]
     }
 
     #[cfg(test)]

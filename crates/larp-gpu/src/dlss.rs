@@ -1106,12 +1106,19 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`).
+    // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`),
+    // and the folder of a player-supplied `nvngx_latewarp.dll` (`crate::framewarp`) when it
+    // is another one.
     let model = model_folder();
-    // Kept for the run: NGX may look in the folder after init returns.
-    let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
-    );
+    let mut search: Vec<String> = model.iter().cloned().collect();
+    if let Some(latewarp) = crate::framewarp::latewarp_search_dir()
+        && !search.iter().any(|d| d.eq_ignore_ascii_case(&latewarp))
+    {
+        search.push(latewarp);
+    }
+    // Kept for the run: NGX may look in these folders after init returns.
+    let paths: &'static [*const u16] =
+        Box::leak(search.iter().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).collect());
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },

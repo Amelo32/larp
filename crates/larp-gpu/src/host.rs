@@ -12786,6 +12786,14 @@ impl Host {
         }
     }
 
+    /// The graphics queue's timestamp ticks a second, for GPU timing of the
+    /// layer's own passes (`crate::framewarp`); `None` if the query fails or
+    /// gives zero.
+    pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: a plain query of our queue.
+        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency().ok() }.filter(|&f| f > 0)
+    }
+
     /// Records a PIX `SetMarker` onto the host command queue for `kind`.
     pub(crate) fn queue_pix_set_marker(&self, kind: u32, name: &str) {
         let queue = crate::queues::for_kind(kind);
@@ -21510,6 +21518,7 @@ impl Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::framewarp::before_resize();
             crate::slfg::resizing();
             // Also retire windows whose destruction we did not observe.
             window_destroyed(p.hwnd.0);
@@ -21534,6 +21543,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::framewarp::before_resize();
             crate::slfg::resizing();
             if let Some(proxy) = p.fsr_proxy.as_mut() {
                 proxy.disable(p.swap_chain.as_raw());
@@ -21644,7 +21654,33 @@ impl Host {
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                // Frame Warp (`crate::framewarp`): the scene, warped to the newest
+                // input, is what is copied; the planes and the layer's panel are
+                // drawn over it below, unwarped. Not while frame generation makes
+                // frames: NVIDIA's Frame Warp and DLSS frame generation exclude
+                // each other.
+                let warped = if crate::framewarp::active() && !crate::dlssfg::generating() {
+                    crate::dlssfg::take_for_framewarp().and_then(|inputs| {
+                        let warped = crate::framewarp::record_warp(
+                            self,
+                            list,
+                            texture,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            [width, height],
+                            format,
+                            &inputs,
+                            false,
+                        );
+                        copy.hold(Box::new(inputs.depth));
+                        warped
+                    })
+                } else {
+                    None
+                };
+                list.CopyResource(&back, warped.as_ref().unwrap_or(texture));
+                if let Some(warped) = warped {
+                    copy.hold(Box::new(warped));
+                }
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
