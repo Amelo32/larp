@@ -13774,9 +13774,11 @@ impl<'a> Lower<'a> {
             let xs = match windowed {
                 // In the heap view, through its window (`Self::bytes_cbv`);
                 // else through the raw view, on a branch every lane takes alike.
-                Some((ok, xs)) => {
-                    self.unless_cbv(ok, xs, |l| l.raw_buffer_load_dwords(h, addr, shift, root_bias, count))
-                }
+                Some((ok, view, row)) => self.unless_cbv(
+                    ok,
+                    |l| l.window_dwords(view, row, *offset as u32, count),
+                    |l| l.raw_buffer_load_dwords(h, addr, shift, root_bias, count),
+                ),
                 None => self.raw_buffer_load_dwords(h, addr, shift, root_bias, count),
             };
             for (k, x) in xs.into_iter().enumerate() {
@@ -13812,8 +13814,11 @@ impl<'a> Lower<'a> {
                     // lane: through the window that holds each dword.)
                     let xs = match cbv.filter(|_| !super::cache_skipped_part("computed")) {
                         Some(cbv) => {
-                            let xs = self.constants_dwords_cbv(cbv, addr, count);
-                            self.unless_cbv(cbv.ok, xs, |l| l.constants_dwords(h, at, addr, count))
+                            self.unless_cbv(
+                                cbv.ok,
+                                |l| l.constants_dwords_cbv(cbv, addr, count),
+                                |l| l.constants_dwords(h, at, addr, count),
+                            )
                         }
                         None => self.constants_dwords(h, at, addr, count),
                     };
@@ -15018,28 +15023,63 @@ impl<'a> Lower<'a> {
         Cbv { h, row, low, in_heap, other, windows, ok }
     }
 
-    /// `cbv`, values read through a constant buffer view in the current block,
-    /// where `ok` holds; else what `raw` reads through the raw view, on a branch
-    /// every lane takes alike (`ok` is the same in every lane). Each value is
-    /// an `i32`.
-    fn unless_cbv(&mut self, ok: V, cbv: Vec<V>, raw: impl FnOnce(&mut Self) -> Vec<V>) -> Vec<V> {
+    /// What `cbv` reads through a constant buffer view where `ok` holds, else
+    /// what `raw` reads through the raw view: each on its own side of a branch
+    /// every lane takes alike (`ok` is the same in every lane), so a constant
+    /// buffer view is read only where its bytes are the ones asked for. Each
+    /// value is an `i32`.
+    ///
+    /// (A read through the view whose value went unused still ran on the card,
+    /// in every draw, also over bytes the card writes; the GPU hung in the
+    /// first world frames with it, whichever values were used.)
+    fn unless_cbv(
+        &mut self,
+        ok: V,
+        cbv: impl FnOnce(&mut Self) -> Vec<V>,
+        raw: impl FnOnce(&mut Self) -> Vec<V>,
+    ) -> Vec<V> {
         let head = self.cur;
-        let (raw_block, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(head, Term::CondBr(ok, join, raw_block));
+        let (cbv_block, raw_block, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(ok, cbv_block, raw_block));
+        self.cur = cbv_block;
+        let xs = cbv(self);
+        let cbv_end = self.cur;
+        self.s.m.terminate(cbv_end, Term::Br(join));
         self.cur = raw_block;
         let ys = raw(self);
         let raw_end = self.cur;
         self.s.m.terminate(raw_end, Term::Br(join));
         self.cur = join;
         let i32t = self.s.t.i32;
-        cbv.into_iter()
+        xs.into_iter()
             .zip(ys)
             .map(|(x, y)| {
                 let phi = self.s.m.phi(join, i32t);
-                self.s.m.set_phi(phi, vec![(x, head), (y, raw_end)]);
+                self.s.m.set_phi(phi, vec![(x, cbv_end), (y, raw_end)]);
                 phi
             })
             .collect()
+    }
+
+    /// The `count` dwords from byte `at` (fixed in the code, `at + 4 * count`
+    /// at most a window's first half) of the constant buffer view `h` from its
+    /// row `first`, in the current block.
+    fn window_dwords(&mut self, h: V, first: V, at: u32, count: u32) -> Vec<V> {
+        let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut xs = Vec::with_capacity(count as usize);
+        for k in 0..count {
+            let byte = at + 4 * k;
+            let row = match rows.get(&(byte >> 4)) {
+                Some(&r) => r,
+                None => {
+                    let r = self.constants_row_cbv(Some((h, first)), byte >> 4).expect("a row in the window");
+                    rows.insert(byte >> 4, r);
+                    r
+                }
+            };
+            xs.push(self.s.m.extract(self.cur, row, (byte >> 2) & 3));
+        }
+        xs
     }
 
     /// The `count` dwords from byte `base` (fixed in the code) of a table's
@@ -15061,23 +15101,7 @@ impl<'a> Lower<'a> {
         let Some(cbv) = cbv.filter(|_| windowed && !super::cache_skipped_part("fixed")) else {
             return raw(self);
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
-        let mut xs = Vec::with_capacity(count as usize);
-        for k in 0..count {
-            let byte = base + 4 * k;
-            let row = match rows.get(&(byte >> 4)) {
-                Some(&r) => r,
-                None => {
-                    let r = self
-                        .constants_row_cbv(Some((cbv.h, cbv.row)), byte >> 4)
-                        .expect("a row in the window");
-                    rows.insert(byte >> 4, r);
-                    r
-                }
-            };
-            xs.push(self.s.m.extract(self.cur, row, (byte >> 2) & 3));
-        }
-        self.unless_cbv(cbv.ok, xs, raw)
+        self.unless_cbv(cbv.ok, |l| l.window_dwords(cbv.h, cbv.row, base, count), raw)
     }
 
     /// The `count` dwords from byte `a` (computed by the code, the same in
@@ -15126,14 +15150,15 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
-    /// Under `LARP_CONSTANT_CACHE`, the `count` dwords from byte `at` (fixed
-    /// in the code) of the buffer view a table's entry `src` names, read
-    /// through the heap view's window ([`super::shader::cbv_window_slot`]),
-    /// in the current block, and whether the entry's bytes are in the heap
-    /// view at all ([`super::shader::BYTES_IN_HEAP`]): only then are the
-    /// dwords its bytes. None where the window cannot show them (an entry
-    /// each lane picks, bytes past the window's first half).
-    fn bytes_cbv(&mut self, src: &Source, at: u32, count: u32) -> Result<Option<(V, Vec<V>)>, Why> {
+    /// Under `LARP_CONSTANT_CACHE`, for the `count` dwords from byte `at`
+    /// (fixed in the code) of the buffer view a table's entry `src` names:
+    /// whether the window of the heap view ([`super::shader::cbv_window_slot`])
+    /// shows the entry's bytes (they are in the heap view,
+    /// [`super::shader::BYTES_IN_HEAP`], and not the card's), that window and
+    /// the row in it at which the bytes begin, made in the current block (read
+    /// them with [`Self::window_dwords`]). None where the window cannot show
+    /// them (an entry each lane picks, bytes past the window's first half).
+    fn bytes_cbv(&mut self, src: &Source, at: u32, count: u32) -> Result<Option<(V, V, V)>, Why> {
         use super::shader::CBV_WINDOW_ROWS;
         let Some(windows) =
             super::shader::cbv_window_slot().filter(|_| self.cache_here() && !super::cache_skipped_part("bytes"))
@@ -15154,22 +15179,8 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
         let Cbv { h, row: base, ok, .. } = self.constants_cbv(entry, in_heap, windows);
-        let mut rows: HashMap<u32, V> = HashMap::new();
-        let mut xs = Vec::with_capacity(count as usize);
-        for k in 0..count {
-            let byte = at + 4 * k;
-            let row = match rows.get(&(byte >> 4)) {
-                Some(&r) => r,
-                None => {
-                    let r = self.constants_row_cbv(Some((h, base)), byte >> 4).ok_or("a window row")?;
-                    rows.insert(byte >> 4, r);
-                    r
-                }
-            };
-            xs.push(self.s.m.extract(c, row, (byte >> 2) & 3));
-        }
         // (A buffer view's word names no twin: outside the heap view `ok` is false.)
-        Ok(Some((ok, xs)))
+        Ok(Some((ok, h, base)))
     }
 
     /// Row `row` of a table's constants read through their constant buffer
