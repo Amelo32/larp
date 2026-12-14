@@ -467,6 +467,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Sombras do sol em tela",
         "setting.directional_shadow_quality.about": "Qualidade das sombras do sol.",
         "setting.directional_shadow_quality.label": "Qualidade de sombra do sol",
+        "setting.draw_scale.about": "Ajusta em conjunto a distância de detalhes de objetos e grama. Abaixo de 100%, objetos pequenos são descartados de forma mais agressiva; acima de 100%, os detalhes de objetos e grama permanecem visíveis a distâncias maiores. Configurações explícitas individuais têm prioridade. Em 100%, os valores originais do jogo não mudam.",
+        "setting.draw_scale.label": "Escala da distância de renderização",
         "setting.exposure.about": "Deslocamento de brilho em tempo real em EV para a imagem final (-2,0 a +2,0 EV). Funciona imediatamente sem reiniciar.",
         "setting.exposure.label": "Exposição (EV)",
         "setting.fg_object_separation.about": "Experimental: a distância em profundidade que duas superfícies precisam ter para que a geração de quadros DLSS (via Streamline) as trate como objetos separados. O 40 do próprio Streamline equivale a cerca de 6 m neste jogo, então um carro e a rua embaixo contam como um só objeto, o que pode borrar o espaço entre as rodas e o chão nos quadros gerados. Valores menores separam superfícies mais próximas. Só a entrada da geração de quadros muda, não a imagem escalada.",

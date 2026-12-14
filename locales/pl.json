@@ -467,6 +467,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Cienie słońca (ekranowe)",
         "setting.directional_shadow_quality.about": "Jakość cieni słońca.",
         "setting.directional_shadow_quality.label": "Cienie słońca",
+        "setting.draw_scale.about": "Wspólnie skaluje zasięg szczegółów obiektów i trawy. Poniżej 100% małe obiekty są odrzucane agresywniej; powyżej 100% szczegóły obiektów i trawy pozostają widoczne z większej odległości. Jawne ustawienia poszczególnych parametrów mają pierwszeństwo. Przy 100% oryginalne wartości gry pozostają bez zmian.",
+        "setting.draw_scale.label": "Skala zasięgu rysowania",
         "setting.exposure.about": "Korekta jasności gotowego obrazu w EV na żywo (od -2,0 do +2,0 EV). Działa od razu, bez restartu.",
         "setting.exposure.label": "Ekspozycja (EV)",
         "setting.fg_object_separation.about": "Eksperymentalne: jak daleko w głębi muszą być od siebie dwie powierzchnie, by generowanie klatek DLSS (przez Streamline) traktowało je jako osobne obiekty. Domyślne 40 Streamline to w tej grze około 6 m, więc auto i droga pod nim liczą się jako jeden obiekt, co może rozmazywać przestrzeń między kołami a ziemią na generowanych klatkach. Niższe wartości rozdzielają bliższe powierzchnie. Zmienia się tylko wejście generowania klatek, nie przeskalowany obraz.",

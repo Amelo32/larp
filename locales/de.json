@@ -471,6 +471,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Sonnen-SS-Schatten",
         "setting.directional_shadow_quality.about": "Qualität der Sonnenschatten.",
         "setting.directional_shadow_quality.label": "Sonnenschatten",
+        "setting.draw_scale.about": "Skaliert die Detailentfernung von Objekten und Gras gemeinsam. Unter 100 % werden kleine Objekte aggressiver ausgeblendet; über 100 % bleiben Objekt- und Grasdetails aus größerer Entfernung sichtbar. Explizite Einzelwerte haben Vorrang. Bei 100 % bleiben die ursprünglichen Spielwerte unverändert.",
+        "setting.draw_scale.label": "Sichtweitenskalierung",
         "setting.exposure.about": "Live-Helligkeitskorrektur in EV für das fertige Bild (-2,0 bis +2,0 EV). Wirkt sofort.",
         "setting.exposure.label": "Belichtung (EV)",
         "setting.fg_object_separation.about": "Experimentell: Wie weit zwei Oberflächen in der Tiefe auseinanderliegen müssen, damit die DLSS-Frame-Generierung (über Streamline) sie als getrennte Objekte behandelt. Streamlines eigene 40 entsprechen in diesem Spiel etwa 6 m, daher gelten ein Auto und die Straße darunter als ein Objekt, was in generierten Bildern den Spalt zwischen Rädern und Boden verschmieren kann. Kleinere Werte trennen nähere Oberflächen. Nur die Eingabe der Frame-Generierung ändert sich, nicht das hochskalierte Bild.",

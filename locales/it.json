@@ -468,6 +468,8 @@
         "setting.directional_screen_space_shadow_quality.label": "Ombre screen-space del sole",
         "setting.directional_shadow_quality.about": "Qualità delle ombre del sole.",
         "setting.directional_shadow_quality.label": "Qualità delle ombre del sole",
+        "setting.draw_scale.about": "Regola insieme la distanza dei dettagli di oggetti ed erba. Sotto il 100%, gli oggetti piccoli vengono esclusi più aggressivamente; sopra il 100%, i dettagli di oggetti ed erba restano visibili da più lontano. Le impostazioni esplicite dei singoli parametri hanno la precedenza. Al 100%, i valori originali del gioco restano invariati.",
+        "setting.draw_scale.label": "Scala della distanza di rendering",
         "setting.exposure.about": "Compensazione della luminosità in tempo reale, espressa in EV, per l'immagine finale (da -2,0 a +2,0 EV). La modifica viene applicata immediatamente, senza bisogno di riavviare.",
         "setting.exposure.label": "Esposizione (EV)",
         "setting.fg_object_separation.about": "Sperimentale: quanto devono distare in profondità due superfici perché la generazione di frame DLSS (tramite Streamline) le tratti come oggetti separati. Il 40 di Streamline corrisponde a circa 6 m in questo gioco, quindi un'auto e la strada sotto contano come un solo oggetto, il che può sbavare lo spazio tra le ruote e il suolo nei frame generati. Valori più bassi separano superfici più vicine. Cambia solo l'input della generazione di frame, non l'immagine scalata.",

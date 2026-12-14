@@ -66,6 +66,7 @@ pub mod memcheck;
 pub mod modhost;
 pub mod scriptevents;
 pub mod settings;
+pub mod inputrules;
 pub mod weather;
 pub mod spatial_fallback;
 pub mod vehicle;

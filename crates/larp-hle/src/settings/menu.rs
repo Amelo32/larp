@@ -1699,6 +1699,45 @@ mod swallow_tests {
 }
 
 #[cfg(test)]
+mod style_default_tests {
+    use super::*;
+
+    fn with_style(style: Option<&str>) -> State {
+        let mut values = std::collections::BTreeMap::new();
+        if let Some(v) = style {
+            values.insert("style".to_owned(), v.to_owned());
+        }
+        let menu = Menu {
+            values: Some(values),
+            ..Menu::default()
+        };
+        super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu,
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    /// No `style` in the menu file, or one larp does not know: the new look.
+    #[test]
+    fn the_new_look_is_the_default() {
+        assert!(!classic(&with_style(None)));
+        assert!(!classic(&with_style(Some("sideways"))));
+        assert!(!classic(&with_style(Some("new"))));
+    }
+
+    /// A player who chose the classic panel keeps it.
+    #[test]
+    fn a_chosen_classic_panel_stays() {
+        assert!(classic(&with_style(Some("classic"))));
+    }
+}
+
+#[cfg(test)]
 mod dialog_cap_tests {
     use super::*;
 

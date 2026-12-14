@@ -41,6 +41,10 @@ pub mod framewaits;
 mod aftermath;
 #[cfg(test)]
 mod f16_hardware_test;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod affinity;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use affinity::set_preload_cores;
 mod allocators;
 mod askwhy;
 mod texheap;
@@ -122,6 +126,7 @@ pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
 mod indirect;
+mod mesh_rest;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
