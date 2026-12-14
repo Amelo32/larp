@@ -1120,7 +1120,7 @@ pub(super) mod gpu {
     fn fused_half_multiply_add_rounds_once() {
         // Two independent lanes per row. Each expected result is rounded
         // directly from the exact product plus addend, with both MODE settings.
-        let cases: [([u32; 3], u32, u32); 8] = [
+        let cases: [([u32; 3], u32, u32); 10] = [
             ([0x3802_3e00, 0x4100_3c01, 0x0001_8001], 0x3d03_3e01, 0x3d02_3e01),
             ([0x2014_be00, 0x2bd9_3c01, 0x3c00_0001], 0x3c01_be01, 0x3c00_be01),
             ([0x0001_4450, 0x3800_40e0, 0x0001_8002], 0x0002_4941, 0x0001_4941),
@@ -1129,6 +1129,10 @@ pub(super) mod gpu {
             ([0x0001_3c00, 0x0001_3c00, 0xbc00_8001], 0xbc00_3c00, 0xbbff_3bff),
             ([0x3c00_3c00, 0x3c00_3c00, 0xbc00_0000], 0x0000_3c00, 0x0000_3c00),
             ([0x7c00_7c00, 0x0000_3c00, 0x3c00_fc00], 0x7e00_7e00, 0x7e00_7e00),
+            // The exact sums lie just closer to zero than the addends.
+            // Rounding to f32 first loses that difference in all four lanes.
+            ([0x0001_0001, 0x8001_8001, 0x03ff_0002], 0x03ff_0002, 0x03fe_0001),
+            ([0x0001_0001, 0x8001_0001, 0x0400_c000], 0x0400_c000, 0x03ff_bfff),
         ];
         let sources = u32::from(vgpr(1)) | (u32::from(vgpr(2)) << 9) | (u32::from(vgpr(3)) << 18);
         let fma = [(0x35 << 26) | (0x34b << 16), sources];
