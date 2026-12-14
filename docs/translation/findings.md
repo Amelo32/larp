@@ -82,6 +82,11 @@ Built (`LARP_CONSTANT_CACHE`, off unless set; part of `SWITCHES`):
   f0c91b4d 66/118, 34fb51b8 17/102. DXIL grows 15-30% (dword selects, fallback branches).
   Validation unchanged. The `larp-shader` GPU tests build their own root signature without the
   windows and fail with the switch on; they pass with it off.
+- Second game run (build eb9e3de5): black screen, every pipeline refused. A stage that read its
+  lists only through the windows no longer declared `t252`, so the host built no lists' table and
+  the root signature lacked `b256..b383` (debug layer: "Shader CBV descriptor range ... is not fully
+  bound in root signature"). Fixed in 29a8f79e; `larp translate --pipelines` (offline host now
+  has the same table) makes all 25,694 pipelines on the RTX 5080 with the switch on, 14 minutes.
 
 ## Variable-rate shading
 
