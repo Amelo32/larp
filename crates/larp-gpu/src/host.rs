@@ -21507,8 +21507,13 @@ impl Host {
                 frame,
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
-            // As before a resize: nothing of ours still holds a back buffer.
+            // As before a resize: nothing of ours still holds a back buffer,
+            // and the present queue has run its presents; until it has, the
+            // swap chain stays and the frame is skipped.
             settle_now(WHY_SYNC);
+            if !crate::slfg::drain_present_queue(&self.device, "before the swap chain is made again") {
+                return None;
+            }
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             // Also retire windows whose destruction we did not observe.
@@ -21531,8 +21536,13 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
+            // Presents sent ahead hold back buffers until they have run, and
+            // so do those on the present queue; until they have, the buffers
+            // stay as they are and the frame is skipped.
             settle_now(WHY_SYNC);
+            if !crate::slfg::drain_present_queue(&self.device, "before the swap chain's buffers are made again") {
+                return None;
+            }
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             if let Some(proxy) = p.fsr_proxy.as_mut() {
@@ -21742,6 +21752,7 @@ impl Host {
                         }
                         // (Our swap chain, made on that queue.)
                         presented(p.swap_chain.Present(0, present_flags()));
+                        crate::slfg::present_signal(&self.device, &queue);
                     }
                     None => {
                         presented(self.present_swap_chain(&p.swap_chain));

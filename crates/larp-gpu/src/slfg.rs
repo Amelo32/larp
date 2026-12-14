@@ -195,6 +195,134 @@ pub(crate) fn present_queue() -> Option<ID3D12CommandQueue> {
     PROXIES.get()?.present.as_ref().map(|p| p.native.clone())
 }
 
+/// The present queue's fence ([`present_signal`]) and the value last signalled
+/// on it, behind the last present sent there.
+static PRESENT_FENCE: OnceLock<ID3D12Fence> = OnceLock::new();
+static PRESENT_SIGNALLED: AtomicU64 = AtomicU64::new(0);
+
+/// How long [`drain_present_queue`] waits, in slices of 100 ms.
+const DRAIN_SLICES: u32 = 20;
+
+/// After a present on the present queue ([`present_queue`]): `queue` signals
+/// [`PRESENT_FENCE`], so that [`drain_present_queue`] can wait for every
+/// present sent there so far.
+pub(crate) fn present_signal(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    let fence = match PRESENT_FENCE.get() {
+        Some(fence) => fence,
+        None => {
+            // SAFETY: plain creation of a fence on a live device.
+            match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
+                Ok(fence) => PRESENT_FENCE.get_or_init(|| fence),
+                Err(e) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| tracing::warn!(error = %e, "Streamline: no fence for the present queue (said once)"));
+                    return;
+                }
+            }
+        }
+    };
+    let value = PRESENT_SIGNALLED.load(Acquire) + 1;
+    // SAFETY: our queue and fence; the signal follows the present on it.
+    match unsafe { queue.Signal(fence, value) } {
+        Ok(()) => PRESENT_SIGNALLED.store(value, Release),
+        Err(e) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(error = %e, "Streamline: the present queue could not signal its fence (said once)"));
+        }
+    }
+}
+
+/// Waits until the present queue has run every present sent to it so far,
+/// before the swap chain's buffers are made again or the swap chain is let
+/// go: those presents still use the back buffers. `true` when there is no
+/// present queue, nothing was sent there, or it got there; `false` (warned)
+/// after [`DRAIN_SLICES`] tenths of a second, or once the device is removed:
+/// the caller then keeps the swap chain as it is and skips the frame, so the
+/// next one tries again. `why` names the caller in the log.
+pub(crate) fn drain_present_queue(device: &ID3D12Device, why: &str) -> bool {
+    let Some(fence) = PRESENT_FENCE.get() else { return true };
+    let target = PRESENT_SIGNALLED.load(Acquire);
+    target == 0 || wait_present_fence(device, fence, target, DRAIN_SLICES, why)
+}
+
+/// [`drain_present_queue`]'s wait: until `fence` reaches `target`, for at most
+/// `slices` tenths of a second and not past a removed device. `true` once it
+/// has; `false`, warned, otherwise.
+fn wait_present_fence(device: &ID3D12Device, fence: &ID3D12Fence, target: u64, slices: u32, why: &str) -> bool {
+    // SAFETY: a plain query of a live fence.
+    if unsafe { fence.GetCompletedValue() } >= target {
+        return true;
+    }
+    use windows::Win32::Foundation::{CloseHandle, WAIT_FAILED};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    // SAFETY: an unnamed auto-reset event of our own.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        tracing::warn!(why, "Streamline: no event to wait for the present queue; the swap chain is kept");
+        return false;
+    };
+    // SAFETY: our fence and event.
+    if unsafe { fence.SetEventOnCompletion(target, event) }.is_err() {
+        // SAFETY: the event just made; the fence was given none.
+        let _ = unsafe { CloseHandle(event) };
+        tracing::warn!(why, "Streamline: the present queue's fence took no event; the swap chain is kept");
+        return false;
+    }
+    for _ in 0..slices {
+        // SAFETY: our event.
+        let waited = unsafe { WaitForSingleObject(event, 100) };
+        // SAFETY: a plain query of a live fence.
+        if unsafe { fence.GetCompletedValue() } >= target {
+            // SAFETY: the fence reached the value its event was set for: it sets it no more.
+            let _ = unsafe { CloseHandle(event) };
+            return true;
+        }
+        // SAFETY: a plain query of a live device.
+        if waited == WAIT_FAILED || unsafe { device.GetDeviceRemovedReason() }.is_err() {
+            break;
+        }
+    }
+    // The fence may still set the event: a closed handle could by then name
+    // another object, so it stays open.
+    tracing::warn!(
+        why,
+        target,
+        "Streamline: the present queue did not finish its presents; the swap chain is kept and the frame skipped"
+    );
+    false
+}
+
+#[cfg(test)]
+mod present_drain_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+
+    fn warp() -> Option<ID3D12Device> {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: valid DXGI flags and out-pointers; the adapter lives through the call.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        }
+        device
+    }
+
+    /// A present queue that has not reached its fence value fails the wait,
+    /// so the caller keeps the swap chain and skips the frame; once it has,
+    /// the wait succeeds.
+    #[test]
+    fn an_unreached_present_fence_fails_the_drain_and_a_reached_one_passes() {
+        let Some(device) = warp() else { return };
+        // SAFETY: plain creation of a fence on a live device.
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("fence");
+        assert!(!wait_present_fence(&device, &fence, 1, 1, "test"));
+        // SAFETY: a CPU signal of our fence.
+        unsafe { fence.Signal(1) }.expect("signal");
+        assert!(wait_present_fence(&device, &fence, 1, 1, "test"));
+    }
+}
+
 /// The native queue behind a proxy queue of Streamline's.
 fn native_queue(sl: &Sl, proxy: &ID3D12CommandQueue) -> Option<ID3D12CommandQueue> {
     let mut native = std::ptr::null_mut();
