@@ -156,7 +156,8 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot,
+    CBV_WINDOWS, CBV_WINDOW_ROWS, CONSTANTS_TWIN, cbv_window_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -305,6 +306,17 @@ pub fn shader_opt() -> u32 {
 pub fn native_f16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_NATIVE_F16"))
+}
+
+/// `LARP_CONSTANT_CACHE` (off unless asked for; [`larp_core::switch::on`]): a table's
+/// constants read at a row the code fixes are read through a constant buffer view
+/// (`shader::cbv_window_slot`, `shader::CONSTANTS_TWIN`), which the card serves from its
+/// constant cache and can keep in uniform registers, instead of through a raw view. The host
+/// makes those views under the same switch. A test switch while it is measured: made the
+/// default where it measures faster, removed otherwise. Part of the translation (`SWITCHES`).
+pub fn constant_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CONSTANT_CACHE"))
 }
 
 /// `LARP_GUARD_BRANCHES` (off unless asked for; [`larp_core::switch::on`]): a run of vector

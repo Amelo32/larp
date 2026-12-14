@@ -45,6 +45,32 @@ Design: constant-buffer views over the fed heap in overlapping 64 KB windows eve
 Open point: ranges the GPU writes (`cards_own`, frame heaps 4 and 5) need the constant cache
 invalidated after those writes, or stay on the raw path.
 
+Built (`LARP_CONSTANT_CACHE`, off unless set; part of `SWITCHES`):
+- Windows: 16,384 constant buffer views (64 KiB every 32 KiB, 512 MiB) in the last slots before the
+  view heap's null slot (983,615..999,998), taken from the staged views' region (262,144 to 245,759
+  staged views). Slot 983,614 is a null constant buffer view. Made once with the heap view; only
+  the first 5,568 cover the 174 MiB heap, the rest stay null.
+- A table's constants in the heap view (word bit 31) at a row the code fixes below 2,048 read
+  `cbufferLoadLegacy(window units >> 11, (units & 2047) + row)`; the window index is uniform, so a
+  constant view is one handle. Rows past 2,048 and offsets the code computes keep the raw path.
+- Constants not in the heap view (a host buffer at 256 bytes, the null view) take two adjacent
+  slots: the raw view and a constant buffer view after it; the word carries bit 30
+  (`CONSTANTS_TWIN`). A word with neither bit reads a null constant buffer view (zeros).
+- Ranges the GPU writes never reach the heap view (only fed, CPU-written bytes do), and the host
+  buffers already bind as root constant buffer views the same way, so no new coherence case.
+- Replacement shaders take a word as a slot: bit 30 is stripped with the packed shift for them.
+- Buffer views in the heap view (`BYTES_IN_HEAP`) read by scalar loads at a fixed offset below
+  32 KiB also read through the window; a view outside the heap view takes the raw load on a
+  uniform branch.
+- Validation, all programs as on the host heap (`LARP_VIEW_LIMIT=999999`, with native 16-bit and
+  guarded branches): the same 25,542 validate and the same 152 fail as without the switch.
+- Loads per program (raw / constant buffer, before -> after; raw loads left are the fallback branch):
+  mesh df4b2c77 280/3 -> 251/126; mesh a6a6702e 222/3 -> 204/113; opaque 19acd330 279/3 -> 272/30;
+  water 915ed81e 263/1 -> 113/181; lighting 940c2635 141/1 -> 114/54, f0c91b4d 119/1 -> 100/76,
+  34fb51b8 99/1 -> 70/42; tree 659fe9ca 24/2 -> 15/17; mesh 0a2ea81c 94/3 -> 85/28. DXIL grows
+  3-10% (the fallback branches). Still raw: the table lists (`t252`, about 60 per mesh program),
+  offsets the code computes, per-lane views.
+
 ## Variable-rate shading
 
 F10 `vrs_enabled` sets the game's own flag, but larp drops the game's shading-rate call: console
@@ -52,6 +78,11 @@ list method slot 124 (`0x3e0`; `0x3f0`/`0x400` on newer lists) is `ignored_state
 `crates/larp-gpu/src/list.rs`. The RTX 5080 has VRS tier 2 (per-draw rate, per-primitive rate,
 screen-space rate image with 16x16 tiles). Next: log what the game passes, then map it to
 `RSSetShadingRate` (and a rate image if it uses one).
+
+Built (`LARP_VRS`, off unless set): slot 124 calls `RSSetShadingRate(rate, combiners)` with the
+D3D12 rates (0x0, 0x1, 0x4, 0x5, 0x6, 0x9, 0xa) and combiners 0..4 on tier 2; anything else is left
+unset and logged once. The rate is kept in the draw state and set again on a new host list. Not yet
+seen in game: the argument layout (rate, pointer to two combiners) is assumed from D3D12.
 
 ## Three theoretical routes to a large gain (2026-12-13, from comparable problems)
 

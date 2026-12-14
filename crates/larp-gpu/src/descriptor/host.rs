@@ -79,6 +79,14 @@ pub(crate) struct HostHeap {
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
+    /// Under `LARP_CONSTANT_CACHE` (`larp_shader::emit::constant_cache`),
+    /// the first slot of the constant buffer views of the heap view's
+    /// windows (`larp_shader::emit::cbv_window_slot`), taken from the end of
+    /// the staged views' region; the slot before it is a null constant
+    /// buffer view. A table's constant view not in the heap view then has a
+    /// constant buffer view in the slot after its raw view's
+    /// (`larp_shader::emit::CONSTANTS_TWIN`).
+    cbv_windows: Option<u32>,
     /// The record (view index and generation) each slot was last made from
     /// ([`HostHeap::make_from`]). Protected per slot by the heap's fixed stripe mapping
     /// so all 8 recording threads do not serialize on one global mutex.
@@ -616,6 +624,25 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        // The constant cache's windows: the last slots before the null slot
+        // that ends the heap, where the translator puts them, inside the
+        // staged views' region.
+        let cbv_windows = larp_shader::emit::constant_cache()
+            .then(larp_shader::emit::cbv_window_slot)
+            .flatten()
+            .filter(|&first| {
+                !sampler
+                    && null != 0
+                    && first + larp_shader::emit::CBV_WINDOWS == slots_end
+                    && first - 1 > dynamic_base + SINGLES
+            });
+        if larp_shader::emit::constant_cache() && !sampler && cbv_windows.is_none() {
+            tracing::warn!(
+                "constant cache (LARP_CONSTANT_CACHE): no room for the heap view's windows in this view heap; \
+                 shaders read its tables' constants through a null constant buffer view"
+            );
+        }
+        let staged = STAGED - cbv_windows.map_or(0, |_| larp_shader::emit::CBV_WINDOWS + 1);
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let mode = mode_from(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
@@ -630,6 +657,7 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
+            cbv_windows,
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
             stripes,
             made: (0..count as usize)
@@ -675,7 +703,17 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, staged, shifts);
+            if let Some(first) = cbv_windows {
+                for index in first - 1..slots_end {
+                    h.null_cbv_at(index);
+                }
+                tracing::info!(
+                    first,
+                    windows = larp_shader::emit::CBV_WINDOWS,
+                    "constant cache (LARP_CONSTANT_CACHE): tables' constants are read through constant buffer views"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
@@ -1272,6 +1310,19 @@ impl HostHeap {
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
         self.raw_at(self.dynamic_base, &buffer, 0, len);
+        if let Some(first) = self.cbv_windows {
+            // Window `w`: 64 KiB from `w` times 32 KiB (`larp_shader::emit::cbv_window_slot`),
+            // inside the view; past its end the windows stay null.
+            let stride = u64::from(larp_shader::emit::CBV_WINDOW_ROWS) * 16;
+            for w in 0..larp_shader::emit::CBV_WINDOWS {
+                let at = u64::from(w) * stride;
+                let bytes = (len.saturating_sub(at)).min(2 * stride) & !255;
+                if bytes == 0 {
+                    break;
+                }
+                self.cbv_at(first + w, &buffer, at, bytes);
+            }
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1770,6 +1821,41 @@ impl HostHeap {
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
+    }
+
+    /// Whether a table's constant view not in the heap view takes a
+    /// constant buffer view in the slot after its raw view's
+    /// (`larp_shader::emit::CONSTANTS_TWIN`): under `LARP_CONSTANT_CACHE`,
+    /// in the view heap that has the windows.
+    pub(crate) fn twins(&self) -> bool {
+        self.cbv_windows.is_some()
+    }
+
+    /// Makes slot `index` a constant buffer view of `len` bytes (a multiple
+    /// of 256, at most 64 KiB) of `buffer` from byte `offset` (a multiple of
+    /// 256).
+    pub(crate) fn cbv_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        let Some(host) = host() else { return };
+        debug_assert!(offset.is_multiple_of(256) && len.is_multiple_of(256) && len <= 64 << 10);
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu + offset, SizeInBytes: len as u32 };
+        // SAFETY: a slot of our heap; the range lies in the buffer.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), Some(buffer), "as a constant view");
+        self.set_shift(index, 0);
+        self.keep_shown(index, buffer);
+    }
+
+    /// Makes slot `index` a constant buffer view that reads zeros.
+    pub(crate) fn null_cbv_at(&self, index: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        // SAFETY: a slot of our heap; a zero location makes a null view.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), None, "null");
+        self.set_shift(index, 0);
+        self.keep(index, None);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -4709,6 +4795,26 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The constant cache's windows and their null view lie inside the staged views' region of a
+    /// view heap of the portable size, at its end before the null slot, with staged views left
+    /// (`HostHeap::new`), and they show the whole heap view a list's word can name in them.
+    #[test]
+    fn constant_cache_windows_fit_inside_the_staged_region() {
+        use larp_shader::emit::{CBV_WINDOW_ROWS, CBV_WINDOWS};
+        let null = PORTABLE_VIEWS - 1;
+        let dynamic_base = title_end(PORTABLE_VIEWS) + 1;
+        let staged_start = dynamic_base + SINGLES;
+        let slots_end = staged_start + STAGED;
+        assert_eq!(slots_end, null);
+        let first = null - CBV_WINDOWS;
+        assert!(first - 1 > staged_start);
+        assert!(STAGED - (CBV_WINDOWS + 1) >= STAGED / 2);
+        // A window is a constant buffer view of 64 KiB, the most one takes.
+        assert_eq!(2 * CBV_WINDOW_ROWS * 16, 64 << 10);
+        // They cover at least the 0xae0_0000 bytes of the retail game's graphics heap.
+        assert!(u64::from(CBV_WINDOWS) * u64::from(CBV_WINDOW_ROWS) * 16 >= 0xae0_0000);
+    }
 
     /// A view of an object shows it until it ends; one of an address only
     /// while the slot's resource is still the copy of what lies there.

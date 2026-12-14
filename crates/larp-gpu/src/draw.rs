@@ -1218,7 +1218,10 @@ fn table_word_slot(word: u32) -> u32 {
 
 #[inline]
 fn has_packed_shift(words: &[u32]) -> bool {
-    words.iter().any(|&w| (w & larp_shader::emit::BYTES_IN_HEAP) == 0 && (w & PACKED_SHIFT_MASK) != 0)
+    // (A constant view's twin bit, `CONSTANTS_TWIN`, goes with the shift:
+    // replacements take the word as a slot.)
+    let packed = PACKED_SHIFT_MASK | larp_shader::emit::CONSTANTS_TWIN;
+    words.iter().any(|&w| (w & larp_shader::emit::BYTES_IN_HEAP) == 0 && (w & packed) != 0)
 }
 
 #[inline]
@@ -1564,7 +1567,12 @@ fn table_constants(
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
-        if let Some(units) = host.heap_view(address, size) {
+        // (Under the constant cache, only where a window shows them:
+        // `larp_shader::emit::cbv_window_slot`.)
+        let windowed = |units: &u32| {
+            !host.twins() || units / larp_shader::emit::CBV_WINDOW_ROWS < larp_shader::emit::CBV_WINDOWS
+        };
+        if let Some(units) = host.heap_view(address, size).filter(windowed) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
             crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6826,6 +6834,16 @@ impl State {
                     }
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
+                Some(Constants::At(buffer, offset)) if host.twins() => {
+                    // A raw view and, in the slot after it, a constant buffer
+                    // view of the same bytes (`larp_shader::emit::CONSTANTS_TWIN`).
+                    let index = self.pair(heap_key, host)?;
+                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    host.cbv_at(index + 1, &buffer, offset, u64::from(size.min(64 << 10)).next_multiple_of(256));
+                    count(constant_kind);
+                    count(constant_made_kind);
+                    constants(index | larp_shader::emit::CONSTANTS_TWIN)
+                }
                 Some(Constants::At(buffer, offset)) => {
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
@@ -6953,10 +6971,28 @@ impl State {
         if let Some(&index) = self.list_views.get(&(heap_key, 0)) {
             return Some(index);
         }
-        let index = self.single(heap_key, host)?;
-        host.null_raw_at(index);
-        self.list_views.insert((heap_key, 0), index);
-        Some(index)
+        // Under the constant cache, with a null constant buffer view after
+        // it (`larp_shader::emit::CONSTANTS_TWIN`).
+        let word = if host.twins() {
+            let index = self.pair(heap_key, host)?;
+            host.null_raw_at(index);
+            host.null_cbv_at(index + 1);
+            index | larp_shader::emit::CONSTANTS_TWIN
+        } else {
+            let index = self.single(heap_key, host)?;
+            host.null_raw_at(index);
+            index
+        };
+        self.list_views.insert((heap_key, 0), word);
+        Some(word)
+    }
+
+    /// Two consecutive dynamic slots of the view heap `heap_key` for this
+    /// list, held as [`Self::single`]'s: the first's index.
+    fn pair(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        let first = host.dynamic(2)?;
+        self.dynamic.push((heap_key, first, 2));
+        Some(first)
     }
 
     /// A single dynamic slot of the view heap `heap_key`
@@ -9605,6 +9641,15 @@ mod table_word_tests {
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+
+        // A constant view's twin bit (`CONSTANTS_TWIN`) is stripped for replacements, which take
+        // the word as a slot, and the slot it names reads back without it.
+        let twin = 4_321 | larp_shader::emit::CONSTANTS_TWIN;
+        assert_eq!(table_word_slot(twin), 4_321);
+        let mut table = vec![twin, heap_word];
+        assert!(has_packed_shift(&table));
+        strip_table_words_shifts(&mut table);
+        assert_eq!(table, vec![4_321, heap_word]);
     }
 }
 

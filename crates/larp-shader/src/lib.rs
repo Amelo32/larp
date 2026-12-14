@@ -189,6 +189,7 @@ pub fn manifest_sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
     "LARP_COHERENT_VIEWS",
+    "LARP_CONSTANT_CACHE",
     "LARP_DEFER_DISCARDS",
     "LARP_GUARD_BRANCHES",
     "LARP_HEAP_FIRST_LANE",

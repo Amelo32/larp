@@ -139,6 +139,41 @@ pub fn loop_report_slot() -> u32 {
     heap_view_slot() + 1
 }
 
+/// Rows of 16 bytes between two windows of the heap view
+/// ([`cbv_window_slot`]); a window shows twice as many, the most a constant
+/// buffer view takes (64 KiB).
+pub const CBV_WINDOW_ROWS: u32 = 2048;
+
+/// Windows of the heap view ([`cbv_window_slot`]): they show its first
+/// `CBV_WINDOWS * CBV_WINDOW_ROWS * 16` bytes (512 MiB).
+pub const CBV_WINDOWS: u32 = 1 << 14;
+
+/// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
+/// whose constants are not in the heap view ([`CONSTANTS_IN_HEAP`] clear)
+/// that says the slot after the one the dword names holds a constant buffer
+/// view of the same bytes (`LARP_CONSTANT_CACHE`,
+/// [`super::constant_cache`]). Bits `28..29` of such a dword are a raw
+/// view's shift (`larp_gpu` `pack_shift_into_word`); a reader of the slot
+/// masks with `0x0FFF_FFFF`, which drops this bit too.
+pub const CONSTANTS_TWIN: u32 = 1 << 30;
+
+/// Under `LARP_CONSTANT_CACHE` ([`super::constant_cache`]), the view-heap
+/// slot of the first of [`CBV_WINDOWS`] constant buffer views of the heap
+/// view ([`heap_view_slot`]): window `w` shows its bytes from
+/// `w * CBV_WINDOW_ROWS * 16`, `2 * CBV_WINDOW_ROWS` rows (fewer at the
+/// heap's end, none past it). Constants at row `u` of the heap view
+/// ([`CONSTANTS_IN_HEAP`]) are read up to row `CBV_WINDOW_ROWS` through
+/// window `u / CBV_WINDOW_ROWS`, from its row `u % CBV_WINDOW_ROWS`: through
+/// the card's constant cache, where the raw view's reads go through its
+/// memory path. The slot before the first window is a null constant buffer
+/// view. The windows are the last slots before the null slot that ends a
+/// view heap ([`view_heap_limit`]); none (and no such reads) without one.
+pub fn cbv_window_slot() -> Option<u32> {
+    let limit = view_heap_limit();
+    let first = limit.checked_sub(CBV_WINDOWS)?;
+    (view_title_limit() != 0 && first > loop_report_slot() + 1).then_some(first)
+}
+
 /// What the loop at console offset `offset` of program `hash` stores when a
 /// lane of it is stopped by the iteration limit: the entry it stores to,
 /// and the entry's dwords (the hash's halves, the offset, and the three
