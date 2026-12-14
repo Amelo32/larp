@@ -173,7 +173,7 @@ developer or publisher.
 
 ## This fork: tuned for high-end PCs (branch `local-131`)
 
-**Made for higher-end setups** (tuned on an RTX 5080 16 GB, 3440x1440, Series X profile). It is LarpCity's latest `main` (past v1.3.1) plus extra fixes, and its in-game settings are tuned for **DLSS with as few artifacts as possible**: DLSS Ray Reconstruction, Streamline frame generation, no depth of field, motion blur, film grain or vignette. Weaker cards should use the LarpCity defaults launcher, or LarpCity itself.
+**Made for higher-end setups** (tuned on an RTX 5080 16 GB, 3440x1440, Series X profile). It is LarpCity's latest `main` (past v1.3.1) plus extra fixes, and its in-game settings are tuned for **DLSS with as few artifacts as possible**: Streamline frame generation (DLSS Ray Reconstruction is there, off by default: it showed no visible gain in play), no depth of field, motion blur, film grain or vignette. Weaker cards should use the LarpCity defaults launcher, or LarpCity itself.
 
 ### Setup, in order
 

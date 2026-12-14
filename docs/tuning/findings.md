@@ -27,7 +27,8 @@ starting point, not a rule. Newest findings first within each section.
 | DLSS model M (larp's default) | Best at 45% | Upscale 1.64 ms at 45%, 1.91 at 50%, 2.64 at 67% (4587x1920 output) |
 | DLSS model K (`LARP_DLSS_PRESET=K`) | Noisier, quickly | Upscale 1.35 ms at 45%: saves 0.3 ms, not seen in the whole frame. **Not worth it** |
 | DLSS model L | Not tested | NVIDIA's model for render sizes of about 33% and below; heavier than M |
-| Ray Reconstruction on (with the 1.6.1-pre.3 reflection fix) | **A must**: the picture looks clearly better, reflections on the car calm | Upscale 2.99 ms against 1.64 without, both at 45%: **+1.35 ms** |
+| Ray Reconstruction on (1.6.3, DLDSR 4587x1920, DLSS 50%) | **Adds nothing** the player sees in play. **Off by default** from 1.6.3-pre.6 (F10 `ray_reconstruction = on` to try it) | About +1.35 ms a frame (measured at 45%, below) |
+| Ray Reconstruction on (with the 1.6.1-pre.3 reflection fix) | Earlier verdict: the picture looked clearly better, reflections on the car calm | Upscale 2.99 ms against 1.64 without, both at 45%: **+1.35 ms** |
 
 ## Frame generation
 
@@ -55,6 +56,7 @@ starting point, not a rule. Newest findings first within each section.
 
 | Settings | Look | Result |
 |---|---|---|
+| DLDSR 4587x1920, DLSS 50%, **Ray Reconstruction off**, frame generation 3x, Reflex off, HDR on, reflection quality high, GI medium, ray-traced sun shadows medium, distant-light RT shadows off, imposters high, texture streaming high, texture distance 2, 10 texture upgrades a frame, sharpening 0.2 | **Pretty good for the frame rate** (the player's pick, 1.6.3-pre.5) | 25–30 fps base, 75–90 shown, GPU 87–97% busy; slowest 1% about 18–23 fps in the city |
 | DLDSR, DLSS 45%, Ray Reconstruction on, reflection quality medium, ray-traced sun shadows medium, moving reflections on, the free texture settings raised | Looks pretty good | **Does not hold 30 fps**: 27–29 fps base, GPU 94–97% busy, 26–28 ms a real frame on the GPU. Next: reflection quality back to the game's value (low), letting Ray Reconstruction clean the fewer rays |
 
 ## Where the GPU's time goes (frame generation on)

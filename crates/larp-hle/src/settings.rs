@@ -2714,6 +2714,18 @@ mod rr_start_tests {
         larp_gpu::rr::ask(None);
     }
 
+    /// Left at default (`ray_reconstruction` unset), Ray Reconstruction is off:
+    /// DLSS Super Resolution upscales.
+    #[test]
+    fn ray_reconstruction_left_at_default_is_off() {
+        let _guard = RR_TEST_LOCK.lock().unwrap();
+        larp_gpu::rr::ask(None);
+        assert!(!larp_gpu::rr::asked());
+        larp_gpu::rr::ask(Some(true));
+        assert!(larp_gpu::rr::asked());
+        larp_gpu::rr::ask(None);
+    }
+
     #[test]
     fn on_at_start_to_off_keeps_running_state_locked() {
         let _guard = RR_TEST_LOCK.lock().unwrap();

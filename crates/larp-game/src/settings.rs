@@ -117,7 +117,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("50%"),
             Target::Sharpening => Some("off"),
-            Target::RayReconstruction => Some("on"),
+            Target::RayReconstruction => Some("off"),
             Target::RrPreset => Some("F (or LARP_RR_PRESET)"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),

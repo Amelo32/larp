@@ -8,8 +8,8 @@
 //! `default_upscale` (50%) and the player picks where to put it: [`refine`] suggests a size from
 //! their city play, and a size they take becomes the tuned one ([`plan`]'s `adjusted`). Shadows,
 //! reflections and lighting are lowered from the baseline only for a card that cannot hold the
-//! target even at the default size; textures follow video memory; the upscaler, Ray
-//! Reconstruction and frame generation follow the card's family.
+//! target even at the default size; textures follow video memory; the upscaler and frame
+//! generation follow the card's family, and Ray Reconstruction stays off.
 
 use crate::advisor::CityVerdict;
 use crate::hw::{Hardware, Vendor};
@@ -441,17 +441,12 @@ pub fn plan(
         "a little crispness back after upscaling",
     );
     match (hw.vendor, rtx) {
-        (Vendor::Nvidia, Some(family)) => {
+        (Vendor::Nvidia, Some(_)) => {
             put("upscaler", "dlss", "NVIDIA DLSS");
-            let rr = family != 2;
             put(
                 "ray_reconstruction",
-                if rr { "on" } else { "off" },
-                if rr {
-                    "cleaner ray-traced reflections and shadows"
-                } else {
-                    "costs too much on RTX 20 cards"
-                },
+                "off",
+                "no visible gain in play, and about 1.3 ms a frame",
             );
             put(
                 "frame_generation",
@@ -838,6 +833,13 @@ mod tests {
         );
         assert_eq!(value(&amd, "upscaler"), "fsr");
         assert_eq!(value(&amd, "ray_reconstruction"), "off");
+        let nvidia = plan(
+            &hw("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 16, (2560, 1440)),
+            &b,
+            None,
+            None,
+        );
+        assert_eq!(value(&nvidia, "ray_reconstruction"), "off");
     }
 
     #[test]

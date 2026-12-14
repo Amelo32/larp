@@ -49,8 +49,11 @@ pub fn ask_preset(preset: Option<u32>) {
     ASKED_PRESET.store(preset.filter(|p| (4..=6).contains(p)).unwrap_or(0), Relaxed);
 }
 
+/// Whether Ray Reconstruction is asked for: only when the settings say on
+/// (`ray_reconstruction = on`); left at default it is off, and DLSS Super
+/// Resolution upscales.
 pub fn asked() -> bool {
-    ASKED_OVERRIDE.load(Relaxed) != 1
+    ASKED_OVERRIDE.load(Relaxed) == 2
 }
 
 /// Which guides ray reconstruction gets (local change): the bandaid /
