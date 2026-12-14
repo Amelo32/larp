@@ -1530,7 +1530,7 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::At(buffer.to_owned(), offset, true))
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -1541,7 +1541,10 @@ enum Constants {
     InHeap(u32),
     /// At this byte of a buffer of the host's, on 256 bytes with room for
     /// the view: a raw view is made of them at a slot of the list's own.
-    At(ID3D12Resource, u64),
+    /// With `true`, the CPU alone writes them, and under the constant cache a
+    /// constant buffer view of them is made too (`larp_shader::emit::CONSTANTS_TWIN`);
+    /// bytes the card writes (or copies) are read through the raw view only.
+    At(ID3D12Resource, u64, bool),
 }
 
 /// Where a table's constant view of `size` bytes at `address` reads its
@@ -1588,7 +1591,8 @@ fn table_constants(
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            let cpu_only = !crate::heapfeed::card_written(address, u64::from(size));
+            return Some(Constants::At(shadow.buffer.clone(), offset, cpu_only));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
@@ -1625,7 +1629,7 @@ fn table_constants(
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
             crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            return Some(Constants::At(shadow.buffer.clone(), offset, false));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
@@ -1643,7 +1647,7 @@ fn table_constants(
             );
         }
         drop(named);
-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
+        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at, false))
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
@@ -1668,7 +1672,7 @@ fn table_constants(
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::At(buffer.to_owned(), offset, true))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -7432,7 +7436,7 @@ impl State {
                     }
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units | raw_only(host, address, size))
                 }
-                Some(Constants::At(buffer, offset)) if host.twins() => {
+                Some(Constants::At(buffer, offset, true)) if host.twins() && !constant_cache_lists_only() => {
                     // A raw view and, in the slot after it, a constant buffer
                     // view of the same bytes (`larp_shader::emit::CONSTANTS_TWIN`).
                     let index = self.pair(heap_key, host)?;
@@ -7442,7 +7446,7 @@ impl State {
                     count(constant_made_kind);
                     constants(index | larp_shader::emit::CONSTANTS_TWIN)
                 }
-                Some(Constants::At(buffer, offset)) => {
+                Some(Constants::At(buffer, offset, _)) => {
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
@@ -8514,12 +8518,22 @@ fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle:
     Some(larp_shader::emit::BYTES_IN_HEAP | units | raw_only(host, at, len))
 }
 
+/// `LARP_CONSTANT_CACHE_HOST=lists` (with `LARP_CONSTANT_CACHE=1`): the binds give no
+/// constants a constant buffer view (heap words raw-only, no twins), so only the lists' windows
+/// are read through the constant cache. The binds alone read it, not the translation: the same
+/// translated shaders run either way. A test switch to tell the two apart while the constant cache
+/// is measured; removed with it.
+fn constant_cache_lists_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::word("LARP_CONSTANT_CACHE_HOST", &["lists"]).is_some())
+}
+
 /// [`larp_shader::emit::HEAP_RAW_ONLY`] for a heap word of the `len` bytes at
 /// title address `at` under the constant cache (`HostHeap::twins`) where the card
 /// writes them ([`crate::heapfeed::card_written`]): shaders read them through the
 /// raw heap view, not a constant buffer view's cache. 0 otherwise.
 fn raw_only(host: &crate::descriptor::host::HostHeap, at: u64, len: u32) -> u32 {
-    if host.twins() && crate::heapfeed::card_written(at, u64::from(len)) {
+    if host.twins() && (constant_cache_lists_only() || crate::heapfeed::card_written(at, u64::from(len))) {
         larp_shader::emit::HEAP_RAW_ONLY
     } else {
         0

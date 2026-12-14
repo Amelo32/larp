@@ -15996,7 +15996,10 @@ impl<'a> Lower<'a> {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
-        Ok(self.heap_slot(root, addr, sampler, true))
+        // A waterfall loop's load at the first lane's offset reads each lane's own entry
+        // (`resource::Waterfall`): its address is not the same in every lane.
+        let uniform = !self.x.res.waterfall.loads.contains(&load);
+        Ok(self.heap_slot(root, addr, sampler, uniform))
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
