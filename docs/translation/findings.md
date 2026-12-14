@@ -87,6 +87,12 @@ Built (`LARP_CONSTANT_CACHE`, off unless set; part of `SWITCHES`):
   the root signature lacked `b256..b383` (debug layer: "Shader CBV descriptor range ... is not fully
   bound in root signature"). Fixed in 29a8f79e; `larp translate --pipelines` (offline host now
   has the same table) makes all 25,694 pipelines on the RTX 5080 with the switch on, 14 minutes.
+- Third game run (build 29a8f79e, DRED on): first world frames, then a GPU hang (0x887A0005).
+  DRED: stopped at command 444 of 920, indirect mesh draws [mesh adc5c689 / pixel 64ea0f34] and
+  [mesh 89a62261 / pixel 6539386a]; the title's GPU-driven draws, whose data the card writes in
+  the fed heap's frame heaps 4 and 5 (`heapfeed::cards_own`). Likely stale constant-cache reads of
+  card-written bytes. Fixed in 860b15b8: heap words for card-written bytes carry `HEAP_RAW_ONLY`
+  and keep the raw load (uniform branch); validation and all 25,694 pipelines unchanged.
 
 ## Variable-rate shading
 
