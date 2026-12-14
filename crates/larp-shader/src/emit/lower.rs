@@ -16025,7 +16025,7 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                if uniform && super::constant_cache() {
+                if uniform && super::list_windows() {
                     use super::shader::{CBV_WINDOW_ROWS, LIST_WINDOWS};
                     let shift = self.s.m.i32((CBV_WINDOW_ROWS * 16).trailing_zeros());
                     let window = self.s.m.bin(c, Bin::LShr, byte, shift);

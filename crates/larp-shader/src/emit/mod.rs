@@ -318,7 +318,23 @@ pub fn native_f16() -> bool {
 /// default where it measures faster, removed otherwise. Part of the translation (`SWITCHES`).
 pub fn constant_cache() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_CONSTANT_CACHE"))
+    *ON.get_or_init(|| constants_only() || larp_core::switch::on("LARP_CONSTANT_CACHE"))
+}
+
+/// `LARP_CONSTANT_CACHE=consts`: the constant cache for the title's constants and buffer views
+/// only; the stage's lists (`t252`) keep their raw reads ([`list_windows`]).
+fn constants_only() -> bool {
+    std::env::var("LARP_CONSTANT_CACHE")
+        .ok()
+        .and_then(|v| larp_core::switch::match_word(&v, &["consts"]))
+        .is_some()
+}
+
+/// Under [`constant_cache`], whether a list's words are read through the list windows
+/// (`shader::LIST_WINDOW_REGISTER`): not with `LARP_CONSTANT_CACHE=consts`. The host makes the
+/// windows and their root range under the same answer.
+pub fn list_windows() -> bool {
+    constant_cache() && !constants_only()
 }
 
 /// `LARP_GUARD_BRANCHES` (off unless asked for; [`larp_core::switch::on`]): a run of vector

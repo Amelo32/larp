@@ -994,7 +994,7 @@ impl HostPipeline {
                     } else {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
                     };
-                    if tabled && !uav && larp_shader::emit::constant_cache() {
+                    if tabled && !uav && larp_shader::emit::list_windows() {
                         // The lists' raw view, then the list windows that show the same chunk
                         // as constant buffers (`larp_shader::emit::LIST_WINDOW_REGISTER`,
                         // `crate::draw` makes them after the raw view).

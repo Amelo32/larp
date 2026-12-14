@@ -211,7 +211,7 @@ impl Host {
             },
         ];
         for (slot, kind) in views {
-            if kind == 1 && slot == super::SLOT_TABLES && super::constant_cache() {
+            if kind == 1 && slot == super::SLOT_TABLES && super::list_windows() {
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {

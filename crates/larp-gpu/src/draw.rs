@@ -7180,7 +7180,7 @@ impl State {
         if !self.list_views.contains_key(&(heap_key, chunk)) {
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
-            let view = if larp_shader::emit::constant_cache() {
+            let view = if larp_shader::emit::list_windows() {
                 // Then the list windows (`larp_shader::emit::LIST_WINDOW_REGISTER`):
                 // window `w` shows 64 KiB of the chunk from `w` times 32 KiB, none past its end.
                 let windows = larp_shader::emit::LIST_WINDOWS;
