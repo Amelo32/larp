@@ -38,6 +38,15 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    static LOG_FLAGS: std::sync::Once = std::sync::Once::new();
+    LOG_FLAGS.call_once(|| {
+        if emit::unified_roots_enabled() {
+            tracing::info!(on = true, "perf: unified root signatures (LARP_UNIFIED_ROOTS)");
+        }
+        if emit::promote_table_cbv_enabled() {
+            tracing::info!(on = true, "perf: promoted static table CBVs (LARP_PROMOTE_TABLE_CBV)");
+        }
+    });
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -612,6 +621,8 @@ impl Converter for KeyConverter {
         // Version 2 was VSH1 (HostShader only; required XBCH inflate + ISA decode on hits).
         // Version 3 was VSH2 (HostShader + compact NativeMeta + code rule verification).
         // Version 4 keeps the program's `ProgramFacts` with it, for the scoped rule tags.
+        // Promoted table CBVs (`LARP_PROMOTE_TABLE_CBV=1`) are encoded via the `VSH3`
+        // entry magic so default shader caches (`VSH2`, version 4) remain 100% unchanged.
         4
     }
     fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -693,6 +704,7 @@ fn cached_entry(
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC_PROMOTED: &[u8; 4] = b"VSH3";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -756,7 +768,8 @@ fn encode_entry(
     facts: emit::ProgramFacts,
     rules: &[u8; 32],
 ) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    let has_promoted = !s.promoted_cbvs.is_empty();
+    let mut out = if has_promoted { MAGIC_PROMOTED.to_vec() } else { MAGIC.to_vec() };
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -829,6 +842,14 @@ fn encode_entry(
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    if has_promoted {
+        word(&mut out, s.promoted_cbvs.len() as u32);
+        for &(root_reg, table_slot, table_dword, max_bytes) in &s.promoted_cbvs {
+            for value in [u32::from(root_reg), u32::from(table_slot), table_dword, max_bytes] {
+                word(&mut out, value);
+            }
+        }
+    }
 
     let flags = u32::from(meta.stores)
         | (u32::from(meta.stores_by_address) << 1)
@@ -889,9 +910,11 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
         }
     }
     let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
+    let has_promoted = match r.take(4)? {
+        m if m == MAGIC => false,
+        m if m == MAGIC_PROMOTED => true,
+        _ => return None,
+    };
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
     let n = r.word()? as usize;
@@ -954,6 +977,21 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let promoted_cbvs = if has_promoted {
+        let n = r.word()? as usize;
+        let mut list = Vec::with_capacity(n.min(16));
+        for _ in 0..n {
+            list.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+                r.word()?,
+            ));
+        }
+        list
+    } else {
+        Vec::new()
+    };
 
     let flags = r.word()?;
     if flags & !0x3F7F != 0 {
@@ -1008,6 +1046,7 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
             samplers,
             static_samplers,
             root_cbvs,
+            promoted_cbvs,
             root_srvs,
             root_uavs,
             root_indexed_views,

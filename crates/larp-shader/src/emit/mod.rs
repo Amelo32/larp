@@ -165,6 +165,7 @@ pub use lower::{
     host_is_intel, host_uses_wave32, intel_forms, ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_amd, set_host_intel,
     set_host_max_wave,
     set_host_nvidia, set_ps_keep_waterfall_default, table_atomics, lds_wave_fence_on,
+    promote_table_cbv_enabled, without_promoted_cbvs,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -172,8 +173,107 @@ pub use shader::{
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot,
     CBV_WINDOWS, CBV_WINDOW_ROWS, CONSTANTS_TWIN, HEAP_RAW_ONLY, LIST_WINDOWS, LIST_WINDOW_REGISTER, cbv_window_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
+    MAX_PROMOTED_CBVS, SLOT_PROMOTED_CBV_BASE,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+
+/// The canonical 27 static samplers of the title's shaders and of
+/// `shaders/replace`: filter, the three address modes, LOD bias (bits),
+/// anisotropy, comparison, border, least and greatest LOD (bits).
+///
+/// Append only: an entry's index is both its primed place
+/// (`larp-gpu`'s `pipeline::samplers`) and its canonical register `s<index>`
+/// in the unified root signatures.
+pub const TITLE_SAMPLERS: [[u32; 10]; 27] = [
+    [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x14, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x95, 0x4, 0x4, 0x3, 0x0, 0x1, 0x4, 0x2, 0x0, 0x41400000],
+    [0x15, 0x4, 0x4, 0x3, 0x0, 0x1, 0x1, 0x2, 0x0, 0x41400000],
+    [0x15, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x95, 0x3, 0x3, 0x3, 0x0, 0x1, 0x4, 0x0, 0x0, 0x41400000],
+    [0x14, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x1, 0x1, 0x1, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x3, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x14, 0x1, 0x1, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x4, 0x4, 0x4, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+    [0x14, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x8, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x2, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x2, 0x0, 0x41400000],
+    [0x15, 0x1, 0x1, 0x1, 0xbf000000, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x3, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+];
+
+/// Encodes `s` into the 10-word layout of [`TITLE_SAMPLERS`].
+pub fn title_sampler_words(s: &StaticSampler) -> [u32; 10] {
+    let [u, v, w] = s.address;
+    [
+        s.filter,
+        u,
+        v,
+        w,
+        s.mip_lod_bias.to_bits(),
+        s.max_anisotropy,
+        s.comparison,
+        s.border,
+        s.min_lod.to_bits(),
+        s.max_lod.to_bits(),
+    ]
+}
+
+/// Decodes a 10-word entry of [`TITLE_SAMPLERS`] back into a [`StaticSampler`].
+pub fn title_static_sampler(w: &[u32; 10]) -> StaticSampler {
+    StaticSampler {
+        filter: w[0],
+        address: [w[1], w[2], w[3]],
+        mip_lod_bias: f32::from_bits(w[4]),
+        max_anisotropy: w[5],
+        comparison: w[6],
+        border: w[7],
+        min_lod: f32::from_bits(w[8]),
+        max_lod: f32::from_bits(w[9]),
+    }
+}
+
+/// The canonical index in [`TITLE_SAMPLERS`] matching `s`, or `None` if `s` is
+/// not in the table.
+pub fn title_sampler_index(s: &StaticSampler) -> Option<u32> {
+    let w = title_sampler_words(s);
+    TITLE_SAMPLERS.iter().position(|t| *t == w).map(|i| i as u32)
+}
+
+/// Whether unified root signatures (`LARP_UNIFIED_ROOTS=1`) are in use: never in this
+/// fork. Its pipeline builder (`larp-gpu` `pipeline::host`) makes each pipeline's own root
+/// signature with the static samplers at `s0..`, so the translation keeps them there; only
+/// the promoted table CBVs of larpcity/larp#6317 are taken (`LARP_PROMOTE_TABLE_CBV`).
+pub fn unified_roots_enabled() -> bool {
+    false
+}
+
+/// The canonical static sampler register `s<reg>` (index in [`TITLE_SAMPLERS`])
+/// for every entry of `samplers`, or `None` if any entry is unlisted or two
+/// entries map to the same register (which would overlap in DXIL `dx.resources`).
+pub fn canonical_sampler_regs(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
+    let mut regs = Vec::with_capacity(samplers.len());
+    for s in samplers {
+        let idx = title_sampler_index(s)?;
+        if regs.contains(&idx) {
+            return None;
+        }
+        regs.push(idx);
+    }
+    Some(regs)
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -600,6 +700,10 @@ pub struct HostShader {
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
+    /// Fixed-slot table constant buffers promoted to dedicated root CBVs in
+    /// [`ROOT_CBV_SPACE`]: `(root_reg, table_slot, table_dword, max_bytes)` where
+    /// `root_reg >= SLOT_PROMOTED_CBV_BASE` and `max_bytes <= 65536`.
+    pub promoted_cbvs: Vec<(u8, u8, u32, u32)>,
     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_srvs: Vec<u8>,
@@ -793,6 +897,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        promoted_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
@@ -2122,11 +2227,45 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let lowered =
-        lower::with_idle_lds_reads(by_hash::idle_lds_reads_of(hash), || lower::lower(&parts));
+    let idle_lds = by_hash::idle_lds_reads_of(hash);
+    #[cfg(test)]
+    let saved_rec = shader::test_recording_len();
+    let lowered = lower::with_idle_lds_reads(idle_lds, || lower::lower(&parts));
     // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
-    let loop_barriers = lower::take_loop_barriers();
+    let mut loop_barriers = lower::take_loop_barriers();
     let l = lowered?;
+    let decode_samplers = |samplers: &[[u32; 4]], cmp: u64| -> Vec<StaticSampler> {
+        samplers
+            .iter()
+            .enumerate()
+            .map(|(n, &w)| {
+                let mut s = StaticSampler::from_words(w);
+                if cmp >> n & 1 != 0 {
+                    s.filter |= 0x80;
+                }
+                s
+            })
+            .collect()
+    };
+    let mut static_samplers = decode_samplers(&l.samplers, l.cmp_samplers);
+    let l = if unified_roots_enabled()
+        && let Some(regs) = canonical_sampler_regs(&static_samplers)
+        && regs.iter().enumerate().any(|(n, &r)| r != n as u32)
+    {
+        lower::take_needs();
+        lower::take_live_quads();
+        #[cfg(test)]
+        shader::truncate_test_recording(saved_rec);
+        let remapped = shader::with_sampler_regs(&regs, || {
+            lower::with_idle_lds_reads(idle_lds, || lower::lower(&parts))
+        });
+        loop_barriers = lower::take_loop_barriers();
+        let remapped = remapped?;
+        static_samplers = decode_samplers(&remapped.samplers, remapped.cmp_samplers);
+        remapped
+    } else {
+        l
+    };
     if loop_barriers {
         LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
     }
@@ -2135,20 +2274,10 @@ fn emit_program(
         stage: native.stage,
         dxil: l.dxil,
         user_data: l.user_data,
-        static_samplers: l
-            .samplers
-            .iter()
-            .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
-            .collect(),
+        static_samplers,
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
+        promoted_cbvs: l.promoted_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
@@ -2721,6 +2850,7 @@ mod tests {
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
@@ -3442,5 +3572,31 @@ mod loop_report_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod title_sampler_tests {
+    use super::*;
+
+    #[test]
+    fn title_samplers_round_trip_and_reject_duplicates_or_unlisted() {
+        assert_eq!(TITLE_SAMPLERS.len(), 27);
+        let distinct: std::collections::HashSet<_> = TITLE_SAMPLERS.iter().collect();
+        assert_eq!(distinct.len(), TITLE_SAMPLERS.len());
+        for (i, w) in TITLE_SAMPLERS.iter().enumerate() {
+            let s = title_static_sampler(w);
+            assert_eq!(title_sampler_words(&s), *w);
+            assert_eq!(title_sampler_index(&s), Some(i as u32));
+        }
+        assert_eq!(canonical_sampler_regs(&[]), Some(Vec::new()));
+        let s4 = title_static_sampler(&TITLE_SAMPLERS[4]);
+        let s26 = title_static_sampler(&TITLE_SAMPLERS[26]);
+        assert_eq!(canonical_sampler_regs(&[s4, s26]), Some(vec![4, 26]));
+        assert_eq!(canonical_sampler_regs(&[s4, s4]), None);
+        let mut unlisted = s26;
+        unlisted.mip_lod_bias = 0.25;
+        assert_eq!(title_sampler_index(&unlisted), None);
+        assert_eq!(canonical_sampler_regs(&[s26, unlisted]), None);
     }
 }

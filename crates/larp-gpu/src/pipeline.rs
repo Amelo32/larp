@@ -73,6 +73,11 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// The original quad-mask translation, when that variant needs the same fallback.
     unreplaced_quad: OnceLock<Option<Translated>>,
+    /// Translation without table-CBV promotion, retained once if a bespoke root
+    /// signature would exceed 64 DWORDs with promoted CBVs.
+    unpromoted: OnceLock<Option<Translated>>,
+    /// Quad-mask variant of [`Self::unpromoted`].
+    unpromoted_quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -126,6 +131,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 replace_identity: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 unreplaced_quad: OnceLock::new(),
+                unpromoted: OnceLock::new(),
+                unpromoted_quad: OnceLock::new(),
             })
         })
         .clone()
@@ -254,6 +261,19 @@ impl Shader {
                 match &mut done {
                     Ok(_) if stripped => {}
                     Ok(t) => {
+                        // A shader replacement reads table CBVs via `t<SLOT_TABLES>` and
+                        // expects every table slot's `RootType::Table` entry in `user_data`.
+                        // If the cached translation promoted table CBVs (possibly eliding a
+                        // table slot from `user_data`), rebuild the unpromoted interface once
+                        // before applying the replacement.
+                        if crate::shader_replace::has(&self.hash, self.stage)
+                            && !t.host.promoted_cbvs.is_empty()
+                            && let Ok(unpromoted) = larp_shader::emit::without_promoted_cbvs(|| {
+                                larp_shader::emit::translate(&self.container)
+                            })
+                        {
+                            t.host = unpromoted;
+                        }
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
@@ -370,6 +390,46 @@ impl Shader {
         })
     }
 
+    /// The translation without table-CBV promotion, made once if a bespoke
+    /// root signature would exceed D3D12's 64-DWORD cap with promoted CBVs.
+    /// Does not touch the disk shader cache so the promoted entry stays intact.
+    pub(crate) fn translate_unpromoted(&self, quad: bool) -> Option<&Translated> {
+        let cell = if quad { &self.unpromoted_quad } else { &self.unpromoted };
+        timed(cell, || {
+            let zone = larp_tracy::zone!("shader translation (unpromoted root fallback)", "{} {}", self.stage, self.hash);
+            crate::descriptor::host::probe_view_limit();
+            let host = larp_shader::emit::without_promoted_cbvs(|| {
+                if quad {
+                    larp_shader::emit::translate_quad_masked(&self.container)
+                } else {
+                    larp_shader::emit::translate(&self.container)
+                }
+            });
+            drop(zone);
+            let host = match host {
+                Ok(host) => host,
+                Err(error) => {
+                    tracing::warn!(stage = self.stage, hash = %self.hash, %error, "shader unpromoted fallback: does not translate");
+                    return None;
+                }
+            };
+            let base = if quad { self.quad_translated() } else { self.translated() }?;
+            KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            KEPT[3].fetch_add(host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            Some(Translated {
+                host,
+                used: base.used.clone(),
+                stores: base.stores,
+                stores_by_address: base.stores_by_address,
+                stores_images: base.stores_images,
+                threads: base.threads,
+                depth_first: base.depth_first,
+                diag: base.diag,
+                replaced: false,
+            })
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(
         stage: &'static str,
@@ -394,6 +454,8 @@ impl Shader {
             replace_identity: OnceLock::new(),
             unreplaced: fallback,
             unreplaced_quad: OnceLock::new(),
+            unpromoted: OnceLock::new(),
+            unpromoted_quad: OnceLock::new(),
         })
     }
 
@@ -526,6 +588,8 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         replace_identity: OnceLock::new(),
         unreplaced: OnceLock::new(),
         unreplaced_quad: OnceLock::new(),
+        unpromoted: OnceLock::new(),
+        unpromoted_quad: OnceLock::new(),
     }))
 }
 

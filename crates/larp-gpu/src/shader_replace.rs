@@ -1234,6 +1234,16 @@ fn initialized_nvidia_shadow_info<T>(
     }
 }
 
+/// Whether the replacement folder holds a usable replacement variant for `(hash, stage)`
+/// under the active view-heap configuration.
+pub fn has(hash: &str, stage: &str) -> bool {
+    let Some(base) = entry(hash, stage) else {
+        return false;
+    };
+    o3_for_heap(wide_heap(), hash, stage, base).is_some()
+        || base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f)).is_some()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1338,6 +1348,26 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // A shader replacement reads its table constant views through `t<SLOT_TABLES>`,
+    // never through promoted root CBVs (`b244..b251`). Strip any promoted CBVs
+    // from the translation's interface and restore `SLOT_TABLES` if the
+    // replacement binds it.
+    if !with.promoted_cbvs.is_empty() {
+        with.promoted_cbvs.clear();
+        with.root_cbvs
+            .retain(|&s| s < larp_shader::emit::SLOT_PROMOTED_CBV_BASE);
+    }
+    if !with.root_srvs.contains(&SLOT_TABLES)
+        && file.bindings.iter().any(|b| {
+            b.kind == 4
+                && !b.structure
+                && b.space == ROOT_CBV_SPACE
+                && b.lower <= u32::from(SLOT_TABLES)
+                && u32::from(SLOT_TABLES) <= b.upper
+        })
+    {
+        with.root_srvs.push(SLOT_TABLES);
+    }
     // The translation reads a view's raw-view shift from the slot's `t253`
     // (`SLOT_SHIFTS`) dword, tables and the view heap alike. Replacement HLSL
     // shaders receive stripped `t252` words and still read `t253`, which the
@@ -1414,11 +1444,6 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     Some(&file.path)
 }
 
-/// Whether the folder has a usable replacement for program `hash` of `stage`.
-pub fn has(hash: &str, stage: &str) -> bool {
-    file(hash, stage).is_some()
-}
-
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {
@@ -1472,6 +1497,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        promoted_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),

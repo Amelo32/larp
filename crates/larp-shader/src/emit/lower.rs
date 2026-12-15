@@ -114,6 +114,7 @@ pub(crate) struct Lowered {
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
+    pub promoted_cbvs: Vec<(u8, u8, u32, u32)>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
@@ -1684,6 +1685,9 @@ struct Lower<'a> {
     /// ([`super::HostShader::constant_reads`]): the end of the bytes read
     /// at fixed offsets, and the reads at computed ones.
     constant_reads: BTreeMap<(u8, u32), (u32, u32)>,
+    /// Fixed-slot table constant views promoted to dedicated root CBVs
+    /// (`b244..b251` in `ROOT_CBV_SPACE`): `(table_slot, table_dword) -> (root_reg, max_bytes)`.
+    promoted_cbv_map: HashMap<(u8, u32), (u8, u32)>,
     /// Table entries (root parameter, entry) whose word the code takes as
     /// a view's slot alone, as lowered so far: a handle that does not take
     /// a list's word either way ([`Self::listed`]) was made of it; every
@@ -6065,6 +6069,50 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PROMOTE_TABLE_CBV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_promote_table_cbv(on: Option<bool>) -> Option<bool> {
+    TEST_PROMOTE_TABLE_CBV.replace(on)
+}
+
+thread_local! {
+    /// Temporarily disables table-CBV promotion on the current thread (used when
+    /// building the unpromoted interface for an HLSL shader replacement).
+    static SUPPRESS_PROMOTE_TABLE_CBV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with table-CBV promotion temporarily suppressed on the current thread.
+pub fn without_promoted_cbvs<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SUPPRESS_PROMOTE_TABLE_CBV.set(self.0);
+        }
+    }
+    let prev = SUPPRESS_PROMOTE_TABLE_CBV.replace(true);
+    let _guard = Reset(prev);
+    f()
+}
+
+/// Whether hot fixed-slot table constant buffers are promoted to dedicated
+/// root CBVs (`b244..b251` in `ROOT_CBV_SPACE`). Opt-in (default `false`);
+/// set `LARP_PROMOTE_TABLE_CBV=1` to enable.
+pub fn promote_table_cbv_enabled() -> bool {
+    if SUPPRESS_PROMOTE_TABLE_CBV.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_PROMOTE_TABLE_CBV.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_PROMOTE_TABLE_CBV"))
+}
+
 /// Default for [`ps_keep_waterfall_enabled`]; set once at device startup
 /// (`true` only on Windows AMD GPUs without native `SV_Barycentrics`, i.e.
 /// RDNA 1 / RX 5000).
@@ -7016,6 +7064,7 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             shadow_atlas_b_repacks: Vec::new(),
             constant_reads: BTreeMap::new(),
+            promoted_cbv_map: HashMap::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
@@ -7794,6 +7843,7 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, IEEE_WAVE));
         }
         self.halves_only = self.places_read_as_halves();
+        self.select_promoted_cbvs();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -8015,7 +8065,17 @@ impl<'a> Lower<'a> {
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
-        let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let mut promoted_cbvs: Vec<(u8, u8, u32, u32)> = self
+            .promoted_cbv_map
+            .iter()
+            .filter_map(|(&(table_slot, table_dword), &(root_reg, max_bytes))| {
+                root_cbvs
+                    .contains(&root_reg)
+                    .then_some((root_reg, table_slot, table_dword, max_bytes))
+            })
+            .collect();
+        promoted_cbvs.sort_unstable_by_key(|&(root_reg, ..)| root_reg);
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
@@ -8052,6 +8112,7 @@ impl<'a> Lower<'a> {
             wave_size,
             cmp_samplers,
             root_cbvs,
+            promoted_cbvs,
             root_srvs,
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
@@ -13826,6 +13887,38 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A fixed-slot table constant view promoted to a dedicated root CBV
+        // (`b244..b251` in `ROOT_CBV_SPACE`): read directly via hardware
+        // `cbufferLoadLegacy`, bypassing `t252` + heap handle + raw buffer load.
+        if let Some(base) = constant
+            && let Some(place) = self.table_place(src)
+            && let Some(&(root_reg, _)) = self.promoted_cbv_map.get(&place)
+        {
+            let h = self.s.root_cbv_handle(root_reg);
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let byte = base + 4 * k;
+                let row = match rows.get(&(byte >> 4)) {
+                    Some(&r) => r,
+                    None => {
+                        let ri = self.s.m.i32(byte >> 4);
+                        let r = self.s.op(
+                            c,
+                            "cbufferLoadLegacy.i32",
+                            Attr::ReadOnly,
+                            self.s.t.cbuf_ret,
+                            59,
+                            &[h, ri],
+                        );
+                        rows.insert(byte >> 4, r);
+                        r
+                    }
+                };
+                let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         if let Some(Placed { h, at, cbv }) = self.table_constants(src)? {
@@ -15307,6 +15400,155 @@ impl<'a> Lower<'a> {
             k += n;
         }
         out
+    }
+
+    /// Pre-scans all descriptor accesses to promote the hottest fixed-slot
+    /// table constant buffers (`s_buffer_load_dword*` with compile-time
+    /// constant offsets `<= 64 KiB`, never used as non-CBV or dynamic) into
+    /// dedicated root CBV registers (`SLOT_PROMOTED_CBV_BASE..`), fitting
+    /// inside the unified and bespoke root signature DWORD budgets
+    /// (CS: 8, PS: 5, MS: 2, VS: 2).
+    fn select_promoted_cbvs(&mut self) {
+        if !promote_table_cbv_enabled() {
+            return;
+        }
+        let mut max_slots = match self.x.native.stage {
+            HwStage::Cs => 8usize,
+            HwStage::Ps => 5usize,
+            _ => 2usize,
+        }
+        .min(super::shader::MAX_PROMOTED_CBVS);
+        // Guard bespoke root signatures unconditionally against exceeding D3D12's
+        // 64-DWORD cap (including user-data constants, title root descriptors,
+        // layer SRVs/UAVs, and partner stage budget on graphics pipelines).
+        // When unified roots are off, reserve the full bespoke per-stage layer
+        // cost (`SLOT_TABLES` + `SLOT_SHIFTS` + `SLOT_STRIDES` = 5 DW) and up to
+        // 20 DW of user data per graphics stage (`VS/MS <= 32 DW`, `PS <= 32 DW`).
+        let mut used_root_desc_slots: Vec<u8> = self
+            .x
+            .native
+            .used
+            .iter()
+            .filter(|u| u.root == RootType::Descriptor)
+            .map(|u| u.slot)
+            .collect();
+        used_root_desc_slots.sort_unstable();
+        used_root_desc_slots.dedup();
+        let used_desc_dw = used_root_desc_slots.len() * 2;
+        let unified = super::unified_roots_enabled();
+        match self.x.native.stage {
+            HwStage::Cs => {
+                // CS owns the whole 64 DW signature: reserve 24 DW for user data +
+                // 24 DW for layer descriptors (tables, shifts, strides, memory, RT,
+                // faults/pool) + `used_desc_dw` for title root descriptors.
+                let headroom = 64usize.saturating_sub(24 + used_desc_dw + 24);
+                max_slots = max_slots.min(headroom / 2);
+            }
+            HwStage::Ps => {
+                let headroom = if unified {
+                    30usize.saturating_sub(16 + used_desc_dw + 4)
+                } else {
+                    32usize.saturating_sub(20 + used_desc_dw + 5)
+                };
+                max_slots = max_slots.min(headroom / 2);
+            }
+            HwStage::Ms => {
+                let headroom = if unified {
+                    34usize.saturating_sub(18 + used_desc_dw + 4)
+                } else {
+                    32usize.saturating_sub(20 + used_desc_dw + 5)
+                };
+                max_slots = max_slots.min(headroom / 2);
+            }
+            _ => {
+                let headroom = if unified {
+                    34usize.saturating_sub(20 + used_desc_dw + 4)
+                } else {
+                    32usize.saturating_sub(20 + used_desc_dw + 5)
+                };
+                max_slots = max_slots.min(headroom / 2);
+            }
+        }
+        if max_slots == 0 {
+            return;
+        }
+        let any_table_place = |src: &Source| -> Option<(u8, u32)> {
+            let (load, first) = match src {
+                Source::Loaded { load, first } | Source::Fetched { load, first } => (load, first),
+                _ => return None,
+            };
+            let a = self.scalar.get(load)?;
+            let rp = self.x.native.layout.get(a.param)?;
+            (rp.root == RootType::Table && a.dynamic.is_none())
+                .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
+        };
+        let mut stats: HashMap<(u8, u32), (u32, u32)> = HashMap::new();
+        let mut disqualified: HashSet<(u8, u32)> = HashSet::new();
+        for d in &self.x.res.descriptors {
+            if d.role == Role::Sampler {
+                continue;
+            }
+            let eligible_load = if let Source::Loaded { load, .. } = &d.source
+                && let Some(place @ (_, dword)) = self.table_place(&d.source)
+                && dword.is_multiple_of(8)
+                && !self.x.res.waterfall.loads.contains(load)
+                && !self.scalar.get(&d.site).is_some_and(|a| a.param == CODE || a.param == MEMORY)
+                && let Some(inst) = self
+                    .x
+                    .p
+                    .blocks
+                    .get(d.site.0)
+                    .and_then(|b| b.insts.get(d.site.1))
+                && let Fields::Smem {
+                    data: Some(Operand::Scalar { .. }),
+                    offset,
+                    soffset: Operand::Scalar { code: NULL, .. },
+                    ..
+                } = &inst.fields
+                && *offset >= 0
+                && matches!(self.used_kind(&d.source), Some(u) if u.kind == ResourceType::Cbv)
+            {
+                let count = match inst.name().strip_prefix("s_buffer_load_dword") {
+                    Some("") => Some(1u32),
+                    Some("x2") => Some(2u32),
+                    Some("x4") => Some(4u32),
+                    Some("x8") => Some(8u32),
+                    Some("x16") => Some(16u32),
+                    _ => None,
+                };
+                count.and_then(|n| {
+                    let end = (*offset as u32).checked_add(4 * n)?;
+                    (end > 0 && end <= 65_536).then_some((place, end))
+                })
+            } else {
+                None
+            };
+            if let Some((place, end)) = eligible_load {
+                let e = stats.entry(place).or_insert((0, 0));
+                e.0 += 1;
+                e.1 = e.1.max(end);
+            } else {
+                for leaf in d.source.leaves() {
+                    if let Some(place) = any_table_place(leaf) {
+                        disqualified.insert(place);
+                    }
+                }
+            }
+        }
+        let mut cands: Vec<((u8, u32), u32, u32)> = stats
+            .into_iter()
+            .filter(|(p, _)| !disqualified.contains(p))
+            .map(|(p, (loads, max_end))| (p, loads, max_end))
+            .collect();
+        cands.sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (k, (place, _, max_end)) in cands.into_iter().take(max_slots).enumerate() {
+            let root_reg = super::shader::SLOT_PROMOTED_CBV_BASE + k as u8;
+            self.promoted_cbv_map.insert(place, (root_reg, max_end));
+        }
     }
 
     /// A read of the table's constant view `src` names, for

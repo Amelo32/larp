@@ -127,6 +127,7 @@ fn minimal_shader() -> HostShader {
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
+        promoted_cbvs: vec![],
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
@@ -161,6 +162,7 @@ fn sample_shader(seed: u8) -> HostShader {
             max_lod: 12.75,
         }],
         root_cbvs: vec![seed],
+        promoted_cbvs: vec![],
         root_srvs: vec![seed.wrapping_add(2)],
         root_uavs: vec![seed.wrapping_add(4)],
         root_indexed_views: vec![RootIndexedView {
@@ -1131,6 +1133,7 @@ fn encode_decode_full_roundtrip_all_fields_and_variants() {
                 },
             ],
             root_cbvs: vec![0, 7, 255],
+            promoted_cbvs: vec![],
             root_srvs: vec![1, 64, 252, 254],
             root_uavs: vec![2, 128, 253],
             root_indexed_views: (0u8..=31)
@@ -1546,6 +1549,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            promoted_cbvs: vec![],
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
@@ -1724,6 +1728,7 @@ fn sample_shader_and_meta() -> (HostShader, NativeMeta) {
         samplers: vec![[1, 2, 3, 4]],
         static_samplers: vec![StaticSampler::from_words([0x1122_3344, 0x5566_7788, 0, 0])],
         root_cbvs: vec![0, 2],
+        promoted_cbvs: vec![],
         root_srvs: vec![1],
         root_uavs: vec![3],
         root_indexed_views: vec![RootIndexedView {
@@ -1797,6 +1802,14 @@ fn vsh2_encode_decode_round_trips_all_fields() {
     let mut trailing = encoded.clone();
     trailing.push(0);
     assert!(decode_entry(&trailing).is_none());
+
+    // Entries with promoted CBVs use VSH3 and round-trip cleanly too.
+    let mut promoted_shader = shader;
+    promoted_shader.promoted_cbvs = vec![(larp_shader::emit::SLOT_PROMOTED_CBV_BASE, 1, 16, 1024)];
+    let encoded_v3 = encode_entry(&promoted_shader, &meta, code_key, facts, &rules);
+    assert_eq!(&encoded_v3[..4], b"VSH3");
+    let decoded_v3 = decode_entry(&encoded_v3).expect("valid VSH3 must decode");
+    assert_eq!(decoded_v3.shader, promoted_shader);
 }
 
 #[test]

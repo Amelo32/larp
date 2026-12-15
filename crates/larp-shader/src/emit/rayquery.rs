@@ -723,6 +723,7 @@ mod tests {
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
+            promoted_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: vec![0],
             root_indexed_views: Vec::new(),

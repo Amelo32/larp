@@ -350,6 +350,7 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         samplers: vec![],
         static_samplers: vec![StaticSampler::from_words([0; 4]); 4],
         root_cbvs: vec![],
+        promoted_cbvs: vec![],
         root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES],
         root_uavs: vec![],
         root_indexed_views: vec![],

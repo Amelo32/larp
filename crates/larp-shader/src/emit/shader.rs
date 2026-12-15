@@ -23,6 +23,13 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// First root CBV register in [`ROOT_CBV_SPACE`] reserved for promoted
+/// fixed-slot table constant buffers (`b244..b251`), keeping clear of
+/// title root CBVs (`b0..b63`).
+pub const SLOT_PROMOTED_CBV_BASE: u8 = 244;
+/// Maximum number of promoted table CBVs per stage (`8` for CS, `5` for PS, `3` for MS, `2` for VS).
+pub const MAX_PROMOTED_CBVS: usize = 8;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -394,8 +401,13 @@ pub(crate) struct Shader {
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
-    /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
+    /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`] (or at the
+    /// canonical registers in [`Self::sampler_regs`] when non-empty).
     pub samplers: u32,
+    /// Canonical static sampler register `s<reg>` for each immediate sampler
+    /// `0..self.samplers`, when remapped to [`super::TITLE_SAMPLERS`] indices
+    /// (empty: sequential `0..`).
+    pub sampler_regs: Vec<u32>,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
@@ -475,6 +487,7 @@ impl Shader {
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
         let entry = m.new_block();
+        let sampler_regs = SAMPLER_REGS.with(|r| r.borrow().clone());
         Shader {
             m,
             t: Types {
@@ -497,6 +510,7 @@ impl Shader {
             geometry: None,
             user_data: 0,
             samplers: 0,
+            sampler_regs,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
@@ -813,16 +827,18 @@ impl Shader {
     }
 
     /// The handle of immediate sampler `n` (a comparison sampler when its
-    /// bit in `cmp_samplers` is set).
+    /// bit in `cmp_samplers` is set). Uses its canonical register from
+    /// [`Self::sampler_regs`] when remapped, else `n`.
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+        let reg = self.sampler_regs.get(n as usize).copied().unwrap_or(n);
         let bind = [
-            self.m.i32(n),
-            self.m.i32(n),
+            self.m.i32(reg),
+            self.m.i32(reg),
             self.m.i32(SAMPLER_SPACE),
             self.m.i8(3), // sampler
         ];
         let bind = self.m.aggregate(self.t.bind, &bind);
-        let (i, f) = (self.m.i32(n), self.m.bool(false));
+        let (i, f) = (self.m.i32(reg), self.m.bool(false));
         let h = self.op(
             block,
             "createHandleFromBinding",
@@ -1256,13 +1272,14 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for n in 0..self.samplers {
+                    let reg = self.sampler_regs.get(n as usize).copied().unwrap_or(n);
                     let kind = (self.cmp_samplers >> n & 1) as u32;
                     let ops = vec![
                         Some(i32c(&mut self, n)),
                         Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, SAMPLER_SPACE)),
-                        Some(i32c(&mut self, n)),
+                        Some(i32c(&mut self, reg)),
                         Some(i32c(&mut self, 1)),
                         // Sampler kind: 1 comparison.
                         Some(i32c(&mut self, kind)),
@@ -1272,7 +1289,7 @@ impl Shader {
                     bindings.push(Binding {
                         kind: 1,
                         space: SAMPLER_SPACE,
-                        register: n,
+                        register: reg,
                         dxil_kind: 14,
                         count: 1,
                     });
@@ -1779,6 +1796,81 @@ mod tests {
             assert_ne!(off, on, "discard did not change DXIL, single={single}");
             eprintln!("single={single}: off={} bytes, on={} bytes", off.len(), on.len());
         }
+    }
+
+    #[test]
+    fn canonical_sampler_regs_remap_psv0_bindings() {
+        let dxil = with_sampler_regs(&[4, 0], || {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.samplers = 2;
+            s.cmp_samplers = 1; // sampler 0 is comparison, sampler 1 is normal
+            let b = s.entry;
+            let _s0 = s.sampler_handle(b, 0);
+            let _s1 = s.sampler_handle(b, 1);
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        });
+        let c = crate::dxbc::Container::parse(&dxil).expect("valid container");
+        let psv = c.part(crate::dxbc::FourCC::PSV0).expect("PSV0 part").data;
+        let word = |at: usize| u32::from_le_bytes(psv[at..at + 4].try_into().unwrap());
+        let info = word(0) as usize;
+        let count = word(4 + info) as usize;
+        let stride = word(8 + info) as usize;
+        let mut sampler_regs = Vec::new();
+        for i in 0..count {
+            let at = 12 + info + i * stride;
+            let kind = word(at);
+            let space = word(at + 4);
+            let lower = word(at + 8);
+            let upper = word(at + 12);
+            if kind == 1 {
+                assert_eq!(space, SAMPLER_SPACE);
+                assert_eq!(lower, upper);
+                sampler_regs.push(lower);
+            }
+        }
+        assert_eq!(sampler_regs, vec![4, 0]);
+    }
+}
+
+thread_local! {
+    /// Canonical static sampler registers applied to any [`Shader`] constructed
+    /// inside [`with_sampler_regs`].
+    static SAMPLER_REGS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with `regs` as the canonical static sampler register map (`s<regs[n]>`)
+/// for any [`Shader`] constructed during `f`.
+pub(crate) fn with_sampler_regs<T>(regs: &[u32], f: impl FnOnce() -> T) -> T {
+    struct Reset(Vec<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SAMPLER_REGS.with(|r| *r.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = SAMPLER_REGS.with(|r| std::mem::replace(&mut *r.borrow_mut(), regs.to_vec()));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn test_recording_len() -> (usize, Option<usize>) {
+    (
+        HEAP_HANDLES.with(|h| h.borrow().len()),
+        RECORDED.with(|r| r.borrow().as_ref().map(Vec::len)),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn truncate_test_recording(saved: (usize, Option<usize>)) {
+    HEAP_HANDLES.with(|h| h.borrow_mut().truncate(saved.0));
+    if let Some(len) = saved.1 {
+        RECORDED.with(|r| {
+            if let Some(all) = r.borrow_mut().as_mut() {
+                all.truncate(len);
+            }
+        });
     }
 }
 
