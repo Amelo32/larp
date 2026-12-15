@@ -119,3 +119,34 @@ limit). The card has about 20% to spare: settings that cost card time (render sc
 options) are nearly free here and only cost where the card is the limit. The title's own Sleep calls
 per frame: Sleep(11) 2.0 calls 22.8 ms, Sleep(14) 1.5 calls 20.8 ms, Sleep(2) 7.5 calls 12.5 ms
 (threads added up; which threads are on the frame's critical path is not known yet).
+
+### Record priority and deferred lists at the save's spot (RTX 5080, Ryzen 7 9850X3D 8c/16t, 2026-12-15)
+
+The spot is limited by the title's CPU (section above), so the two existing CPU-side switches were A/B'd against
+the default: `LARP_OPT_RECORD_PRIORITY=1` and `LARP_DEFER_LISTS=1`. Installed `bin\larp.exe`,
+`LARP_SETTINGS_SET=bench`, 1 warm-up (defer) + 9 runs of 180 s ordered base, prio, defer, defer, prio, base, base,
+prio, defer; 5 s windows with the card ≥50% busy.
+
+| run | arm | fps | p99 ms | card ms a frame |
+|---|---|---|---|---|
+| 2 | default | 40.8 | 27.1 | 18.39 |
+| 3 | record priority | 40.0 | 27.5 | 18.37 |
+| 4 | deferred lists | 45.4 | 23.5 | 16.65 |
+| 5 | deferred lists | 43.9 | 24.3 | 17.24 |
+| 6 | record priority | 43.1 | 25.2 | 16.55 |
+| 7 | default | 44.7 | 24.4 | 16.98 |
+| 8 | default | 45.4 | 24.0 | 16.74 |
+| 9 | record priority | 44.0 | 24.8 | 17.20 |
+| 10 | deferred lists | 46.2 | 23.6 | 16.52 |
+
+- The first two measured runs after the warm-up are ~4 fps / ~1.5 ms card slower whatever the arm (same in the two
+  earlier A/Bs tonight: run 2 was always the slowest). Next time use 2 warm-ups. Leaving runs 2–3 out:
+  default 44.7 / 45.4 fps (p99 24.4 / 24.0), deferred lists 45.4 / 43.9 / 46.2 (p99 23.5 / 24.3 / 23.6),
+  record priority 43.1 / 44.0 (p99 25.2 / 24.8).
+- **Deferred lists:** at most +0.5 fps and −0.5 ms p99, inside the run-to-run spread. Not a clear win here, but no
+  loss either; worth a longer run (more cores idle on a 9850X3D than the doc's 3700X case). Note with it on, the
+  card's phases are numbered differently in the log (`phase 15: scene`, no `phase 1: lighting`) and the per-program
+  card times mostly read 0, so per-program comparisons against it are not meaningful.
+- **Record priority:** no gain on this 8-core X3D (−1 fps, +0.8 ms p99, inside noise). The doc's −3.6 ms was a
+  Ryzen 7 3700X; this CPU has the headroom already.
+- Neither is worth turning on by default for this machine from this data.
