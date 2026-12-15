@@ -51,6 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
+use std::cell::RefCell;
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -186,20 +188,38 @@ pub struct Region {
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
-pub(crate) struct Queued {
-    pub(crate) buffer: ID3D12Resource,
+pub(crate) struct Queued<B = ID3D12Resource> {
+    pub(crate) buffer: B,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// Original standalone upload size, charged only on its last surviving
+    /// copy. An arena owns its backing independently of these copies.
+    own_bytes: u64,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
     /// [`Staging::taken`] decrements `waiting` once per cut.
+    /// [`drain_for_send`] captures each entry's `(arena, pieces)`
+    /// before rewriting `queued`, so retirement stays exact whatever it
+    /// drops or trims.
     pieces: u32,
+}
+
+impl<B> Queued<B> {
+    fn new(buffer: B, offset: u64, arena: Option<usize>, at: u64, len: u64) -> Self {
+        let own_bytes = if arena.is_none() { len } else { 0 };
+        Self { buffer, offset, arena, at, len, own_bytes, pieces: 1 }
+    }
+
+    /// Bytes to charge to the reaper for this copy's upload backing.
+    pub(crate) fn retired_bytes(&self) -> usize {
+        usize::try_from(self.own_bytes).unwrap_or(usize::MAX)
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn test_upload(buffer: ID3D12Resource, len: u64) -> Queued {
-    Queued { buffer, offset: 0, arena: None, at: 0, len, pieces: 1 }
+    Queued::new(buffer, 0, None, 0, len)
 }
 
 /// The card buffer and what it is of.
@@ -619,6 +639,19 @@ fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 
+/// Since the last frame line, with diagnostics: copies the merge dropped
+/// (wholly covered by later copies) and their bytes, and copies trimmed or
+/// split by it and the overlapped bytes saved ([`merge_queued_unlocked`]).
+#[cfg(feature = "diagnostics")]
+static MERGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(feature = "diagnostics")]
+mod merged {
+    pub(super) const DROPPED: usize = 0;
+    pub(super) const DROPPED_BYTES: usize = 1;
+    pub(super) const TRIMMED: usize = 2;
+    pub(super) const SAVED_BYTES: usize = 3;
+}
+
 /// Upload buffers made for the feed since the start: arenas, buffers of
 /// their own; and their bytes.
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -673,6 +706,321 @@ fn can_coalesce_span(
     } else {
         None
     }
+}
+
+/// One piece of the merged cover ([`merge_cover_sweep`]): the destination
+/// `[at, at + len)` of the card buffer, cut `skip` bytes into queued entry
+/// `from` (0 = oldest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoverPiece {
+    from: usize,
+    at: u64,
+    skip: u64,
+    len: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SweepEvent {
+    pos: u64,
+    is_end: bool,
+    idx: usize,
+}
+
+struct ScatterScratch<S> {
+    uses: Vec<u32>,
+    slots: Vec<Option<S>>,
+}
+
+impl<S> ScatterScratch<S> {
+    const fn new() -> Self {
+        Self { uses: Vec::new(), slots: Vec::new() }
+    }
+}
+
+/// [`merge_queued_unlocked`] reuses thread-local sweep and scatter scratch.
+/// Scattering returns a fresh `Vec<Queued>` and drains `scatter.slots` so
+/// no COM handles remain in thread-local storage.
+struct MergeScratch {
+    events: Vec<SweepEvent>,
+    active: BinaryHeap<usize>,
+    removed: Vec<bool>,
+    cover_out: Vec<CoverPiece>,
+    scatter: ScatterScratch<Queued>,
+    #[cfg(feature = "diagnostics")]
+    cover_emitted: Vec<u64>,
+}
+
+impl MergeScratch {
+    const fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            active: BinaryHeap::new(),
+            removed: Vec::new(),
+            cover_out: Vec::new(),
+            scatter: ScatterScratch::new(),
+            #[cfg(feature = "diagnostics")]
+            cover_emitted: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static MERGE_SCRATCH: RefCell<MergeScratch> = const { RefCell::new(MergeScratch::new()) };
+}
+
+/// Computes the minimal disjoint last-writer-wins cover of `entries`
+/// (chronological order, each a destination `[at, at + len)`), into `out`:
+/// one piece per surviving byte range, sorted ascending by `at`. Each byte is
+/// taken from the newest entry that covers it, so a later entry drops or cuts
+/// every earlier one it overlaps. No gap is ever bridged: every piece lies
+/// inside some entry, so nothing can touch a `cards_own` range no entry
+/// covers. `events`, `active`, `removed`, and `out` are reused scratch, cleared
+/// here. Runs in O(N log N) via a coordinate sweep over endpoints with a
+/// max-heap keyed by chronological index.
+fn merge_cover_sweep<T>(
+    entries: &[T],
+    at_len: impl Fn(&T) -> (u64, u64),
+    events: &mut Vec<SweepEvent>,
+    active: &mut BinaryHeap<usize>,
+    removed: &mut Vec<bool>,
+    out: &mut Vec<CoverPiece>,
+) {
+    out.clear();
+    events.clear();
+    active.clear();
+    if entries.is_empty() {
+        return;
+    }
+
+    for (i, e) in entries.iter().enumerate() {
+        let (at, len) = at_len(e);
+        if len == 0 {
+            continue;
+        }
+        let stop = at.saturating_add(len);
+        if stop <= at {
+            continue;
+        }
+        events.push(SweepEvent { pos: at, is_end: false, idx: i });
+        events.push(SweepEvent { pos: stop, is_end: true, idx: i });
+    }
+    if events.is_empty() {
+        return;
+    }
+
+    events.sort_unstable_by_key(|ev| ev.pos);
+    removed.clear();
+    removed.resize(entries.len(), false);
+
+    let n = events.len();
+    let mut k = 0;
+    while k < n {
+        let pos = events[k].pos;
+        while k < n && events[k].pos == pos {
+            let ev = events[k];
+            if ev.is_end {
+                removed[ev.idx] = true;
+            } else {
+                active.push(ev.idx);
+            }
+            k += 1;
+        }
+        while let Some(&top) = active.peek() {
+            if removed[top] {
+                active.pop();
+            } else {
+                break;
+            }
+        }
+        if k < n
+            && let Some(&winner) = active.peek()
+        {
+            let span_len = events[k].pos - pos;
+            let (winner_at, _) = at_len(&entries[winner]);
+            if let Some(last) = out.last_mut()
+                && last.from == winner
+                && last.at + last.len == pos
+            {
+                last.len += span_len;
+                continue;
+            }
+            out.push(CoverPiece {
+                from: winner,
+                at: pos,
+                skip: pos - winner_at,
+                len: span_len,
+            });
+        }
+    }
+}
+
+/// Scatters `sources` across `cover` while moving the last surviving piece of
+/// each source instead of cloning, and forwarding wholly unused sources to
+/// `on_unused`.
+fn scatter_cover<S, D>(
+    sources: impl IntoIterator<Item = S>,
+    cover: &[CoverPiece],
+    scratch: &mut ScatterScratch<S>,
+    mut on_split: impl FnMut(&S, CoverPiece) -> D,
+    mut on_last: impl FnMut(S, CoverPiece) -> D,
+    mut on_unused: impl FnMut(S),
+) -> Vec<D> {
+    scratch.slots.clear();
+    scratch.slots.extend(sources.into_iter().map(Some));
+    scratch.uses.clear();
+    scratch.uses.resize(scratch.slots.len(), 0);
+    for &p in cover {
+        scratch.uses[p.from] += 1;
+    }
+    let mut out = Vec::with_capacity(cover.len());
+    for &p in cover {
+        scratch.uses[p.from] -= 1;
+        let d = if scratch.uses[p.from] == 0 {
+            let s = scratch.slots[p.from].take().expect("last cover piece source present");
+            on_last(s, p)
+        } else {
+            let s = scratch.slots[p.from].as_ref().expect("split cover piece source present");
+            on_split(s, p)
+        };
+        out.push(d);
+    }
+    for s in scratch.slots.drain(..).flatten() {
+        on_unused(s);
+    }
+    out
+}
+
+fn scatter_queued<B: Clone>(
+    queued: Vec<Queued<B>>,
+    cover_out: &[CoverPiece],
+    scatter: &mut ScatterScratch<Queued<B>>,
+) -> (Vec<Queued<B>>, Vec<B>) {
+    let mut dropped = Vec::new();
+    let out = scatter_cover(
+        queued,
+        cover_out,
+        scatter,
+        |q, p| Queued {
+            buffer: q.buffer.clone(),
+            offset: q.offset + p.skip,
+            arena: q.arena,
+            at: p.at,
+            len: p.len,
+            own_bytes: 0,
+            pieces: 1,
+        },
+        |q, p| Queued {
+            buffer: q.buffer,
+            offset: q.offset + p.skip,
+            arena: q.arena,
+            at: p.at,
+            len: p.len,
+            own_bytes: q.own_bytes,
+            pieces: 1,
+        },
+        |q| {
+            if q.arena.is_none() {
+                dropped.push(q.buffer);
+            }
+        },
+    );
+    (out, dropped)
+}
+
+/// Coalesces adjacent, contiguous, same-arena copies in `out` (already
+/// disjoint and ascending by `at`) into single copies.
+fn coalesce_merged(out: &mut Vec<Queued>) {
+    let n = out.len();
+    let mut write = 0usize;
+    for read in 0..n {
+        let merge = if write > 0 {
+            let prev = &out[write - 1];
+            let cur = &out[read];
+            if prev.buffer == cur.buffer {
+                can_coalesce_span(
+                    prev.arena,
+                    prev.offset,
+                    prev.at,
+                    prev.len,
+                    prev.pieces,
+                    cur.arena,
+                    cur.offset,
+                    cur.at,
+                    cur.len,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(merged_len) = merge {
+            let cur_pieces = out[read].pieces;
+            out[write - 1].len = merged_len;
+            out[write - 1].pieces += cur_pieces;
+            continue;
+        }
+        if write != read {
+            out.swap(write, read);
+        }
+        write += 1;
+    }
+    out.truncate(write);
+}
+
+/// Merges `queued`, in the order it was queued, into a minimal disjoint
+/// cover of the card buffer ascending by destination offset, with strict
+/// last-writer-wins outside `FEED.lock()`. Returns `(merged, dropped)` where
+/// `dropped` holds standalone upload buffers whose copy was covered away so
+/// the caller can retire them unlocked.
+fn merge_queued_unlocked(mut queued: Vec<Queued>) -> (Vec<Queued>, Vec<ID3D12Resource>) {
+    if queued.len() <= 1 {
+        return (queued, Vec::new());
+    }
+    // Fast path: already disjoint and ascending by destination — nothing
+    // is dropped or trimmed, so only adjacent coalescing remains.
+    if queued.windows(2).all(|w| w[0].at.saturating_add(w[0].len) <= w[1].at) {
+        coalesce_merged(&mut queued);
+        return (queued, Vec::new());
+    }
+
+    MERGE_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let MergeScratch {
+            events,
+            active,
+            removed,
+            cover_out,
+            scatter,
+            #[cfg(feature = "diagnostics")]
+            cover_emitted,
+        } = &mut *s;
+
+        merge_cover_sweep(&queued, |q| (q.at, q.len), events, active, removed, cover_out);
+
+        #[cfg(feature = "diagnostics")]
+        {
+            cover_emitted.clear();
+            cover_emitted.resize(queued.len(), 0);
+            for p in cover_out.iter() {
+                cover_emitted[p.from] += p.len;
+            }
+            for (i, q) in queued.iter().enumerate() {
+                let emitted = cover_emitted[i];
+                if emitted == 0 {
+                    MERGED[merged::DROPPED].fetch_add(1, Ordering::Relaxed);
+                    MERGED[merged::DROPPED_BYTES].fetch_add(q.len, Ordering::Relaxed);
+                } else if emitted < q.len {
+                    MERGED[merged::TRIMMED].fetch_add(1, Ordering::Relaxed);
+                    MERGED[merged::SAVED_BYTES].fetch_add(q.len - emitted, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let (mut out, dropped) = scatter_queued(queued, cover_out, scatter);
+        coalesce_merged(&mut out);
+        (out, dropped)
+    })
 }
 
 impl Feed {
@@ -814,7 +1162,7 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued::new(buffer, offset, arena, at, len));
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -2166,6 +2514,8 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    #[cfg(feature = "diagnostics")]
+    merge_line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -2236,6 +2586,20 @@ fn lie_line(frames: f64) {
     );
 }
 
+/// Behind [`line`], where the merge's dropped and trimmed copies were
+/// counted ([`MERGED`]), per frame.
+#[cfg(feature = "diagnostics")]
+fn merge_line(frames: f64) {
+    let m = MERGED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::debug!(
+        "the fed graphics heap's queued copies merged per frame: {:.1} dropped as wholly covered by later copies ({:.2} MB), {:.1} trimmed or split ({:.2} MB of overlapped bytes saved)",
+        m[merged::DROPPED],
+        m[merged::DROPPED_BYTES] / 1e6,
+        m[merged::TRIMMED],
+        m[merged::SAVED_BYTES] / 1e6,
+    );
+}
+
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
@@ -2289,17 +2653,30 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     };
     QUEUED_BYTES.store(0, Ordering::Relaxed);
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
-    let out = if guard.queued.is_empty() {
+    let queued = std::mem::take(&mut guard.queued);
+    // Capture staging cuts under the lock, then release `FEED` before merging
+    // or retiring any dropped standalone upload buffers.
+    let buffer = if queued.is_empty() {
         None
     } else {
-        let queued = std::mem::take(&mut guard.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-        guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
+        guard.heap.as_ref().map(|h| h.shadow.buffer.clone())
     };
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
     drop(made);
-    out
+    let buffer = buffer?;
+    let (merged, dropped) = merge_queued_unlocked(queued);
+    // Standalone upload buffers whose copy was dropped entirely, retired
+    // unlocked (their copy never ran, but the buffer is not an arena's).
+    for buf in dropped {
+        crate::host::retire(buf);
+    }
+    if merged.is_empty() {
+        None
+    } else {
+        Some((merged, buffer))
+    }
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
@@ -3053,5 +3430,244 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    /// Replays `entries` (chronological) byte-for-byte into a buffer: later
+    /// entries overwrite earlier ones (last-writer-wins). Each entry writes
+    /// its own value `entry + 1`, so a wrong source is visible.
+    fn naive_replay(entries: &[(u64, u64)]) -> Vec<u8> {
+        let total = entries.iter().map(|&(a, l)| a + l).max().unwrap_or(0) as usize;
+        let mut buf = vec![0u8; total];
+        for (i, &(a, l)) in entries.iter().enumerate() {
+            let val = (i + 1) as u8;
+            buf[a as usize..(a + l) as usize].fill(val);
+        }
+        buf
+    }
+
+    /// Replays the cover `out` over `entries` into a buffer, as the emitted
+    /// copies would write it.
+    fn cover_replay(entries: &[(u64, u64)], out: &[CoverPiece]) -> Vec<u8> {
+        let total = entries.iter().map(|&(a, l)| a + l).max().unwrap_or(0) as usize;
+        let mut buf = vec![0u8; total];
+        for p in out {
+            let val = (p.from + 1) as u8;
+            buf[p.at as usize..(p.at + p.len) as usize].fill(val);
+        }
+        buf
+    }
+
+    fn merge(entries: &[(u64, u64)]) -> Vec<CoverPiece> {
+        let mut events = Vec::new();
+        let mut active = BinaryHeap::new();
+        let mut removed = Vec::new();
+        let mut out = Vec::new();
+        merge_cover_sweep(entries, |&(a, l)| (a, l), &mut events, &mut active, &mut removed, &mut out);
+        out
+    }
+
+    #[test]
+    fn drops_an_earlier_copy_wholly_covered_by_a_later_one() {
+        let entries = vec![(0u64, 100u64), (0u64, 100u64)];
+        assert_eq!(merge(&entries), vec![CoverPiece { from: 1, at: 0, skip: 0, len: 100 }]);
+    }
+
+    #[test]
+    fn trims_a_prefix_overlap() {
+        // Newer copy [80, 120) cuts the tail of older [0, 100).
+        let entries = vec![(0u64, 100u64), (80u64, 40u64)];
+        assert_eq!(
+            merge(&entries),
+            vec![
+                CoverPiece { from: 0, at: 0, skip: 0, len: 80 },
+                CoverPiece { from: 1, at: 80, skip: 0, len: 40 },
+            ]
+        );
+    }
+
+    #[test]
+    fn trims_a_suffix_overlap() {
+        // Newer copy [0, 120) cuts the head of older [100, 200).
+        let entries = vec![(100u64, 100u64), (0u64, 120u64)];
+        assert_eq!(
+            merge(&entries),
+            vec![
+                CoverPiece { from: 1, at: 0, skip: 0, len: 120 },
+                CoverPiece { from: 0, at: 120, skip: 20, len: 80 },
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_a_middle_overlap_into_left_and_right() {
+        // Newer copy [40, 60) splits older [0, 100) into [0, 40) and [60, 100).
+        let entries = vec![(0u64, 100u64), (40u64, 20u64)];
+        assert_eq!(
+            merge(&entries),
+            vec![
+                CoverPiece { from: 0, at: 0, skip: 0, len: 40 },
+                CoverPiece { from: 1, at: 40, skip: 0, len: 20 },
+                CoverPiece { from: 0, at: 60, skip: 60, len: 40 },
+            ]
+        );
+    }
+
+    #[test]
+    fn already_disjoint_ascending_cover_is_the_identity() {
+        let entries = vec![(0u64, 50u64), (50u64, 20u64), (200u64, 30u64)];
+        assert_eq!(
+            merge(&entries),
+            vec![
+                CoverPiece { from: 0, at: 0, skip: 0, len: 50 },
+                CoverPiece { from: 1, at: 50, skip: 0, len: 20 },
+                CoverPiece { from: 2, at: 200, skip: 0, len: 30 },
+            ]
+        );
+    }
+
+    #[test]
+    fn never_bridges_a_gap_between_entries() {
+        // The gap [100, 200) is written by no entry (it stands for a
+        // `cards_own` range): no piece may cover it.
+        let entries = vec![(0u64, 100u64), (200u64, 50u64)];
+        let out = merge(&entries);
+        assert_eq!(out.len(), 2);
+        for p in &out {
+            assert!(!(p.at < 200 && p.at + p.len > 100), "piece {p:?} bridged the gap");
+        }
+        assert_eq!(out[0], CoverPiece { from: 0, at: 0, skip: 0, len: 100 });
+        assert_eq!(out[1], CoverPiece { from: 1, at: 200, skip: 0, len: 50 });
+    }
+
+    #[test]
+    fn sweep_coalesces_uninterrupted_winner_across_nested_older_intervals() {
+        // Entry 2 [0, 120) stays the newest writer across older nested intervals
+        // [0, 100), [20, 40), and a zero-length noise entry, so it must collapse
+        // into one uninterrupted CoverPiece with zero splits.
+        let entries = vec![(0u64, 100u64), (20u64, 20u64), (50u64, 0u64), (0u64, 120u64)];
+        assert_eq!(merge(&entries), vec![CoverPiece { from: 3, at: 0, skip: 0, len: 120 }]);
+    }
+
+    #[test]
+    fn scatter_cover_moves_unsplit_and_frees_dropped_without_retaining_slots() {
+        // 0: dropped completely
+        // 1: split into 2 pieces -> 1 clone + 1 move
+        // 2: single surviving piece -> 0 clones + 1 move
+        let entries = vec![(0u64, 10u64), (0u64, 100u64), (40u64, 20u64)];
+        let cover = merge(&entries);
+        assert_eq!(cover.len(), 3);
+
+        let mut scratch = ScatterScratch::new();
+        let mut splits = 0usize;
+        let mut moves = 0usize;
+        let mut dropped = Vec::new();
+        let out = scatter_cover(
+            0usize..3usize,
+            &cover,
+            &mut scratch,
+            |&src, p| {
+                splits += 1;
+                (src, p.at, p.len)
+            },
+            |src, p| {
+                moves += 1;
+                (src, p.at, p.len)
+            },
+            |src| dropped.push(src),
+        );
+        assert!(scratch.slots.is_empty(), "scatter_cover must leave zero sources in TLS slots");
+        assert_eq!(dropped, vec![0]);
+        assert_eq!(splits, 1, "only the first half of split entry 1 may clone");
+        assert_eq!(moves, 2, "final piece of split entry 1 + single piece of entry 2 must move");
+        assert_eq!(out, vec![(1, 0, 40), (2, 40, 20), (1, 60, 40)]);
+    }
+
+    fn overwrite_standalone(len: u64, at: u64, bytes: u64) -> Vec<Queued<u8>> {
+        let queued = vec![Queued::new(0, 0, None, 0, len), Queued::new(1, 0, Some(0), at, bytes)];
+        let cover = merge(&[(0, len), (at, bytes)]);
+        let (out, dropped) = scatter_queued(queued, &cover, &mut ScatterScratch::new());
+        assert!(dropped.is_empty());
+        out
+    }
+
+    #[test]
+    fn trimmed_standalone_retires_the_full_backing() {
+        let len = 80 << 20;
+        let out = overwrite_standalone(len, 0, len - 4096);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].retired_bytes(), 0);
+        assert_eq!((out[1].buffer, out[1].len), (0, 4096));
+        assert_eq!(out[1].retired_bytes(), len as usize);
+    }
+
+    #[test]
+    fn split_standalone_retires_the_full_backing_once() {
+        let out = overwrite_standalone(100, 40, 20);
+        let pieces: Vec<_> = out.iter().filter(|q| q.arena.is_none()).collect();
+        assert_eq!(pieces.len(), 2);
+        assert_eq!((pieces[0].len, pieces[1].len), (40, 40));
+        assert_eq!(pieces[0].retired_bytes(), 0);
+        assert_eq!(pieces[1].retired_bytes(), 100);
+        assert_eq!(out.iter().map(Queued::retired_bytes).sum::<usize>(), 100);
+    }
+
+    #[test]
+    fn retirement_capture_takes_every_cut_even_for_dropped_copies() {
+        // The drain captures `(arena, pieces)` from every original entry
+        // before the merge, then takes them; the merge's drops and trims must
+        // not reduce the number of staging cuts retired (this mirrors the
+        // capture in `drain_for_send` and `take_queued_pieces`).
+        let original: Vec<(Option<usize>, u32)> = vec![
+            (Some(0), 3), // dropped by the merge
+            (Some(0), 2), // kept
+            (Some(1), 1), // split (still one cut)
+            (None, 1),    // standalone, retired via its buffer
+        ];
+        let mut waiting = [0u32; 2];
+        for &(arena, pieces) in &original {
+            if let Some(i) = arena {
+                waiting[i] += pieces;
+            }
+        }
+        let mut taken = [0u32; 2];
+        take_queued_pieces(&original, |&(arena, pieces)| (arena, pieces), |arena| {
+            if let Some(i) = arena {
+                assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
+                waiting[i] -= 1;
+                taken[i] += 1;
+            }
+        });
+        assert_eq!(waiting, [0, 0]);
+        assert_eq!(taken, [5, 1]);
+    }
+
+    #[test]
+    fn merge_cover_matches_naive_last_writer_wins_randomized() {
+        let mut seed = 0xDEAD_BEEF_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..400 {
+            let n = 1 + (next() % 80) as usize;
+            let mut entries = Vec::with_capacity(n);
+            for _ in 0..n {
+                let at = next() % 4096;
+                let len = 1 + next() % 512;
+                entries.push((at, len));
+            }
+            let out = merge(&entries);
+            for w in out.windows(2) {
+                assert!(w[0].at + w[0].len <= w[1].at, "pieces overlapped: {w:?}");
+            }
+            assert_eq!(cover_replay(&entries, &out), naive_replay(&entries), "entries: {entries:?}");
+        }
     }
 }
