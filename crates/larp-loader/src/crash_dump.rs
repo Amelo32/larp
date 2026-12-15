@@ -58,7 +58,9 @@
 //! this was moved out, when `LARP_CRASH_DUMP_INSIDE=1` asks for it, under
 //! Wine (its `MiniDumpWriteDump` of another process is not known to work
 //! there), or when the helper cannot be started. That way keeps the risk
-//! described above: a dump that never ends can hang the process.
+//! described above: a dump that never ends can hang the process. Chosen
+//! from the start (the switch, Wine), it also keeps the faulting thread's
+//! wait as it was before there was a helper ([`Kind::fault_wait_ms`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -126,9 +128,16 @@ impl Kind {
         }
     }
 
-    /// How long the faulting thread waits for the dump thread.
-    fn fault_wait_ms(self) -> u32 {
-        self.wait_ms() + FAULT_SLACK_MS
+    /// How long the faulting thread waits for the dump thread. With a
+    /// helper (`outside`), longer than the dump thread waits for the
+    /// helper, so that each ends on its own first. With the dump written in
+    /// the process from the start (`LARP_CRASH_DUMP_INSIDE`, Wine) nobody
+    /// waits for anybody else, and the wait is what it was before there was
+    /// a helper: the dump's own limit. (A helper that did not start leaves
+    /// the longer wait: that dump, written in the process after all, is
+    /// given a minute more than those.)
+    fn fault_wait_ms(self, outside: bool) -> u32 {
+        if outside { self.wait_ms() + FAULT_SLACK_MS } else { self.wait_ms() }
     }
 
     /// The word the helper's command line gives it in.
@@ -717,6 +726,8 @@ unsafe fn exception_code(process: HANDLE, pointers: usize) -> Option<u32> {
 /// The parked dump thread and what passes between it and the faulting one.
 struct Worker {
     kind: Kind,
+    /// Whether a helper was chosen to write the dump from outside.
+    outside: bool,
     /// Set by the faulting thread: write the dump.
     ask: Event,
     /// Set by the dump thread: written, or not.
@@ -729,6 +740,7 @@ impl Worker {
     fn new(kind: Kind) -> Result<Self, String> {
         Ok(Self {
             kind,
+            outside: false,
             ask: Event::new()?,
             done: Event::new()?,
             request: Mutex::default(),
@@ -740,7 +752,8 @@ impl Worker {
     /// it has `helper` write the dump, or writes it itself if there is none
     /// or it does not start. Never freed: it lives for the process.
     fn start(folder: PathBuf, kind: Kind, helper: Option<Helper>) -> Result<&'static Worker, String> {
-        let worker: &'static Worker = Box::leak(Box::new(Worker::new(kind)?));
+        let worker: &'static Worker =
+            Box::leak(Box::new(Worker { outside: helper.is_some(), ..Worker::new(kind)? }));
         std::thread::Builder::new()
             .name("larp-crash-dump".into())
             .stack_size(STACK)
@@ -883,7 +896,7 @@ pub(crate) unsafe fn write(info: *const EXCEPTION_POINTERS) -> Result<(PathBuf, 
     let thread = unsafe { GetCurrentThreadId() };
     // SAFETY: forwarded from the caller; the exception is being dispatched
     // on this thread, and `dump` keeps only its own copy of it.
-    unsafe { worker.dump(thread, info, worker.kind.fault_wait_ms()) }
+    unsafe { worker.dump(thread, info, worker.kind.fault_wait_ms(worker.outside)) }
 }
 
 /// Seconds since 1970, for the dump's name.
@@ -1006,6 +1019,23 @@ mod tests {
         assert_eq!(Kind::parse(Some("0")), Kind::Off);
         assert_eq!(Kind::parse(Some("off")), Kind::Off);
         assert_eq!(Kind::parse(Some("what")), Kind::Small);
+    }
+
+    /// Each waits longer than the one it waits for; with no helper chosen
+    /// the faulting thread waits as long as it did before there was one.
+    #[test]
+    fn wait_budgets() {
+        for (kind, limit) in [(Kind::Small, 2 * 60 * 1000), (Kind::Full, 20 * 60 * 1000)] {
+            assert_eq!(kind.wait_ms(), limit);
+            assert_eq!(kind.fault_wait_ms(false), limit);
+            // The helper, then the dump thread, then the faulting thread.
+            let dump_thread = limit + HELPER_SLACK_MS;
+            assert!(limit < dump_thread && dump_thread < kind.fault_wait_ms(true));
+            assert_eq!(kind.fault_wait_ms(true), limit + 60 * 1000);
+        }
+        let helper = Helper::new(Path::new("larp.exe"), String::new());
+        assert!(Worker::start(PathBuf::new(), Kind::Small, Some(helper)).unwrap().outside);
+        assert!(!Worker::start(PathBuf::new(), Kind::Small, None).unwrap().outside);
     }
 
     fn folder(name: &str) -> PathBuf {
