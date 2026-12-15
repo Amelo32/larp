@@ -168,10 +168,10 @@
 //! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
 //! textures went in six seconds with the use unchanged, and nothing was
 //! kept after). The store checks the budget once a frame when a texture is
-//! kept or a submission is sent, and when [`submission`] resamples host
-//! memory. The bytes dropped count as free until their textures can have
-//! gone. Nothing a user holds is dropped. The title's pool count never
-//! holds a kept texture: the release counts as before.
+//! kept or a submission is sent, and when [`submission`] sees a newer card
+//! reading or resamples host memory. The bytes dropped count as free until
+//! their textures can have gone. Nothing a user holds is dropped. The title's
+//! pool count never holds a kept texture: the release counts as before.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
@@ -1740,6 +1740,8 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
+    /// The count from [`crate::cardmem::room`] that supplied this limit.
+    card_look: u64,
     /// The kept-side ceiling at that look (zero without a budget or override).
     limit: u64,
     /// Bytes still needed from later releases to satisfy that look's reserve.
@@ -1839,7 +1841,8 @@ impl Store {
         let frame = crate::frame::current();
         let budget = || {
             let _zone = larp_tracy::zone_fine!("mips: check card memory budget");
-            (crate::cardmem::figures(), kept_cap())
+            let (figures, look) = crate::cardmem::figures_with_room_look();
+            (figures, kept_cap(), look)
         };
         let heap_bytes = || {
             let _zone = larp_tracy::zone_fine!("mips: check texture heap usage");
@@ -1851,7 +1854,7 @@ impl Store {
     fn trim_with(
         &mut self,
         frame: u64,
-        budget: impl FnOnce() -> (Option<crate::cardmem::Figures>, Option<u64>),
+        budget: impl FnOnce() -> (Option<crate::cardmem::Figures>, Option<u64>, u64),
         finished: impl FnOnce() -> u64,
         heap_bytes: impl FnOnce() -> Option<[u64; 2]>,
         mut drop_oldest: impl FnMut(&mut Self, crate::cardmem::KeptDrop) -> Option<u64>,
@@ -1868,7 +1871,8 @@ impl Store {
         }
         // Even an empty submission must cache the ceiling and any deficit
         // so later releases don't have to query the card on a worker.
-        let (figures, cap) = budget();
+        let (figures, cap, look) = budget();
+        self.card_look = look;
         (self.limit, self.high_tier) =
             kept_limit(figures.map(|f| f.target()), self.headroom, self.high_tier, cap);
         self.looked = Some(frame);
@@ -2095,6 +2099,7 @@ mod kept_cap_tests {
 
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
+    const LARGE_CARD: crate::cardmem::Figures = crate::cardmem::Figures { budget: 24 * GIB, system: 24 * GIB, used: 0 };
     const HEALTHY: MemoryHeadroom = MemoryHeadroom {
         total_ram: 30 * GIB,
         avail_ram: 8 * GIB,
@@ -2104,18 +2109,19 @@ mod kept_cap_tests {
     #[derive(Default)]
     struct FrozenFrame {
         mips: Mutex<Option<Mips>>,
-        trimmed: AtomicU64,
+        trimmed: super::SubmissionTrim,
         next: AtomicU64,
         below_min_ram: AtomicBool,
         ram_queries: usize,
         commit_queries: usize,
         figures_queries: usize,
         locks: usize,
+        card_look: u64,
     }
 
     impl FrozenFrame {
         // The title frame stays fixed while submission time advances.
-        const FRAME: u64 = 3;
+        const FRAME: u64 = 7;
 
         fn store(&mut self) -> &mut Store {
             &mut self.mips.get_mut().unwrap().get_or_insert_with(Mips::default).store
@@ -2130,16 +2136,18 @@ mod kept_cap_tests {
             store.kept_bytes = 2 * GIB;
         }
 
-        fn trim(store: &mut Store, cap: Option<u64>, figures_queries: &mut usize) {
-            let budget = || {
-                *figures_queries += 1;
-                let figures = crate::cardmem::Figures { budget: 24 * GIB, system: 24 * GIB, used: 0 };
-                (Some(figures), cap)
-            };
-            store.trim_with(Self::FRAME, budget, || 0, || panic!("no card pressure"), |s, _| drop_texture(s, Self::FRAME));
+        fn submit(&mut self, now_ms: u64, reading: MemoryHeadroom, cap: Option<u64>) {
+            self.submit_with_card(now_ms, reading, cap, Some(LARGE_CARD), 512 * MIB);
         }
 
-        fn submit(&mut self, now_ms: u64, reading: MemoryHeadroom, cap: Option<u64>) {
+        fn submit_with_card(
+            &mut self,
+            now_ms: u64,
+            reading: MemoryHeadroom,
+            cap: Option<u64>,
+            figures: Option<crate::cardmem::Figures>,
+            bytes: u64,
+        ) {
             let sample = || super::sample_headroom_with(
                 cap,
                 &self.below_min_ram,
@@ -2162,9 +2170,15 @@ mod kept_cap_tests {
                 self.locks += 1;
                 Self::FRAME
             };
-            let trim = |store: &mut Store| Self::trim(store, cap, &mut self.figures_queries);
-            super::submission_with(&self.trimmed, Self::FRAME, sample, |sample| {
-                super::trim_store_for_submission(&self.mips, &self.trimmed, sample, recheck, trim);
+            let trim = |store: &mut Store| {
+                let budget = || {
+                    self.figures_queries += 1;
+                    (figures, cap, self.card_look)
+                };
+                store.trim_with(Self::FRAME, budget, || 0, || Some([0, 0]), |s, _| drop_bytes(s, Self::FRAME, bytes));
+            };
+            super::submission_with(&self.trimmed, Self::FRAME, || self.card_look, sample, |sample| {
+                super::trim_store_for_submission(&self.mips, &self.trimmed, sample, recheck, || self.card_look, trim);
             });
         }
     }
@@ -2180,26 +2194,93 @@ mod kept_cap_tests {
 
     // Model the kept side and pending drops without allocating GPU textures.
     fn drop_texture(store: &mut Store, frame: u64) -> Option<u64> {
-        store.kept.pop_first()?;
-        store.kept_bytes -= 512 * MIB;
-        store.going.push_back((frame, frame, 512 * MIB));
-        Some(512 * MIB)
+        drop_bytes(store, frame, 512 * MIB)
     }
 
-    fn keep_texture(store: &mut Store, index: u32) {
+    fn drop_bytes(store: &mut Store, frame: u64, bytes: u64) -> Option<u64> {
+        store.kept.pop_first()?;
+        store.kept_bytes -= bytes;
+        store.going.push_back((frame, frame, bytes));
+        Some(bytes)
+    }
+
+    fn keep_texture(store: &mut Store, index: u32, bytes: u64) {
         store.kept.insert(u64::from(index), Name { path: 0, index, first: 0 });
-        store.kept_bytes += 512 * MIB;
+        store.kept_bytes += bytes;
     }
 
     fn worker_release(store: &mut Store, frame: u64, index: u32) {
-        keep_texture(store, index);
+        worker_release_bytes(store, frame, index, 512 * MIB);
+    }
+
+    fn worker_release_bytes(store: &mut Store, frame: u64, index: u32, bytes: u64) {
+        keep_texture(store, index, bytes);
         store.trim_with(
             frame,
             || panic!("worker queried the card budget"),
             || panic!("worker checked finished submissions"),
             || panic!("worker queried the texture heaps"),
-            |s, _| drop_texture(s, frame),
+            |s, _| drop_bytes(s, frame, bytes),
         );
+    }
+
+    const SMALL_RAM: MemoryHeadroom = MemoryHeadroom { total_ram: 16 * GIB, ..HEALTHY };
+    const CARD: crate::cardmem::Figures = crate::cardmem::Figures { budget: 8 * GIB, system: 8 * GIB, used: 7 * GIB };
+    const ENTRY: u64 = 16 * MIB;
+
+    #[test]
+    fn frozen_card_recovery_cancels_the_cached_deficit() {
+        let mut frame = FrozenFrame::default();
+        let mut card = crate::cardmem::Figures { used: 7680 * MIB, ..CARD };
+        frame.submit_with_card(0, SMALL_RAM, None, Some(card), ENTRY);
+        assert_eq!(frame.store().pressure_need, 256 * MIB);
+        for step in 1..=8 {
+            // A heap growth check refreshed the card while the title frame stood still.
+            card.used -= 64 * MIB;
+            frame.card_look += 1;
+            frame.submit_with_card(step * 250, SMALL_RAM, None, Some(card), ENTRY);
+        }
+        for index in 1..=20 {
+            worker_release_bytes(frame.store(), FrozenFrame::FRAME, index, ENTRY);
+        }
+        assert_eq!(frame.store().kept.len(), 20);
+        assert_eq!((frame.ram_queries, frame.commit_queries, frame.figures_queries, frame.locks), (1, 0, 9, 9));
+    }
+
+    #[test]
+    fn frozen_card_missing_budget_revokes_the_ceiling() {
+        for populated in [false, true] {
+            let mut frame = FrozenFrame::default();
+            frame.submit_with_card(0, SMALL_RAM, None, Some(CARD), ENTRY);
+            let release = |frame: &mut FrozenFrame| {
+                for index in 1..=20 {
+                    worker_release_bytes(frame.store(), FrozenFrame::FRAME, index, ENTRY);
+                }
+            };
+            if populated {
+                release(&mut frame);
+                assert_eq!(frame.store().kept_bytes, 320 * MIB);
+            }
+            frame.card_look += 1;
+            frame.submit_with_card(250, SMALL_RAM, None, None, ENTRY);
+            if !populated {
+                release(&mut frame);
+            }
+            assert_eq!(frame.store().kept_bytes, 0, "populated: {populated}");
+            assert_eq!((frame.ram_queries, frame.commit_queries, frame.figures_queries, frame.locks), (1, 0, 2, 2));
+        }
+    }
+
+    #[test]
+    fn frozen_card_unchanged_submissions_and_workers_skip_queries() {
+        let mut frame = FrozenFrame::default();
+        frame.submit_with_card(0, SMALL_RAM, None, Some(CARD), ENTRY);
+        for index in 1..=20 {
+            frame.submit_with_card(u64::from(index) * 250, SMALL_RAM, None, Some(CARD), ENTRY);
+            worker_release_bytes(frame.store(), FrozenFrame::FRAME, index, ENTRY);
+        }
+        assert_eq!(frame.store().kept_bytes, 320 * MIB);
+        assert_eq!((frame.ram_queries, frame.commit_queries, frame.figures_queries, frame.locks), (1, 0, 1, 1));
     }
 
     #[test]
@@ -2210,7 +2291,7 @@ mod kept_cap_tests {
             assert!(store.kept.is_empty());
             store.trim_with(
                 frame,
-                || (Some(figures), Some(0)),
+                || (Some(figures), Some(0), 0),
                 || frame - 1,
                 || panic!("no card pressure"),
                 |s, _| drop_texture(s, frame),
@@ -2245,9 +2326,9 @@ mod kept_cap_tests {
         for had_kept in [false, true] {
             let mut store = Store::default();
             if had_kept {
-                keep_texture(&mut store, 1);
+                keep_texture(&mut store, 1, 512 * MIB);
             }
-            store.trim_with(1, || (None, None), || 0, || panic!("no card budget"), |s, _| drop_texture(s, 1));
+            store.trim_with(1, || (None, None, 0), || 0, || panic!("no card budget"), |s, _| drop_texture(s, 1));
             assert!(store.kept.is_empty());
             assert_eq!(super::WRONG[super::KEPT_NO_BUDGET].load(super::Relaxed), u64::from(had_kept));
         }
@@ -2262,7 +2343,7 @@ mod kept_cap_tests {
             let mut heap_queries = 0;
             store.trim_with(
                 frame,
-                || (Some(figures), Some(GIB)),
+                || (Some(figures), Some(GIB), 0),
                 || 0,
                 || {
                     heap_queries += 1;
@@ -2292,12 +2373,12 @@ mod kept_cap_tests {
             let mut reasons = Vec::new();
             // The first drop leaves 256 MiB of pressure for the next release.
             for index in 1..=2 {
-                keep_texture(&mut store, index);
+                keep_texture(&mut store, index, 512 * MIB);
                 store.trim_with(
                     1,
                     || {
                         assert_eq!(index, 1, "same-frame release queried the card");
-                        (Some(figures), Some(cap))
+                        (Some(figures), Some(cap), 0)
                     },
                     || 0,
                     || Some([0, 0]),
@@ -2320,11 +2401,11 @@ mod kept_cap_tests {
         for already_kept in [true, false] {
             let mut store = Store::default();
             if already_kept {
-                keep_texture(&mut store, 1);
+                keep_texture(&mut store, 1, 512 * MIB);
             }
             store.trim_with(
                 frame,
-                || (Some(figures), Some(256 * MIB)),
+                || (Some(figures), Some(256 * MIB), 0),
                 || 0,
                 || Some([0, 0]),
                 |s, _| drop_texture(s, frame),
@@ -2338,7 +2419,7 @@ mod kept_cap_tests {
             // A new frame with no pressure cancels the unsatisfied balance.
             store.trim_with(
                 frame + 1,
-                || (Some(crate::cardmem::Figures { used: 0, ..figures }), Some(GIB)),
+                || (Some(crate::cardmem::Figures { used: 0, ..figures }), Some(GIB), 0),
                 || frame,
                 || panic!("no card pressure"),
                 |s, _| drop_texture(s, frame + 1),
@@ -2435,13 +2516,13 @@ mod kept_cap_tests {
     #[test]
     fn a_late_sample_reaches_the_store_after_another_submission_trimmed() {
         let mips = super::Mutex::new(None);
-        let trimmed = super::AtomicU64::new(0);
+        let trimmed = super::SubmissionTrim::default();
         let mut checks = 0;
-        super::trim_store_for_submission(&mips, &trimmed, None, || 7, |store| {
+        super::trim_store_for_submission(&mips, &trimmed, None, || 7, || 0, |store| {
             store.looked = Some(7);
             checks += 1;
         });
-        super::trim_store_for_submission(&mips, &trimmed, Some(Some(HEALTHY)), || 7, |store| {
+        super::trim_store_for_submission(&mips, &trimmed, Some(Some(HEALTHY)), || 7, || 0, |store| {
             assert_eq!(store.looked, None);
             assert_eq!(store.headroom.map(|m| m.avail_ram), Some(8 * GIB));
             checks += 1;
@@ -2463,7 +2544,12 @@ mod kept_cap_tests {
             let mut queries = 0;
             let mut submit = |store: &mut Store, sample| {
                 store.update_headroom(sample);
-                FrozenFrame::trim(store, None, &mut queries);
+                let budget = || {
+                    queries += 1;
+                    (Some(LARGE_CARD), None, 0)
+                };
+                let frame = FrozenFrame::FRAME;
+                store.trim_with(frame, budget, || 0, || panic!("no card pressure"), |s, _| drop_texture(s, frame));
             };
             submit(&mut store, Some(stay));
             assert!(store.high_tier);
@@ -2623,64 +2709,83 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The latest title frame checked by a submission, plus one. Zero means
-/// no submission has checked the store yet.
-static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+/// Hints for skipping the lock. Only MIPS publishes the store's contents.
+#[derive(Default)]
+struct SubmissionTrim {
+    /// Latest title frame checked plus one, zero before the first submission.
+    frame: AtomicU64,
+    card_look: AtomicU64,
+}
 
-/// Check the store once per title frame and whenever host headroom is
-/// resampled. Releases enforce the latest limit without sampling the host.
+static SUBMISSION_TRIMMED: SubmissionTrim = SubmissionTrim {
+    frame: AtomicU64::new(0),
+    card_look: AtomicU64::new(0),
+};
+
+/// Check the store once per title frame and when either memory reading
+/// changes. Same-frame releases use the last check without sampling.
 pub(crate) fn submission() {
-    submission_with(&SUBMISSION_TRIMMED, crate::frame::current(), sample_headroom, |sample| {
-        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, sample, crate::frame::current, Store::trim);
+    let card_look = || crate::cardmem::room().0;
+    submission_with(&SUBMISSION_TRIMMED, crate::frame::current(), card_look, sample_headroom, |sample| {
+        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, sample, crate::frame::current, card_look, Store::trim);
     });
 }
 
 fn submission_with(
-    trimmed: &AtomicU64,
+    trimmed: &SubmissionTrim,
     frame: u64,
+    card_look: impl FnOnce() -> u64,
     sample_headroom: impl FnOnce() -> Option<Option<MemoryHeadroom>>,
     trim: impl FnOnce(Option<Option<MemoryHeadroom>>),
 ) {
     // A load can keep submitting for seconds without advancing the title frame.
     let sample = sample_headroom();
-    if sample.is_some() || trimmed.load(Relaxed) <= frame {
+    if sample.is_some() || trimmed.frame.load(Relaxed) <= frame || trimmed.card_look.load(Relaxed) != card_look() {
         trim(sample);
     }
 }
 
 fn trim_store_for_submission(
     mips: &Mutex<Option<Mips>>,
-    trimmed: &AtomicU64,
+    trimmed: &SubmissionTrim,
     sample: Option<Option<MemoryHeadroom>>,
     frame: impl FnOnce() -> u64,
+    card_look: impl FnOnce() -> u64,
     trim: impl FnOnce(&mut Store),
 ) {
     let mut mips = {
         let _wait = larp_tracy::zone_fine!("mips: acquire store for submission");
         mips.lock().unwrap_or_else(|e| e.into_inner())
     };
-    // The frame may have advanced while we waited for the store.
+    // Both the frame and the card reading can advance while waiting for MIPS.
     let checked = frame() + 1;
     let store = &mut mips.get_or_insert_with(Mips::default).store;
+    let card_changed = store.card_look != card_look();
+    if card_changed {
+        store.looked = None;
+    }
     if let Some(reading) = sample {
         store.update_headroom(reading);
     }
     // A competing submission may have trimmed with the previous reading.
-    let previous = trimmed.load(Relaxed);
-    if previous < checked || sample.is_some() {
+    let previous = trimmed.frame.load(Relaxed);
+    if previous < checked || sample.is_some() || card_changed {
         let _zone = larp_tracy::zone_fine!("mips: trim retained textures for submission");
         trim(store);
-        trimmed.store(previous.max(checked), Relaxed);
+        // The budget query itself can refresh the card. Remember precisely
+        // the look it returned, never a later one published during the trim.
+        trimmed.card_look.store(store.card_look, Relaxed);
+        trimmed.frame.store(previous.max(checked), Relaxed);
     }
 }
 
 #[test]
 fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
     let mips = Mutex::new(None);
-    let trimmed = AtomicU64::new(0);
+    let trimmed = SubmissionTrim::default();
     let mut checks = 0;
     for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
-        trim_store_for_submission(&mips, &trimmed, None, || frame, |_| checks += 1);
+        trim_store_for_submission(&mips, &trimmed, None, || frame, || 0, |_| checks += 1);
     }
     assert_eq!(checks, 3);
 }
@@ -2688,8 +2793,9 @@ fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
 #[test]
 fn concurrent_mip_submissions_recheck_under_the_store_lock() {
     let mips = Mutex::new(None);
-    let trimmed = AtomicU64::new(0);
+    let trimmed = SubmissionTrim::default();
     let frame = AtomicU64::new(0);
+    let card_look = AtomicU64::new(0);
     let checks = AtomicU64::new(0);
     let ready = std::sync::Barrier::new(3);
     let wait = std::sync::Barrier::new(3);
@@ -2698,10 +2804,14 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
         for _ in 0..2 {
             scope.spawn(|| {
                 // Both callers miss the fast path in frame zero.
-                assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
+                assert!(trimmed.frame.load(Relaxed) <= frame.load(Relaxed));
                 ready.wait();
                 wait.wait();
-                trim_store_for_submission(&mips, &trimmed, None, || frame.load(Relaxed), |_| {
+                let current = || frame.load(Relaxed);
+                let look = || card_look.load(Relaxed);
+                trim_store_for_submission(&mips, &trimmed, None, current, look, |store| {
+                    // The first budget query publishes its own new reading.
+                    store.card_look = card_look.fetch_add(1, Relaxed) + 1;
                     checks.fetch_add(1, Relaxed);
                 });
             });
@@ -2712,7 +2822,8 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
     });
 
     assert_eq!(checks.load(Relaxed), 1);
-    assert_eq!(trimmed.load(Relaxed), 2);
+    assert_eq!(trimmed.frame.load(Relaxed), 2);
+    submission_with(&trimmed, 1, || 1, || None, |_| panic!("already checked this reading"));
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
