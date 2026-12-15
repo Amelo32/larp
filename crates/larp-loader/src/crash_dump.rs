@@ -49,7 +49,8 @@
 //! ended saying it is whole ([`settle`]), so a process ended while writing
 //! (the title's watchdog, during a long `full` dump) leaves no cut-off file
 //! that looks like a dump. The newest [`KEEP`] completed dumps are kept.
-//! Interrupted writes can leave parts behind. Then the faulting thread goes
+//! Interrupted writes can leave parts behind, and so does a dump the helper
+//! said is whole whose file could not be looked at. Then the faulting thread goes
 //! on to the title's filter and the system's end of the process, as it did
 //! before.
 //!
@@ -336,20 +337,27 @@ impl Helper {
             CloseHandle(started.hProcess);
             ended
         };
-        let size = std::fs::metadata(&part).ok().map(|m| m.len());
-        Ok(match settle(ended, size, limit / 1000) {
-            Settle::Rename(size) => std::fs::rename(&part, &path)
-                .map_err(|e| format!("{} to {}: {e}", part.display(), path.display()))
-                .map(|()| {
-                    prune(folder, KEEP);
-                    (path, size)
-                }),
-            Settle::Remove(why) => {
-                let _ = std::fs::remove_file(&part);
-                Err(why)
-            }
-            Settle::Leave(why) => Err(why),
-        })
+        let size = std::fs::metadata(&part).map(|m| m.len());
+        Ok(apply(settle(ended, size, limit / 1000), &part, &path, folder))
+    }
+}
+
+/// Does to the helper's `part` in `folder` what [`settle`] decided: the
+/// dump (`path`) and its size, or why there is none.
+fn apply(settled: Settle, part: &Path, path: &Path, folder: &Path) -> Result<(PathBuf, u64), String> {
+    match settled {
+        Settle::Rename(size) => std::fs::rename(part, path)
+            .map_err(|e| format!("{} to {}: {e}", part.display(), path.display()))
+            .map(|()| {
+                prune(folder, KEEP);
+                (path.to_path_buf(), size)
+            }),
+        Settle::Remove(why) => {
+            let _ = std::fs::remove_file(part);
+            Err(why)
+        }
+        Settle::Leave(why) => Err(why),
+        Settle::Keep(why) => Err(format!("{why}; kept as {}", part.display())),
     }
 }
 
@@ -390,13 +398,19 @@ enum Settle {
     Remove(String),
     /// The helper may still be writing it: left alone, and why.
     Leave(String),
+    /// The helper said it is whole, but the file could not be looked at:
+    /// kept under its `.part` name (it may well be a dump), and why.
+    Keep(String),
 }
 
 /// The `.part` is a dump only when the helper ended saying so (exit code
 /// 0) and left a file with something in it. `ended`: what is known of the
-/// helper after a wait of `waited_s`; `size`: the part's size, if there is
-/// one.
-fn settle(ended: Ended, size: Option<u64>, waited_s: u32) -> Settle {
+/// helper after a wait of `waited_s`; `size`: the part's size, or why it
+/// could not be read. Only "no such file" means there is none: any other
+/// error says nothing of the file (a lookup can fail for a moment under a
+/// scanner or on a network drive), and a dump of hundreds of megabytes is
+/// not deleted on it.
+fn settle(ended: Ended, size: std::io::Result<u64>, waited_s: u32) -> Settle {
     match (ended, size) {
         (Ended::Running, _) => Settle::Leave(format!(
             "the dump was not written within {waited_s} s; its helper was left to finish if it can"
@@ -405,8 +419,14 @@ fn settle(ended: Ended, size: Option<u64>, waited_s: u32) -> Settle {
             "the dump's helper could not be waited for: {}; it and its file were left as they are",
             std::io::Error::from_raw_os_error(error as i32)
         )),
-        (Ended::Exit(0), Some(size)) if size > 0 => Settle::Rename(size),
-        (Ended::Exit(0), _) => Settle::Remove("the dump's helper ended without a file".into()),
+        (Ended::Exit(0), Ok(size)) if size > 0 => Settle::Rename(size),
+        (Ended::Exit(0), Ok(_)) => Settle::Remove("the dump's helper ended without a file".into()),
+        (Ended::Exit(0), Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Settle::Remove("the dump's helper ended without a file".into())
+        }
+        (Ended::Exit(0), Err(e)) => Settle::Keep(format!(
+            "the dump's helper ended saying the dump is whole, but its file could not be looked at ({e})"
+        )),
         (Ended::Exit(code), _) => Settle::Remove(format!(
             "the dump's helper failed: {} ({code:#x})",
             std::io::Error::from_raw_os_error(code as i32)
@@ -1257,14 +1277,45 @@ mod tests {
     /// A part becomes a dump only when the helper ended saying it is whole.
     #[test]
     fn named_a_dump_only_when_whole() {
-        assert_eq!(settle(Ended::Exit(0), Some(250 << 20), 150), Settle::Rename(250 << 20));
-        assert_eq!(settle(Ended::Exit(0), Some(0), 150), Settle::Remove("the dump's helper ended without a file".into()));
-        assert_eq!(settle(Ended::Exit(0), None, 150), Settle::Remove("the dump's helper ended without a file".into()));
-        let Settle::Remove(why) = settle(Ended::Exit(0x8007_0005), Some(4096), 150) else { panic!() };
+        let none = || -> std::io::Result<u64> { Err(std::io::ErrorKind::NotFound.into()) };
+        assert_eq!(settle(Ended::Exit(0), Ok(250 << 20), 150), Settle::Rename(250 << 20));
+        assert_eq!(settle(Ended::Exit(0), Ok(0), 150), Settle::Remove("the dump's helper ended without a file".into()));
+        assert_eq!(settle(Ended::Exit(0), none(), 150), Settle::Remove("the dump's helper ended without a file".into()));
+        let Settle::Remove(why) = settle(Ended::Exit(0x8007_0005), Ok(4096), 150) else { panic!() };
         assert!(why.starts_with("the dump's helper failed") && why.ends_with("(0x80070005)"), "{why}");
-        let Settle::Leave(why) = settle(Ended::Running, Some(4096), 150) else { panic!() };
+        let Settle::Leave(why) = settle(Ended::Running, Ok(4096), 150) else { panic!() };
         assert!(why.contains("not written within 150 s"), "{why}");
-        assert_eq!(settle(Ended::Running, None, 150), Settle::Leave(why));
+        assert_eq!(settle(Ended::Running, none(), 150), Settle::Leave(why));
+    }
+
+    /// The helper said the dump is whole and the file could not be looked
+    /// at just then (not: is not there). It is kept, and the reason given
+    /// is the error, not a missing or empty file.
+    #[test]
+    fn a_part_that_could_not_be_looked_at_is_kept() {
+        // A sharing violation, as a scanner holding the file gives.
+        let busy = || -> std::io::Result<u64> { Err(std::io::Error::from_raw_os_error(32)) };
+        let Settle::Keep(why) = settle(Ended::Exit(0), busy(), 150) else { panic!() };
+        assert!(why.contains("could not be looked at") && why.contains("os error 32"), "{why}");
+        assert!(!why.contains("without a file"), "{why}");
+        // A helper that failed left no dump, whatever the lookup says.
+        assert!(matches!(settle(Ended::Exit(5), busy(), 150), Settle::Remove(_)));
+
+        // On disk: the part stays, and the log line says where it is.
+        let dir = folder("kept");
+        let (path, part) = names(&dir, 1, 2);
+        std::fs::write(&part, b"MDMP").unwrap();
+        let why = apply(settle(Ended::Exit(0), busy(), 150), &part, &path, &dir).unwrap_err();
+        assert!(part.exists() && !path.exists());
+        assert!(why.ends_with(&format!("kept as {}", part.display())), "{why}");
+        // An empty one is deleted, as before, and a whole one named.
+        std::fs::write(&part, b"").unwrap();
+        let why = apply(settle(Ended::Exit(0), Ok(0), 150), &part, &path, &dir).unwrap_err();
+        assert!(!part.exists() && why.contains("without a file"), "{why}");
+        std::fs::write(&part, b"MDMP").unwrap();
+        assert_eq!(apply(settle(Ended::Exit(0), Ok(4), 150), &part, &path, &dir), Ok((path.clone(), 4)));
+        assert!(!part.exists() && path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A wait that failed is not one whose time ran out, whoever waits:
@@ -1287,7 +1338,7 @@ mod tests {
         assert_eq!(Ended::of(Waited::Failed(ERROR_INVALID_HANDLE), unread), Ended::Unknown(ERROR_INVALID_HANDLE));
         assert_eq!(Ended::of(Waited::Done, || Ok(0)), Ended::Exit(0));
         assert_eq!(Ended::of(Waited::Done, || Err(ERROR_ACCESS_DENIED)), Ended::Unknown(ERROR_ACCESS_DENIED));
-        for size in [Some(250 << 20), Some(0), None] {
+        for size in [Ok(250 << 20), Ok(0), Err(std::io::Error::from(std::io::ErrorKind::NotFound))] {
             let Settle::Leave(why) = settle(Ended::Unknown(ERROR_INVALID_HANDLE), size, 150) else { panic!() };
             assert!(why.contains("could not be waited for") && !why.contains("150 s"), "{why}");
         }
