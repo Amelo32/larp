@@ -151,6 +151,9 @@ pub(crate) struct Frame<'a> {
     pub planes: [f32; 2],
     pub depth_inverted: bool,
     pub reset: bool,
+    /// `picture` is without the interface (`crate::hudless`), which is put
+    /// back over the generated frames ([`interface`]).
+    pub bare: bool,
 }
 
 /// The root signatures, the pipelines and the heap, made once for the run.
@@ -330,9 +333,19 @@ struct History<T = ID3D12Resource> {
     render: [u32; 2],
     vectors_scale: [f32; 2],
     valid: bool,
+    /// `picture` was without the interface ([`Frame::bare`]).
+    bare: bool,
 }
 
 impl<T> History<T> {
+    /// Whether a frame whose picture is `bare` or not would be generated
+    /// between two pictures of which one has the interface and the other
+    /// not: the interface would move in it, half there, so that frame
+    /// shows the newer picture as a reset does.
+    fn mixes_pictures(&self, bare: bool) -> bool {
+        self.valid && self.bare != bare
+    }
+
     fn prepare_inputs(
         &mut self,
         [depth, vectors]: [D3D12_RESOURCE_DESC; 2],
@@ -388,6 +401,7 @@ fn replaced_inputs_live_until_the_list_retires() {
         render: [1280, 720],
         vectors_scale: [1.0; 2],
         valid: true,
+        bare: false,
     };
     let retired = history.replace_inputs(Arc::new(3), Arc::new(4));
     assert!(!history.valid);
@@ -395,6 +409,27 @@ fn replaced_inputs_live_until_the_list_retires() {
     drop(retired);
     assert!(old.iter().all(|r| r.upgrade().is_none()));
     assert_eq!(history.inputs.map(|pair| pair.map(|r| *r)), Some([3, 4]));
+}
+
+#[cfg(test)]
+#[test]
+fn a_frame_between_a_picture_with_the_interface_and_one_without_is_not_generated() {
+    let mut history = History {
+        picture: (),
+        inputs: None,
+        render: [1, 1],
+        vectors_scale: [1.0; 2],
+        valid: true,
+        bare: true,
+    };
+    assert!(!history.mixes_pictures(true));
+    assert!(history.mixes_pictures(false));
+    history.bare = false;
+    assert!(!history.mixes_pictures(false));
+    assert!(history.mixes_pictures(true));
+    // Nothing to mix with before a first picture, or after a reset of the history.
+    history.valid = false;
+    assert!(!history.mixes_pictures(true));
 }
 
 #[cfg(test)]
@@ -417,6 +452,7 @@ mod history_tests {
             render: GRID,
             vectors_scale: [1.0; 2],
             valid: true,
+            bare: false,
         }
     }
 
@@ -645,6 +681,7 @@ impl Context {
                 render: [0, 0],
                 vectors_scale: [0.0, 0.0],
                 valid: false,
+                bare: false,
             }),
             base_memory: memory,
         })
@@ -690,9 +727,10 @@ impl Context {
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the frame and context keep the resources alive throughout generation.
         let describe = |r: &ID3D12Resource| unsafe { r.GetDesc() };
+        let mixed = history.mixes_pictures(f.bare);
         let (replaced, show_b) = history.prepare_inputs(
             [describe(depth), describe(f.vectors)],
-            f.reset,
+            f.reset || mixed,
             describe,
             |desc, what| make_resource(desc, HISTORY_REST, what),
         )?;
@@ -864,6 +902,7 @@ impl Context {
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
+        history.bare = f.bare;
         Ok(replaced)
     }
 }

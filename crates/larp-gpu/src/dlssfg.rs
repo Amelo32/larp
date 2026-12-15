@@ -3636,6 +3636,7 @@ pub(crate) fn present(
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
+                            bare: bare.is_some(),
                         };
                         let generated = context.generate(list, &frame).map(|old| {
                             replaced_history = old;
