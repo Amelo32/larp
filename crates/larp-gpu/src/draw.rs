@@ -1670,7 +1670,7 @@ fn table_constants(
     } else {
         None
     };
-    constants_or_fill(list, address, len, crate::host::StepFrom::FillTable, card, || {
+    constants_or_fill(list, address, len, len, crate::host::StepFrom::FillTable, card, || {
         if crate::regions::touches_owned(address as usize, size as usize) {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
         }
@@ -1683,10 +1683,12 @@ fn table_constants(
 
 /// A deferred fill remembers only the system pointer. Never queue one for
 /// a piece, even if the shadow lookup or the copy on the card failed.
+/// `known`: the bytes of `len` the engine gave the view (0: none given).
 fn constants_or_fill<T>(
     list: &HostList,
     address: u64,
     len: u64,
+    known: u64,
     from: crate::host::StepFrom,
     card: Option<T>,
     scratch: impl FnOnce() -> Option<(T, *mut u8)>,
@@ -1695,7 +1697,7 @@ fn constants_or_fill<T>(
         return card;
     }
     let (view, to) = scratch()?;
-    list.defer_fill(to, address as *const u8, len as usize, from);
+    list.defer_fill_sized(to, address as *const u8, len as usize, known as usize, from);
     Some(view)
 }
 
@@ -3328,7 +3330,9 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     } else {
         None
     };
-    constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, || list.scratch(len))
+    // (At the list's close where the GPU never writes the memory, else at its
+    // submission: `crate::fillclose`.)
+    constants_or_fill(list, address, len, size, crate::host::StepFrom::FillRoot, card, || list.scratch(len))
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -4014,7 +4018,8 @@ impl State {
     /// the buffer of `list`'s upload memory that holds the block's bytes,
     /// the offset of `address` there, its host GPU address and the bytes
     /// of the block from there on. The bytes are filled when the list is
-    /// submitted, once per block and host list.
+    /// submitted, once per block and host list: the title may write the block
+    /// until then, so not at the list's close (`crate::fillclose`).
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
@@ -9861,12 +9866,12 @@ mod tests {
         let range = PieceRange::new();
         range.place(&piece);
         let (list, _log) = mock_host_list();
-        let view = constants_or_fill(&list, ADDRESS + 16, 16, from, None, || {
+        let view = constants_or_fill(&list, ADDRESS + 16, 16, 16, from, None, || {
             Some((1, rejected.as_mut_ptr()))
         });
         assert_eq!(view, None, "no card copy for a piece");
-        assert_eq!(constants_or_fill(&list, ADDRESS + 16, 16, from, Some(2), || panic!("already on card")), Some(2));
-        let view = constants_or_fill(&list, ordinary.as_ptr() as u64, 16, from, None, || {
+        assert_eq!(constants_or_fill(&list, ADDRESS + 16, 16, 16, from, Some(2), || panic!("already on card")), Some(2));
+        let view = constants_or_fill(&list, ordinary.as_ptr() as u64, 16, 16, from, None, || {
             Some((3, filled.as_mut_ptr()))
         });
         assert_eq!(view, Some(3));
