@@ -31,11 +31,12 @@
 //!   (`larp crash-dump kind=… pid=… thread=… pointers=… out=…`, see
 //!   [`crash_dump_helper`]), with no handles inherited, and waits for it a
 //!   bounded time. The helper opens the crashed process, reads the
-//!   exception through the faulting thread's own pointers (which stay
-//!   valid while that thread waits) and writes the dump. Nothing of ours
-//!   is stopped while the helper starts, so a lock another thread holds is
-//!   let go; while the dump is written all of our threads may be stopped,
-//!   and the helper needs none of our locks.
+//!   exception through pointers to a copy the dump thread made for it
+//!   ([`Handed`]: the faulting thread's own are gone once its wait ends,
+//!   which can be before the helper reads them) and writes the dump.
+//!   Nothing of ours is stopped while the helper starts, so a lock another
+//!   thread holds is let go; while the dump is written all of our threads
+//!   may be stopped, and the helper needs none of our locks.
 //! - The helper serves only another instance of this same program (by its
 //!   full path), never this process or any other program's.
 //! - The helper gives up after [`Kind::wait_ms`] and then ends the crashed
@@ -181,15 +182,13 @@ impl Event {
 }
 
 /// The filter may return before the worker runs. Keep only the primary
-/// exception and fixed-size context, never pointers into the filter's stack;
-/// the address of the system's pointers is kept as a number, for the helper,
-/// which reads it only while the faulting thread waits.
+/// exception and fixed-size context, never pointers into the filter's stack,
+/// not even as a number for the helper: the faulting thread's wait can end
+/// before the dump thread takes the request, or while the helper is at work.
 #[derive(Default)]
 struct Snapshot {
     thread: u32,
     present: bool,
-    /// The faulting thread's `EXCEPTION_POINTERS`, or 0.
-    pointers: usize,
     record: EXCEPTION_RECORD,
     context: CONTEXT,
 }
@@ -197,6 +196,43 @@ struct Snapshot {
 // SAFETY: the chain is detached before publication. ExceptionAddress is
 // diagnostic data only. No raw pointer is dereferenced across threads.
 unsafe impl Send for Snapshot {}
+
+/// What the helper reads out of this process: the exception's pair of
+/// pointers and the two records they point at, copies of the faulting
+/// thread's. Each helper is given one of its own, never freed and never
+/// written again, so that what it reads is the exception whichever wait
+/// ends first and whatever is asked of the dump thread next, for as long
+/// as this process lives. (The faulting thread's wait and the helper's
+/// limit start at different times: a helper slow to start is still at work
+/// when the faulting thread has gone on and its stack is used again.)
+#[repr(C)]
+struct Handed {
+    pointers: EXCEPTION_POINTERS,
+    record: EXCEPTION_RECORD,
+    context: CONTEXT,
+}
+
+impl Snapshot {
+    /// The address in this process of the exception's pointers for a
+    /// helper ([`Handed`]), or 0 if there was no exception. Allocates: for
+    /// the dump thread, not the faulting one.
+    fn hand_over(&self) -> usize {
+        if !self.present {
+            return 0;
+        }
+        let handed = Box::leak(Box::new(Handed {
+            pointers: EXCEPTION_POINTERS { ExceptionRecord: std::ptr::null_mut(), ContextRecord: std::ptr::null_mut() },
+            record: self.record,
+            context: self.context,
+        }));
+        // Only once it is where it stays: it points into itself.
+        handed.pointers = EXCEPTION_POINTERS {
+            ExceptionRecord: &raw mut handed.record,
+            ContextRecord: &raw mut handed.context,
+        };
+        &raw const handed.pointers as usize
+    }
+}
 
 /// How the dump thread starts the helper: what is known before a crash.
 struct Helper {
@@ -596,7 +632,7 @@ impl Worker {
                         return;
                     }
                     let mut saved = worker.take_request();
-                    let outside = helper.as_ref().map(|h| h.dump(&folder, worker.kind, saved.thread, saved.pointers));
+                    let outside = helper.as_ref().map(|h| h.dump(&folder, worker.kind, saved.thread, saved.hand_over()));
                     let result = match outside {
                         Some(Ok(result)) => result,
                         not_started => {
@@ -632,6 +668,17 @@ impl Worker {
     /// # Safety
     /// `info` and both records are null or readable until this returns.
     unsafe fn dump(&self, thread: u32, info: *const EXCEPTION_POINTERS, wait_ms: u32) -> Result<(PathBuf, u64), String> {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.post(thread, info) }?;
+        self.collect(wait_ms)
+    }
+
+    /// The first half of [`Worker::dump`]: copies the exception and wakes
+    /// the dump thread. Nothing of `info` is kept but the copy.
+    ///
+    /// # Safety
+    /// `info` and both records are null or readable until this returns.
+    unsafe fn post(&self, thread: u32, info: *const EXCEPTION_POINTERS) -> Result<(), String> {
         {
             let mut saved = self.request.try_lock().map_err(|_| "dump request busy")?;
             saved.thread = thread;
@@ -650,10 +697,16 @@ impl Worker {
                 #[cfg(target_arch = "x86_64")]
                 { saved.context.ContextFlags &= !0x40; }
                 saved.present = true;
-                saved.pointers = info as usize;
             }
         }
         self.ask.set();
+        Ok(())
+    }
+
+    /// The second half of [`Worker::dump`]: waits for the dump thread at
+    /// most `wait_ms`. The dump thread and its helper may still be at work
+    /// when this gives up; they hold nothing of the faulting thread's.
+    fn collect(&self, wait_ms: u32) -> Result<(PathBuf, u64), String> {
         if !self.done.wait(wait_ms) {
             return Err(format!(
                 "the dump was not written within {} s (a lock the crash left held?); left to finish if it can",
@@ -702,8 +755,7 @@ pub(crate) unsafe fn write(info: *const EXCEPTION_POINTERS) -> Result<(PathBuf, 
     // SAFETY: no arguments.
     let thread = unsafe { GetCurrentThreadId() };
     // SAFETY: forwarded from the caller; the exception is being dispatched
-    // on this thread, which waits in `dump`, so its pointers stay valid for
-    // the helper while it does.
+    // on this thread, and `dump` keeps only its own copy of it.
     unsafe { worker.dump(thread, info, worker.kind.fault_wait_ms()) }
 }
 
@@ -898,6 +950,73 @@ mod tests {
             assert_eq!(saved.context.Rip, 123);
             assert_eq!(saved.context.ContextFlags, 0x100001);
         }).join().unwrap();
+    }
+
+    /// What a helper given `pointers` reads in this process, the way it
+    /// reads it (from outside): the exception's code and where it was.
+    fn read_as_helper(pointers: usize) -> (u32, u64) {
+        // SAFETY: this process may read its own memory; `pointers` is a
+        // `Handed`'s, which is never freed.
+        unsafe {
+            let code = exception_code(GetCurrentProcess(), pointers).expect("readable pointers");
+            let pair = &*(pointers as *const EXCEPTION_POINTERS);
+            (code, (*pair.ContextRecord).Rip)
+        }
+    }
+
+    /// Posts an exception with `code` at `rip` as a filter would, from
+    /// records of its own that are written over and gone when this returns.
+    /// Returns where its pointers were.
+    fn post_and_leave(worker: &Worker, code: u32, rip: u64) -> usize {
+        let mut record = EXCEPTION_RECORD { ExceptionCode: code as i32, ..Default::default() };
+        let mut context = CONTEXT { Rip: rip, ..Default::default() };
+        let info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context };
+        // SAFETY: the pair and both records are live until post returns.
+        unsafe { worker.post(7, &info) }.unwrap();
+        record.ExceptionCode = 0x0bad_0bad;
+        context.Rip = 0x0bad_0bad;
+        std::hint::black_box((&record, &context));
+        &raw const info as usize
+    }
+
+    /// The faulting thread's wait ended before the dump thread took the
+    /// request (it woke late): what the helper is then pointed at is still
+    /// the exception, not the filter's stack.
+    #[test]
+    fn helper_input_survives_a_late_dequeue() {
+        let worker = Worker::new(Kind::Small).unwrap();
+        let filters = post_and_leave(&worker, 0xC000_0005, 123);
+        assert!(worker.collect(0).unwrap_err().contains("not written within"));
+        // Only now does the dump thread take the request.
+        assert!(worker.ask.wait(0));
+        let pointers = worker.take_request().hand_over();
+        assert_ne!(pointers, filters);
+        assert_eq!(read_as_helper(pointers), (0xC000_0005, 123));
+    }
+
+    /// The faulting thread's wait ended while the helper was at work, and
+    /// the dump thread was asked again meanwhile: the first helper's input
+    /// is as it was given.
+    #[test]
+    fn helper_input_survives_a_timeout_during_work() {
+        let worker = Worker::new(Kind::Small).unwrap();
+        let filters = post_and_leave(&worker, 0xC000_0005, 123);
+        assert!(worker.ask.wait(0));
+        let first = worker.take_request().hand_over();
+        // The helper is at work on `first` when the wait ends.
+        assert!(worker.collect(0).unwrap_err().contains("not written within"));
+        post_and_leave(&worker, 0x8000_0003, 456);
+        assert!(worker.ask.wait(0));
+        let second = worker.take_request().hand_over();
+        assert!(first != filters && first != second);
+        assert_eq!(read_as_helper(first), (0xC000_0005, 123));
+        assert_eq!(read_as_helper(second), (0x8000_0003, 456));
+    }
+
+    /// No exception, nothing to point a helper at.
+    #[test]
+    fn no_exception_hands_over_nothing() {
+        assert_eq!(Snapshot::default().hand_over(), 0);
     }
 
     /// A dump not done in time: the faulting thread goes on, and the dump
