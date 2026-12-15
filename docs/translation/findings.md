@@ -355,3 +355,32 @@ These are the translation targets: the game's own programs as larp translated th
   Script: `Downloads\Export-PIX-Counters.bat`.
 - Nsight Graphics 2026.4.1 is downloaded (`Downloads`), not installed: it gives per-shader register
   counts and stall reasons directly.
+
+## Scalar reads once (`LARP_SHADER_OPT=1151`) in play, and an offline profile of all programs (2026-12-15)
+
+Offline, whole game (`larp translate --list --jobs 16` with `LARP_EMIT_DUMP`, 25,758 programs, about
+90 s), the 52 largest programs and the known heavy ones profiled from `dxc -dumpbin` (block-level
+liveness; a bitcast counts as its own value, so live counts run high):
+
+| passes | instructions | selects | buffer reads | sum of max live values |
+|---|---|---|---|---|
+| default (127) | 2,122,852 | 299,880 | 71,071 | 12,770 |
+| + scalar reads once (1151) | 2,118,153 | 299,857 | 68,918 (-3%) | 12,952 (+1.4%) |
+| all (2047) | 2,071,390 (-2.4%) | 270,787 (-10%) | 68,918 | 13,295 (+4%) |
+
+The scalar pass changes only be6ce5d8 (shadow cascades): reads 576 -> 439, most values live 161 -> 183.
+Merging repeated reads lengthens the first read's live range: fewer loads, more registers.
+
+In play, standing at the save's spot (installed 1.6.3-pre.5 build from `promote-cbv`, bench settings,
+60 fps cap, no frame generation, 180 s a run, A-B-B-A-A-B-B-A, unattended):
+
+| arm | runs | fps (median) | p99 ms | card ms a frame, per run |
+|---|---|---|---|---|
+| default | 4 | 42.6 | 25.5 | 18.58, 16.82, 17.28, 16.35 |
+| scalar reads once | 4 | 42.7 | 25.3 | 16.84, 16.97, 16.36, 16.83 |
+
+**No difference, as expected here:** be6ce5d8 does not run at this spot (absent from every card-time
+report). The run measures the noise floor instead: about +-0.5 ms card time between runs of one build
+(the first measured run of a series reads high). The card was 76-82% busy at about 43 fps, so the old
+85%-busy filter drops every window at this spot; 50% still drops a paused game (about 27%).
+To judge this pass, a spot or route where the tiled cascade shadows run is needed.

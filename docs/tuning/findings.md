@@ -98,3 +98,24 @@ One setting at a time from the game's own values, 30 seconds standing and 30 sec
 spot, cost from the log: reflection quality medium and high, ray-traced sun shadows medium, lighting
 high, screen-space samples 4, sun screen-space shadows 3, distant-light ray-traced shadows on, and
 frame generation 2x against 3x.
+
+## At the save's spot the card waits on the title, not on larp (2026-12-15)
+
+Same A/B runs as in the translation findings (installed 1.6.3-pre.5 build from `promote-cbv`, bench
+settings, 60 fps cap, standing at the save's spot, `LARP_CARD_TIMES=1`). Every 5-second window:
+
+| Measure | Value |
+|---|---|
+| fps / ms a frame | about 43 / 22.8 |
+| card's work a frame | 16.3–16.8 ms; card 76–82% busy |
+| "nothing of ours queued" | 5.1 ms a frame: 0.3 ms while larp's submitting thread worked, the rest while the title had not submitted |
+| "a submission not yet sent" | 5.15 ms a frame in about 3 stretches, the longest 6.8 ms |
+| first draws recorded after a present | about 10 ms; most draws in ms 13–20 |
+| larp's `ExecuteCommandLists` handling on the title's thread | 2.05 ms a frame (9 calls) |
+
+So here the frame is set by the title's CPU work: about 5 ms of the card's time a frame is idle, and
+shader changes cannot raise fps at this spot (they shorten 16.8 ms of card work that is not the
+limit). The card has about 20% to spare: settings that cost card time (render scale, ray-traced
+options) are nearly free here and only cost where the card is the limit. The title's own Sleep calls
+per frame: Sleep(11) 2.0 calls 22.8 ms, Sleep(14) 1.5 calls 20.8 ms, Sleep(2) 7.5 calls 12.5 ms
+(threads added up; which threads are on the frame's critical path is not known yet).
