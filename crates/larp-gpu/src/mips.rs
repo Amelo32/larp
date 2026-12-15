@@ -151,9 +151,9 @@
 //! slots, their holds and lingers) is the registry's, by handle.
 //!
 //! **The limit.** The kept textures are a cache of the card's budget
-//! (`crate::cardmem`): they may hold what the target leaves. While the
-//! card's use is far under the target nothing is dropped, and the host
-//! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
+//! (`crate::cardmem`): they may hold what the target leaves, up to
+//! `kept_limit`. Far below the target only this ceiling applies, and the
+//! host textures' heaps grow as they fill (`crate::texheap`). Near it they stop
 //! growing, and the kept side is dropped least recently kept first until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
@@ -1740,8 +1740,12 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
-    /// The kept-side ceiling at that look (zero without a budget).
+    /// The kept-side ceiling at that look (zero without a budget or override).
     limit: u64,
+    /// Whether the higher automatic ceiling is still active.
+    high_tier: bool,
+    /// Last system reading from a submission, shared with releases under MIPS.
+    headroom: Option<MemoryHeadroom>,
 }
 
 impl Store {
@@ -1816,12 +1820,22 @@ impl Store {
         self.trim();
     }
 
+    fn update_headroom(&mut self, sample: Option<MemoryHeadroom>) {
+        self.headroom = sample;
+        // A release may already have checked the budget this frame.
+        self.looked = None;
+        // Even an empty store must observe pressure before the next release.
+        if self.high_tier && !allows_high_tier(sample, true) {
+            self.high_tier = false;
+        }
+    }
+
     /// Drops kept textures, least recently kept first, until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
-    /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
+    /// not have gone yet count as free). With no budget reported, only an
+    /// explicit cap keeps anything. The ceiling is checked every time a
+    /// texture is kept because a frame can release tens of textures.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
@@ -1838,17 +1852,16 @@ impl Store {
             let _zone = larp_tracy::zone_fine!("mips: check card memory budget");
             crate::cardmem::figures()
         };
+        (self.limit, self.high_tier) =
+            kept_limit(figures.map(|f| f.target()), self.headroom, self.high_tier, kept_cap());
+        self.trim_to_limit(frame);
         let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
-            self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
-        self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1889,15 +1902,101 @@ impl Store {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling,
-/// with a budget for the card's memory (`target`) or without one (then
-/// nothing is kept unless the limit asks for it).
-fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
-    match (cap, target) {
-        (Some(cap), _) => cap,
-        (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
-        (None, None) => 0,
+const MIN_RAM: u64 = 30 << 30;
+
+// Only Windows supplies host readings outside tests.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct MemoryHeadroom {
+    total_ram: u64,
+    avail_ram: u64,
+    commit_headroom: Option<u64>,
+}
+
+#[cfg(windows)]
+fn claim_headroom_sample(next: &AtomicU64, now_ms: u64) -> bool {
+    const INTERVAL_MS: u64 = 250;
+    // The deadline only elects a sampler. MIPS publishes the reading.
+    let due = next.load(Relaxed);
+    now_ms >= due && next.compare_exchange(due, now_ms + INTERVAL_MS, Relaxed, Relaxed).is_ok()
+}
+
+/// Before taking MIPS, skip an unchanged interval (None) or return a new
+/// reading, including a failed query (Some(None)) that revokes the higher tier.
+#[cfg(windows)]
+fn sample_headroom() -> Option<Option<MemoryHeadroom>> {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    static BELOW_MIN_RAM: AtomicBool = AtomicBool::new(false);
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static NEXT_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+
+    if kept_cap().is_some() || BELOW_MIN_RAM.load(Relaxed) {
+        return None;
     }
+    let now_ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if !claim_headroom_sample(&NEXT_SAMPLE_MS, now_ms) {
+        return None;
+    }
+    let Some(ram) = crate::host::physical_memory() else { return Some(None) };
+    if ram.total_bytes < MIN_RAM {
+        BELOW_MIN_RAM.store(true, Relaxed);
+        return Some(None);
+    }
+    Some(Some(MemoryHeadroom {
+        total_ram: ram.total_bytes,
+        avail_ram: ram.available_bytes,
+        commit_headroom: crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used)),
+    }))
+}
+
+#[cfg(not(windows))]
+fn sample_headroom() -> Option<Option<MemoryHeadroom>> {
+    None
+}
+
+fn allows_high_tier(headroom: Option<MemoryHeadroom>, prev_high_tier: bool) -> bool {
+    const ENTER_AVAIL: u64 = 8 << 30;
+    const STAY_AVAIL: u64 = 6 << 30;
+    const ENTER_COMMIT: u64 = 512 << 20;
+    const STAY_COMMIT: u64 = 256 << 20;
+
+    // Windows can grow the page file in small steps even with ample free
+    // RAM. Use lower exit thresholds so each step need not flush the cache.
+    let (min_avail, min_commit) = if prev_high_tier {
+        (STAY_AVAIL, STAY_COMMIT)
+    } else {
+        (ENTER_AVAIL, ENTER_COMMIT)
+    };
+    headroom.is_some_and(|m| {
+        m.total_ram >= MIN_RAM && m.avail_ram >= min_avail && m.commit_headroom.is_some_and(|h| h >= min_commit)
+    })
+}
+
+/// The ceiling and whether the higher automatic tier is active. An explicit
+/// cap wins even without a budget. Card pressure can still evict earlier in
+/// [`Store::trim`], regardless of the ceiling.
+fn kept_limit(
+    target: Option<u64>,
+    headroom: Option<MemoryHeadroom>,
+    prev_high_tier: bool,
+    cap: Option<u64>,
+) -> (u64, bool) {
+    const SMALL_TARGET: u64 = 12 << 30;
+    const SMALL_CEILING: u64 = 512 << 20;
+    const MAX_CEILING: u64 = 2048 << 20;
+
+    if let Some(cap) = cap {
+        return (cap, false);
+    }
+    let Some(target) = target else { return (0, false) };
+    if target <= SMALL_TARGET || !allows_high_tier(headroom, prev_high_tier) {
+        return ((target / 24).clamp(128 << 20, SMALL_CEILING), false);
+    }
+    // Reach 10% at 15 GiB without a jump as the budget crosses 12 GiB.
+    let ramp = SMALL_CEILING + (target - SMALL_TARGET) / 3;
+    (ramp.min(target / 10).min(MAX_CEILING), true)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -1919,23 +2018,144 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{MemoryHeadroom, Name, Store, kept_limit, parse_kept_cap};
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    const HEALTHY: MemoryHeadroom = MemoryHeadroom {
+        total_ram: 30 * GIB,
+        avail_ram: 8 * GIB,
+        commit_headroom: Some(512 * MIB),
+    };
 
     #[test]
-    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(Some(0), None), 128 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+    fn a_late_sample_reaches_the_store_after_another_submission_trimmed() {
+        let mips = super::Mutex::new(None);
+        let trimmed = super::AtomicU64::new(0);
+        let mut checks = 0;
+        super::trim_store_for_submission(&mips, &trimmed, None, || 7, |store| {
+            store.looked = Some(7);
+            checks += 1;
+        });
+        super::trim_store_for_submission(&mips, &trimmed, Some(Some(HEALTHY)), || 7, |store| {
+            assert_eq!(store.looked, None);
+            assert_eq!(store.headroom.map(|m| m.avail_ram), Some(8 * GIB));
+            checks += 1;
+        });
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn idle_store_preserves_the_high_tier_only_while_headroom_holds() {
+        let stay = MemoryHeadroom { total_ram: 64 * GIB, avail_ram: 16 * GIB, commit_headroom: Some(300 * MIB) };
+        for pressure in [
+            None,
+            Some(MemoryHeadroom { total_ram: 30 * GIB - 1, ..stay }),
+            Some(MemoryHeadroom { avail_ram: 6 * GIB - 1, ..stay }),
+            Some(MemoryHeadroom { commit_headroom: Some(256 * MIB - 1), ..stay }),
+            Some(MemoryHeadroom { commit_headroom: None, ..stay }),
+        ] {
+            let mut store = Store { high_tier: true, ..Store::default() };
+            store.update_headroom(Some(stay));
+            store.trim();
+            assert!(store.high_tier);
+            store.looked = Some(7);
+            store.update_headroom(pressure);
+            assert!(!store.high_tier);
+            assert_eq!(store.looked, None);
+            store.update_headroom(Some(stay));
+            assert!(!store.high_tier);
+        }
+    }
+
+    #[test]
+    fn fresh_headroom_invalidates_a_limit_checked_earlier_this_frame() {
+        // Neither the automatic ceiling nor a parsed override can reach this sentinel.
+        let mut store = Store { looked: Some(crate::frame::current()), limit: u64::MAX, ..Store::default() };
+        store.kept.insert(1, Name { path: 0, index: 0, first: 0 });
+        store.update_headroom(Some(HEALTHY));
+        assert_eq!(store.looked, None);
+        store.trim();
+        assert_ne!(store.limit, u64::MAX);
+    }
+
+    #[test]
+    fn small_targets_keep_the_same_limit_regardless_of_ram() {
+        for sample in [None, Some(HEALTHY)] {
+            assert_eq!(kept_limit(Some(0), sample, false, None), (128 * MIB, false));
+            assert_eq!(kept_limit(Some(7680 * MIB), sample, false, None), (320 * MIB, false));
+            assert_eq!(kept_limit(Some(8 * GIB), sample, false, None), (357_913_941, false));
+            assert_eq!(kept_limit(Some(12 * GIB), sample, true, None), (512 * MIB, false));
+        }
+    }
+
+    #[test]
+    fn insufficient_ram_or_missing_readings_disable_the_high_tier() {
+        for sample in [
+            None,
+            Some(MemoryHeadroom { total_ram: 30 * GIB - 1, ..HEALTHY }),
+            Some(MemoryHeadroom { commit_headroom: None, ..HEALTHY }),
+        ] {
+            for prev in [false, true] {
+                assert_eq!(kept_limit(Some(24 * GIB), sample, prev, None), (512 * MIB, false));
+            }
+        }
+    }
+
+    #[test]
+    fn with_at_least_30_gib_of_ram_large_targets_ramp_to_ten_percent_up_to_two_gib() {
+        for total_ram in [30 * GIB, 64 * GIB] {
+            let sample = Some(MemoryHeadroom { total_ram, ..HEALTHY });
+            let limit = |target| kept_limit(Some(target), sample, false, None);
+            assert_eq!(limit(12 * GIB + 1), (512 * MIB, true));
+            assert_eq!(limit(13 * GIB), (894_784_853, true));
+            assert_eq!(limit(15 * GIB), (1536 * MIB, true));
+            assert_eq!(limit(16 * GIB), (1_717_986_918, true));
+            assert_eq!(limit(20 * GIB), (2048 * MIB, true));
+            assert_eq!(limit(24 * GIB), (2048 * MIB, true));
+            assert_eq!(limit(u64::MAX), (2048 * MIB, true));
+        }
+    }
+
+    #[test]
+    fn ram_and_commit_pressure_each_require_recovery_before_reentering_the_high_tier() {
+        let mut high = false;
+        let mut check = |avail_ram, commit, expected| {
+            let sample = MemoryHeadroom { total_ram: 64 * GIB, avail_ram, commit_headroom: Some(commit) };
+            let result = kept_limit(Some(24 * GIB), Some(sample), high, None);
+            assert_eq!(result, expected, "available {avail_ram}, commit headroom {commit}, previously high {high}");
+            high = result.1;
+        };
+        let enabled = (2048 * MIB, true);
+        let disabled = (512 * MIB, false);
+        check(16 * GIB, 18 * GIB, enabled);
+        check(16 * GIB, 298 * MIB, enabled);
+        check(6 * GIB, 256 * MIB, enabled);
+        check(6 * GIB - 1, 512 * MIB, disabled);
+        check(8 * GIB - 1, 512 * MIB, disabled);
+        check(8 * GIB, 512 * MIB, enabled);
+        check(8 * GIB, 256 * MIB - 1, disabled);
+        check(8 * GIB, 512 * MIB - 1, disabled);
+        check(8 * GIB, 512 * MIB, enabled);
+    }
+
+    #[test]
+    fn explicit_limits_override_both_automatic_ceilings() {
+        let tight = MemoryHeadroom { avail_ram: GIB, commit_headroom: Some(64 * MIB), ..HEALTHY };
+        for sample in [None, Some(tight), Some(HEALTHY)] {
+            for target in [8 * GIB, 12 * GIB, 16 * GIB, 24 * GIB] {
+                for cap in [0, 256 * MIB, 1024 * MIB, 3072 * MIB] {
+                    assert_eq!(kept_limit(Some(target), sample, true, Some(cap)), (cap, false));
+                }
+            }
+        }
     }
 
     #[test]
     fn with_no_card_budget_only_an_explicit_limit_keeps_anything() {
-        assert_eq!(kept_limit(None, None), 0);
-        // LARP_KEPT_MIPS_MB still takes precedence (#2470 item 7).
-        assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
-        assert_eq!(kept_limit(None, Some(0)), 0);
+        assert_eq!(kept_limit(None, Some(HEALTHY), true, None), (0, false));
+        assert_eq!(kept_limit(None, None, false, Some(256 * MIB)), (256 * MIB, false));
+        assert_eq!(kept_limit(None, None, false, Some(0)), (0, false));
     }
 
     #[test]
@@ -1965,13 +2185,15 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
     if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
-        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+        let sample = sample_headroom();
+        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, sample, crate::frame::current, Store::trim);
     }
 }
 
 fn trim_store_for_submission(
     mips: &Mutex<Option<Mips>>,
     trimmed: &AtomicU64,
+    sample: Option<Option<MemoryHeadroom>>,
     frame: impl FnOnce() -> u64,
     trim: impl FnOnce(&mut Store),
 ) {
@@ -1981,11 +2203,16 @@ fn trim_store_for_submission(
     };
     // The frame may have advanced while we waited for the store.
     let checked = frame() + 1;
-    if trimmed.load(Relaxed) < checked {
-        let store = &mut mips.get_or_insert_with(Mips::default).store;
+    let store = &mut mips.get_or_insert_with(Mips::default).store;
+    if let Some(reading) = sample {
+        store.update_headroom(reading);
+    }
+    // A competing submission may have trimmed with the previous reading.
+    let previous = trimmed.load(Relaxed);
+    if previous < checked || sample.is_some() {
         let _zone = larp_tracy::zone_fine!("mips: trim retained textures for submission");
         trim(store);
-        trimmed.store(checked, Relaxed);
+        trimmed.store(previous.max(checked), Relaxed);
     }
 }
 
@@ -1995,7 +2222,7 @@ fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
     let trimmed = AtomicU64::new(0);
     let mut checks = 0;
     for frame in [0, 0, 0, 1, 1, 3, 2, 3] {
-        trim_store_for_submission(&mips, &trimmed, || frame, |_| checks += 1);
+        trim_store_for_submission(&mips, &trimmed, None, || frame, |_| checks += 1);
     }
     assert_eq!(checks, 3);
 }
@@ -2016,7 +2243,7 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
                 assert!(trimmed.load(Relaxed) <= frame.load(Relaxed));
                 ready.wait();
                 wait.wait();
-                trim_store_for_submission(&mips, &trimmed, || frame.load(Relaxed), |_| {
+                trim_store_for_submission(&mips, &trimmed, None, || frame.load(Relaxed), |_| {
                     checks.fetch_add(1, Relaxed);
                 });
             });
