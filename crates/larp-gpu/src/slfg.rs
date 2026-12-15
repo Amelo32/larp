@@ -239,10 +239,46 @@ pub(crate) fn present_signal(device: &ID3D12Device, queue: &ID3D12CommandQueue) 
 /// after [`DRAIN_SLICES`] tenths of a second, or once the device is removed:
 /// the caller then keeps the swap chain as it is and skips the frame, so the
 /// next one tries again. `why` names the caller in the log.
+///
+/// A drain that failed is latched with where the fence stood: until the fence
+/// moves on, or more presents are sent, a later call fails at once instead of
+/// waiting again ([`skip_again`]), so a stuck queue costs one wait, not one a
+/// frame. A removed device goes to [`crate::host::fail`], which reports it.
 pub(crate) fn drain_present_queue(device: &ID3D12Device, why: &str) -> bool {
     let Some(fence) = PRESENT_FENCE.get() else { return true };
     let target = PRESENT_SIGNALLED.load(Acquire);
-    target == 0 || wait_present_fence(device, fence, target, DRAIN_SLICES, why)
+    // SAFETY: a plain query of a live fence.
+    let completed = unsafe { fence.GetCompletedValue() };
+    let mut stuck = STUCK_DRAIN.lock().unwrap_or_else(|e| e.into_inner());
+    if target == 0 || completed >= target {
+        *stuck = None;
+        return true;
+    }
+    if skip_again(*stuck, target, completed) {
+        return false;
+    }
+    if wait_present_fence(device, fence, target, DRAIN_SLICES, why) {
+        *stuck = None;
+        return true;
+    }
+    // SAFETY: a plain query of a live device.
+    if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+        drop(stuck);
+        crate::host::fail(format_args!("the present queue stopped with its presents unfinished ({why}): the device was removed"));
+    }
+    // SAFETY: a plain query of a live fence.
+    *stuck = Some((target, unsafe { fence.GetCompletedValue() }));
+    false
+}
+
+/// The last failed drain ([`drain_present_queue`]): the value it waited for
+/// and where the fence stood then.
+static STUCK_DRAIN: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+/// Whether a drain to `target` with the fence at `completed` fails at once:
+/// the last one failed at the same target and the fence has not moved since.
+fn skip_again(stuck: Option<(u64, u64)>, target: u64, completed: u64) -> bool {
+    stuck == Some((target, completed))
 }
 
 /// [`drain_present_queue`]'s wait: until `fence` reaches `target`, for at most
@@ -320,6 +356,16 @@ mod present_drain_tests {
         // SAFETY: a CPU signal of our fence.
         unsafe { fence.Signal(1) }.expect("signal");
         assert!(wait_present_fence(&device, &fence, 1, 1, "test"));
+    }
+
+    /// After a failed drain, a later one waits again only once the fence has
+    /// moved or more presents were sent; until then it fails at once.
+    #[test]
+    fn a_failed_drain_is_tried_again_only_after_something_moved() {
+        assert!(!skip_again(None, 5, 3));
+        assert!(skip_again(Some((5, 3)), 5, 3));
+        assert!(!skip_again(Some((5, 3)), 5, 4), "the fence moved");
+        assert!(!skip_again(Some((5, 3)), 6, 3), "another present was sent");
     }
 }
 
