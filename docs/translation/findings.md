@@ -384,3 +384,20 @@ report). The run measures the noise floor instead: about +-0.5 ms card time betw
 (the first measured run of a series reads high). The card was 76-82% busy at about 43 fps, so the old
 85%-busy filter drops every window at this spot; 50% still drops a paused game (about 27%).
 To judge this pass, a spot or route where the tiled cascade shadows run is needed.
+
+### All passes (LARP_SHADER_OPT=2047) in play (2026-12-15)
+
+Same save spot and method as the scalar-reads A/B above (installed `bin\larp.exe`, `LARP_SETTINGS_SET=bench`,
+1 warm-up + 8 measured runs of 180 s, arms interleaved ABBAABBA, 5 s windows with the card ≥50% busy).
+The first 2047 launch re-translated everything (about 16 min).
+
+| arm | runs | fps | p99 ms | card ms a frame | card ms per run |
+|---|---|---|---|---|---|
+| default (127) | 4 | 42.4 | 25.5 | 16.87 | 18.83, 16.48, 16.94, 16.79 |
+| all passes (2047) | 4 | 42.6 | 25.4 | 16.81 | 17.58, 16.69, 16.92, 16.50 |
+
+- Null: −0.06 ms card a frame, well inside the ±0.5 ms run-to-run noise. Offline, 2047 cut instructions 2.4%
+  and selects 10% on the 52 picked programs but raised max live values 4%; on the 5080 neither shows in play.
+- Per program, the largest moves are ±0.05 ms and go both ways (e.g. 818a9a0e −0.028, 6697dff1 +0.018).
+- Takeaway: the driver already does what the extra passes do. Instruction/select counts are not what limits
+  the card here; the spot is limited by the title's CPU (see docs/tuning/findings.md).
