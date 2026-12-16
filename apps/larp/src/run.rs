@@ -327,6 +327,10 @@ pub fn run(
     // build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // Yields in place of the first sleeps of two poll loops (LARP_HANDOFF_FAST_WAIT,
+    // LARP_DSTORAGE_FAST_WAIT; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::title_waits::install(&hash, image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

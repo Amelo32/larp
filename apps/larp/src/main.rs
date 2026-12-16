@@ -48,6 +48,7 @@ mod startup_report;
 mod subrender;
 #[cfg(windows)]
 mod tdr_cmd;
+mod title_waits;
 mod translate;
 mod ziplogs;
 
