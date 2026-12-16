@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -437,8 +437,8 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once settled; `None` inside:
     /// the host had no memory after the allocator was ready. An unset cell retries.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
-    /// A nonblocking per-object make reservation; never held across host calls.
-    making: Mutex<bool>,
+    /// Whose turn it is to make it: one thread at a time.
+    making: HostedMaking,
     /// What a make ahead of the first need gave ([`Hosted::make_ahead`]),
     /// which [`Hosted::texture`] takes from here; `None` inside: the host
     /// had no memory for it then, the allocator was unavailable, or the
@@ -559,29 +559,52 @@ fn ahead_or_now<T: Clone>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Op
     }
 }
 
-/// Releases a hosted texture's making reservation even if creation unwinds.
-struct HostedMakingGuard<'a>(&'a Mutex<bool>);
+/// Lets one thread at a time make a hosted texture, while the others that need
+/// it wait for what comes of that. The lock covers the flag alone: no thread
+/// holds it across a host call.
+#[derive(Default)]
+struct HostedMaking {
+    busy: Mutex<bool>,
+    /// Told when a make ends, whatever came of it.
+    ended: std::sync::Condvar,
+}
 
-impl Drop for HostedMakingGuard<'_> {
-    fn drop(&mut self) {
-        let mut making = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        *making = false;
+/// What [`HostedMaking::turn`] gave.
+enum HostedTurn<'a, T> {
+    /// The caller makes the texture, until the guard is dropped.
+    Make(HostedMakingGuard<'a>),
+    /// A maker settled it: what it left.
+    Settled(T),
+}
+
+impl HostedMaking {
+    /// The caller's turn to make the texture, or what `settled` finds once a
+    /// maker has settled it. Waits for a make in progress; one that ended with
+    /// nothing settled hands the turn to one of those that waited.
+    fn turn<T>(&self, settled: impl Fn() -> Option<T>) -> HostedTurn<'_, T> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(value) = settled() {
+                return HostedTurn::Settled(value);
+            }
+            if !*busy {
+                *busy = true;
+                return HostedTurn::Make(HostedMakingGuard(self));
+            }
+            busy = self.ended.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
-/// Reserves one hosted-texture make without holding the mutex across host calls.
-fn reserve_hosted_make(reservation: &Mutex<bool>) -> Option<HostedMakingGuard<'_>> {
-    let mut state = match reservation.try_lock() {
-        Ok(state) => state,
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-    };
-    if *state {
-        return None;
+/// Ends a hosted texture's make and wakes those that wait for it, also if the
+/// make unwinds.
+struct HostedMakingGuard<'a>(&'a HostedMaking);
+
+impl Drop for HostedMakingGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.ended.notify_all();
     }
-    *state = true;
-    drop(state);
-    Some(HostedMakingGuard(reservation))
 }
 
 /// Whether a failed make can be settled as a permanent per-texture failure.
@@ -605,7 +628,7 @@ impl Hosted {
             desc,
             title,
             made: OnceLock::new(),
-            making: Mutex::new(false),
+            making: HostedMaking::default(),
             ahead: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
@@ -689,11 +712,11 @@ impl Hosted {
         self.present.store(present, Relaxed);
     }
 
-    /// The texture, made now if none needed it before (`by`: who asks). A
-    /// concurrent need returns without waiting; a make-ahead already in the air
-    /// is waited for. A miss while the allocator is unavailable leaves this
-    /// Hosted unsettled for a later retry; `unmade()` means the host had no
-    /// memory after the allocator was ready.
+    /// The texture, made now if none needed it before (`by`: who asks; one
+    /// that asks while another makes it waits for that one's, a make ahead in
+    /// the air too). A miss while the allocator is unavailable leaves this
+    /// Hosted unsettled for a later retry; [`Hosted::unmade`] tells it from the
+    /// host having had no memory after the allocator was ready.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.texture_impl::<true>(by)
     }
@@ -707,10 +730,10 @@ impl Hosted {
         if let Some(made) = self.made.get() {
             return made.as_ref().map(|(texture, _)| texture);
         }
-        let _making = reserve_hosted_make(&self.making)?;
-        if let Some(made) = self.made.get() {
-            return made.as_ref().map(|(texture, _)| texture);
-        }
+        let _making = match self.making.turn(|| self.made.get()) {
+            HostedTurn::Settled(made) => return made.as_ref().map(|(texture, _)| texture),
+            HostedTurn::Make(guard) => guard,
+        };
         // Check on both sides: another worker may publish the allocator while
         // this make is in flight, and that miss must not be cached as permanent.
         let allocator_was_ready = crate::texheap::allocator_ready();
@@ -1187,7 +1210,12 @@ struct Late {
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read a texture worker is in).
     settled: std::sync::Condvar,
+    /// The submission whose drain last left it for a later one, its host
+    /// texture not to be made yet ([`settle_miss`]); [`NEVER_LEFT`]: none did.
+    left_by: AtomicU64,
 }
+/// [`Late::left_by`] of an upload no drain left.
+const NEVER_LEFT: u64 = u64::MAX;
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Late {}
 // SAFETY: as above.
@@ -1215,7 +1243,29 @@ enum Bytes<R = ID3D12Resource> {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        Arc::new(Late {
+            hosted,
+            shape,
+            address,
+            state: Mutex::new(Bytes::Waiting),
+            settled: std::sync::Condvar::new(),
+            left_by: AtomicU64::new(NEVER_LEFT),
+        })
+    }
+
+    /// Whether the drain of submission `number` left it for a later one.
+    fn left_in(&self, number: u64) -> bool {
+        self.left_by.load(Acquire) == number
+    }
+
+    /// Whether the drain of submission `number` has still to read it, or to
+    /// wait for the read a texture worker is in.
+    fn unread(&self, number: u64) -> bool {
+        match *self.state() {
+            Bytes::Reading => true,
+            Bytes::Waiting => !self.left_in(number),
+            Bytes::Read(..) | Bytes::Dropped => false,
+        }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -1260,18 +1310,47 @@ fn settle_reading<R>(
     kept
 }
 
+/// Ends a read of `late` whose host texture was not made. One the host had no
+/// memory for has no copy, and its entry leaves: its views read null. One that
+/// could not be made yet (the allocator is not there) waits again and keeps its
+/// entry. Whether it waits again.
+fn settle_miss(late: &Late) -> bool {
+    let unmade = late.hosted.unmade();
+    let to = if unmade { Bytes::Read(None, 0) } else { Bytes::Waiting };
+    if !settle_reading(&late.state, &late.settled, to, 0, true, |_| {}) {
+        return false;
+    }
+    if !unmade {
+        return true;
+    }
+    add(REFUSED, 1);
+    let gone = with_registry(|r| {
+        let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
+        if its {
+            r.unplace(late.address);
+        }
+        its
+    });
+    if gone {
+        told(late.address);
+    }
+    false
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture workers have not reached; a
 /// texture worker leaves an upload over the upload bound to the drain.
-fn read_late(late: &Late, by_drain: bool) {
+/// Whether it waits again because its host texture could not be made yet
+/// ([`settle_miss`]): asking again at once would find no more.
+fn read_late(late: &Late, by_drain: bool) -> bool {
     {
         let mut state = late.state();
         while by_drain && matches!(*state, Bytes::Reading) {
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if !matches!(*state, Bytes::Waiting) {
-            return;
+            return false;
         }
         *state = Bytes::Reading;
     }
@@ -1281,8 +1360,7 @@ fn read_late(late: &Late, by_drain: bool) {
     // No lock is held over the read: a release marks the upload and goes on.
     let settle = |to: Bytes| settle_reading(&late.state, &late.settled, to, 0, true, |_| {});
     // The host texture, if no slot needed it yet: here, on a texture
-    // worker, for nearly every one. One the host has no memory for has no
-    // copy, and its entry leaves: its views read null.
+    // worker, for nearly every one.
     // Its event's view is made with it, long before a slot shows it
     // ([`view_age`]).
     if view_age()
@@ -1291,20 +1369,7 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::descriptor::host::preview(&late.hosted, words, if by_drain { Maker::Drain } else { Maker::Thread });
     }
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
-        if settle(Bytes::Read(None, 0)) {
-            add(REFUSED, 1);
-            let gone = with_registry(|r| {
-                let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
-                if its {
-                    r.unplace(late.address);
-                }
-                its
-            });
-            if gone {
-                told(late.address);
-            }
-        }
-        return;
+        return settle_miss(late);
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
     let memory = footprints.and_then(|f| {
@@ -1324,7 +1389,7 @@ fn read_late(late: &Late, by_drain: bool) {
     let (Some(f), Some((cut, epoch))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
-        return;
+        return false;
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
@@ -1351,13 +1416,13 @@ fn read_late(late: &Late, by_drain: bool) {
     ) {
         // Released while it was read: the bytes may be anything; queue accounting was undone above.
         add(READ_RELEASED, 1);
-        return;
+        return false;
     }
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
         add(NOT_DETILED, 1);
-        return;
+        return false;
     }
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
     if by_drain {
@@ -1382,11 +1447,15 @@ fn read_late(late: &Late, by_drain: bool) {
             }
         });
     }
+    false
 }
 
 /// Maximum workers in the [`send_late`] texture detiling pool (capped to keep
 /// per-worker TLS read buffers bounded).
 const LATE_MAX_WORKERS: usize = 3;
+/// Uploads each of the pool's workers awake is left with before another is
+/// woken: none, an upload is long enough to be worth a worker of its own.
+const LATE_BACKLOG: usize = 0;
 
 /// Ensures the `larp-textures` detiling pool is initialized outside locks.
 fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<Arc<Late>>>> {
@@ -1400,6 +1469,7 @@ fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<Arc<Late>>>> 
             "larp-textures",
             workers,
             None,
+            LATE_BACKLOG,
             crate::host::frame_thread,
             |late: Arc<Late>| {
                 read_late(&late, false);
@@ -1432,8 +1502,9 @@ struct Queue {
     epoch: u64,
     uploads: crate::staging::PinnedStaging,
     /// Uploads into title texture objects' host copies (the video planes),
-    /// in event order, their bytes taken at the event ([`take_objects`]).
-    objects: Vec<ObjectUpload>,
+    /// in event order, their bytes taken at the event ([`take_objects`]);
+    /// told of by [`HAS_OBJECTS`].
+    objects: Flagged<ObjectUpload>,
 }
 // SAFETY: D3D12 objects are free-threaded; each arena cut's mapping is
 // written only by the thread that cut it.
@@ -1456,12 +1527,67 @@ impl Default for Queue {
                 |_, _| {},
                 Some(&UPLOAD_STATS),
             ),
-            objects: Vec::new(),
+            objects: Flagged::default(),
         }
     }
 }
 
+/// What a drain finds in the queue ([`Queue::take_read`]).
+enum Taken {
+    /// Uploads whose bytes are still to be read: the queue is as it was.
+    Unread,
+    /// Nothing for this drain.
+    Nothing,
+    /// What the drain sends.
+    Drain(Ready),
+}
+
+/// The queue's uploads that have their bytes, and its slots.
+struct Ready {
+    pending: Vec<Pending>,
+    mirrors: Vec<u64>,
+    unbind: Vec<(u64, Arc<Hosted>)>,
+    /// The addresses of the uploads left in the queue for a later drain.
+    later: Vec<u64>,
+}
+
 impl Queue {
+    /// The uploads the drain of submission `number` has still to read.
+    fn unread(&self, number: u64) -> Vec<Arc<Late>> {
+        self.pending.iter().filter(|p| p.late.unread(number)).map(|p| p.late.clone()).collect()
+    }
+
+    /// Takes what waits for the drain of submission `number`, once every upload
+    /// has its bytes but those that drain left for a later one
+    /// ([`Late::left_by`]), which stay queued.
+    fn take_read(&mut self, number: u64) -> Taken {
+        let mut left = false;
+        for p in &self.pending {
+            if p.late.unread(number) {
+                return Taken::Unread;
+            }
+            left |= p.late.left_in(number);
+        }
+        let later: Vec<Pending> = if left {
+            // (A texture worker may begin to read one meanwhile. It reserves
+            // its bytes under the lock held here, so in the next epoch.)
+            self.pending.extract_if(.., |p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)).collect()
+        } else {
+            Vec::new()
+        };
+        let pending = std::mem::replace(&mut self.pending, later);
+        if pending.is_empty() && self.mirrors.is_empty() && self.unbind.is_empty() {
+            return Taken::Nothing;
+        }
+        self.taken();
+        Taken::Drain(Ready {
+            pending,
+            mirrors: std::mem::take(&mut self.mirrors),
+            unbind: std::mem::take(&mut self.unbind),
+            later: self.pending.iter().map(|p| p.late.address).collect(),
+        })
+    }
+
     /// Whether a read of `total` bytes may cut upload memory now: only while
     /// its entry is still being read (`reading`: a release has not dropped
     /// it, so its memory is still the title's), and for the texture workers
@@ -1541,6 +1667,56 @@ static UPLOAD_REPORT: crate::staging::UploadReport =
     crate::staging::UploadReport::new(&UPLOAD_STATS);
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+/// Whether [`Queue`]'s `objects` holds any, for [`take_objects`] to leave
+/// `QUEUE` alone when it holds none.
+static HAS_OBJECTS: AtomicBool = AtomicBool::new(false);
+
+/// A flag beside a lock that says whether the list under it holds anything,
+/// abstracted so `loom` can model [`Flagged`] alongside
+/// `std::sync::atomic::AtomicBool`.
+trait WaitingFlag {
+    fn say(&self, waiting: bool);
+    fn waiting(&self) -> bool;
+}
+
+impl WaitingFlag for AtomicBool {
+    fn say(&self, waiting: bool) {
+        // Release: pairs with the Acquire load in `waiting`, so a thread that
+        // reads the flag set then finds the item under the lock.
+        self.store(waiting, Release);
+    }
+
+    fn waiting(&self) -> bool {
+        // Acquire: pairs with the Release store in `say`.
+        self.load(Acquire)
+    }
+}
+
+/// A list under a lock whose every change also says in a [`WaitingFlag`]
+/// whether it holds anything. The flag is written under the lock too, so its
+/// last value is the list's: a look at the flag after a push finds it set,
+/// unless a take in between had the item.
+struct Flagged<T> {
+    items: Vec<T>,
+}
+
+impl<T> Default for Flagged<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
+}
+
+impl<T> Flagged<T> {
+    fn push(&mut self, item: T, flag: &impl WaitingFlag) {
+        self.items.push(item);
+        flag.say(true);
+    }
+
+    fn take(&mut self, flag: &impl WaitingFlag) -> Vec<T> {
+        flag.say(false);
+        std::mem::take(&mut self.items)
+    }
+}
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3890,13 +4066,14 @@ fn feed_made(
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
             with_queue(|q| {
-                q.objects.push(ObjectUpload {
+                let upload = ObjectUpload {
                     host: host.clone(),
                     buffer: cut.buffer,
                     copies,
                     arena: cut.arena,
                     pin: cut.pin,
-                });
+                };
+                q.objects.push(upload, &HAS_OBJECTS);
             });
             fed.push((resource, host));
         }
@@ -4130,13 +4307,14 @@ fn fed_check(resource: crate::object::This) {
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
-/// back), marking upload arenas submitted in `number`.
+/// back), marking upload arenas submitted in `number`. With none waiting, as
+/// for most submissions, the queue's lock is not taken.
 pub(crate) fn take_objects(number: u64) -> Vec<TakenObjectUpload> {
+    if !HAS_OBJECTS.waiting() {
+        return Vec::new();
+    }
     with_queue(|q| {
-        if q.objects.is_empty() {
-            return Vec::new();
-        }
-        let queued = std::mem::take(&mut q.objects);
+        let queued = q.objects.take(&HAS_OBJECTS);
         let mut out = Vec::with_capacity(queued.len());
         for u in queued {
             q.uploads.submitted(u.arena, number);
@@ -4201,6 +4379,19 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
 }
 
+/// Takes from `mirrors` the slots whose own record (`written`, [`Registry`]'s)
+/// views a texture placed at one of the sorted `addresses`.
+fn take_written(written: &BTreeMap<u64, u64>, mirrors: &mut Vec<u64>, addresses: &[u64]) -> Vec<u64> {
+    mirrors
+        .extract_if(.., |handle| {
+            written
+                .get(handle)
+                .and_then(|&key| crate::descriptor::placed_address(key as u32, (key >> 32) as u32))
+                .is_some_and(|address| addresses.binary_search(&address).is_ok())
+        })
+        .collect()
+}
+
 /// What waits for the submission `number` about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now, marking any upload arenas submitted in `number`.
@@ -4221,36 +4412,29 @@ pub(crate) fn take(number: u64) -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture workers have not reached, and waits for any they are in.
-    let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.pending.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
+    // One whose host texture cannot be made yet is left for a later drain: to
+    // wait for it here would hold the submission for as long as that takes.
+    let Ready { pending, mut mirrors, unbind, mut later } = loop {
+        for late in &with_queue(|q| q.unread(number)) {
+            if read_late(late, true) {
+                late.left_by.store(number, Release);
+            }
         }
-        let taken = with_queue(|q| {
-            if q.pending
-                .iter()
-                .any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
-            {
-                return None;
-            }
-            if q.pending.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
-            }
-            q.taken();
-            Some(Some((
-                std::mem::take(&mut q.pending),
-                std::mem::take(&mut q.mirrors),
-                std::mem::take(&mut q.unbind),
-            )))
-        });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
+        match with_queue(|q| q.take_read(number)) {
+            Taken::Unread => {}
+            Taken::Nothing => return None,
+            Taken::Drain(ready) => break ready,
         }
     };
+    if !later.is_empty() {
+        later.sort_unstable();
+        later.dedup();
+        // Their slots wait with them. Made now, a slot would read null with
+        // nothing to make it again, or show the texture, should it be made in
+        // this very moment, to lists sent ahead of its copy.
+        let wait = with_registry(|r| take_written(&r.written, &mut mirrors, &later));
+        with_queue(|q| q.mirrors.extend(wait));
+    }
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
     let mut used_arenas: Vec<(usize, Option<crate::staging::Pin>)> = Vec::new();
@@ -5628,9 +5812,196 @@ pub mod mips {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Condvar, Mutex};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
 
-    use super::{BOUND, Bytes, Queue, ReadUpload, drop_for_release, settle_reading};
+    use super::{
+        BOUND, Bytes, Entry, Flagged, HAS_OBJECTS, Hosted, Late, NEW, Pending, QUEUE, Queue, ReadUpload, Ready, Taken,
+        WaitingFlag, drop_for_release, settle_miss, settle_reading, shape, take_objects, take_written, with_registry,
+    };
+
+    /// An upload at `address`, in `state`, of a texture that is not made:
+    /// settled as one the host had no memory for if `unmade`.
+    fn upload(address: u64, unmade: bool, state: Bytes) -> Arc<Late> {
+        let hosted = Hosted::never_made();
+        if unmade {
+            let _ = hosted.made.set(None);
+        }
+        // A 2D texture, 256x256, one slice, one level, RGBA8.
+        let key = [3, 0, 0, 0, 256, 0, 256, 0x1_0001, 28, 1, 0, 0, 0, 0];
+        let shape = shape(&key, 0, false).expect("a plain texture has a layout");
+        let late = Late::new(hosted, shape, address);
+        *late.state() = state;
+        late
+    }
+
+    /// A read that finds no host texture: one the host had no memory for goes
+    /// without a copy and its entry leaves the registry; one that could not be
+    /// made yet waits again and keeps its entry.
+    #[test]
+    fn a_read_with_no_host_texture_waits_again_unless_the_host_had_no_memory() {
+        // Addresses no other test places a texture at.
+        for (address, unmade) in [(0x7E57_0000_0000, false), (0x7E57_0001_0000, true)] {
+            let late = upload(address, unmade, Bytes::Reading);
+            late.hosted.enter();
+            let entry = Entry {
+                key: late.shape.desc,
+                first: 0,
+                serial: 1,
+                kind: NEW,
+                shape: late.shape.clone(),
+                hosted: late.hosted.clone(),
+                hash: None,
+                frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            };
+            let before = with_registry(|r| r.entries.insert(address, entry));
+            assert!(before.is_none());
+
+            let again = settle_miss(&late);
+            let state = std::mem::replace(&mut *late.state(), Bytes::Dropped);
+            let placed = with_registry(|r| {
+                let placed = r.entries.contains_key(&address);
+                r.remove_entry(address);
+                placed
+            });
+            assert_eq!(again, !unmade);
+            assert_eq!(placed, !unmade, "the entry stays only with an upload that waits");
+            if unmade {
+                assert!(matches!(state, Bytes::Read(None, 0)));
+            } else {
+                assert!(matches!(state, Bytes::Waiting));
+            }
+        }
+    }
+
+    /// A release during the read wins over a miss: the upload stays dropped.
+    #[test]
+    fn a_miss_does_not_bring_back_a_released_upload() {
+        let late = upload(0x7E57_0002_0000, false, Bytes::Dropped);
+        assert!(!settle_miss(&late));
+        assert!(matches!(*late.state(), Bytes::Dropped));
+    }
+
+    /// A drain goes without the uploads it left for a later one, and that one
+    /// asks for them again; any other unread upload keeps the drain waiting.
+    #[test]
+    fn a_drain_leaves_what_it_could_not_make_to_the_next() {
+        let queued = |late: &Arc<Late>| Pending { late: late.clone(), frame: 0 };
+        let addresses = |pending: &[Pending]| pending.iter().map(|p| p.late.address).collect::<Vec<_>>();
+        let ready = upload(0x1000, false, Bytes::Read(None, 0));
+        let left = upload(0x2000, false, Bytes::Waiting);
+        let mut q = Queue::default();
+        q.pending.extend([queued(&left), queued(&ready)]);
+        q.mirrors.push(7);
+        assert!(matches!(q.take_read(5), Taken::Unread), "nobody has tried it yet");
+        assert_eq!(addresses(&q.pending), [0x2000, 0x1000]);
+
+        left.left_by.store(5, Relaxed);
+        assert!(q.unread(5).is_empty());
+        let Taken::Drain(Ready { pending, mirrors, unbind, later }) = q.take_read(5) else {
+            panic!("the drain has the ready upload to send");
+        };
+        assert_eq!(addresses(&pending), [0x1000]);
+        assert_eq!(mirrors, [7]);
+        assert!(unbind.is_empty());
+        assert_eq!(later, [0x2000]);
+        assert_eq!(addresses(&q.pending), [0x2000]);
+        // Nothing else for that drain, which ends.
+        assert!(matches!(q.take_read(5), Taken::Nothing));
+
+        // The next submission's drain asks again, waits for a texture worker
+        // that is in it, and takes it once it is read.
+        assert_eq!(q.unread(6).len(), 1);
+        assert!(matches!(q.take_read(6), Taken::Unread));
+        *left.state() = Bytes::Reading;
+        assert!(matches!(q.take_read(5), Taken::Unread), "left by 5, but being read");
+        *left.state() = Bytes::Read(None, 0);
+        let Taken::Drain(Ready { pending, later, .. }) = q.take_read(6) else {
+            panic!("the upload is read");
+        };
+        assert_eq!(addresses(&pending), [0x2000]);
+        assert!(later.is_empty() && q.pending.is_empty());
+    }
+
+    /// The slots that wait with an upload are those whose own record views the
+    /// texture at its address.
+    #[test]
+    fn only_the_slots_of_a_left_upload_wait_with_it() {
+        // The record words of a view of placed memory: its kind in the two bits
+        // on top, its address in the low 40.
+        let placed = |address: u64| {
+            (1..4u64)
+                .map(|kind| kind << 62 | address)
+                .find(|&key| crate::descriptor::placed_address(key as u32, (key >> 32) as u32) == Some(address))
+                .expect("one kind of record names placed memory")
+        };
+        // (Slot 3's record is of another kind, with the same low bits.)
+        let written = BTreeMap::from([(1, placed(0x2000)), (2, placed(0x3000)), (3, 0x2000)]);
+        let mut mirrors = vec![1, 2, 3, 4];
+        assert_eq!(take_written(&written, &mut mirrors, &[0x2000, 0x9000]), [1]);
+        assert_eq!(mirrors, [2, 3, 4]);
+    }
+
+    /// With no object upload waiting, a submission's look does not take the
+    /// queue's lock: it ends while another thread holds it.
+    #[test]
+    fn a_look_for_object_uploads_takes_no_lock_when_none_waits() {
+        // (No test queues one: that takes a title texture with a host copy.)
+        assert!(!HAS_OBJECTS.waiting());
+        let (looked_tx, looked) = mpsc::channel();
+        let held = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::spawn(move || {
+            let _ = looked_tx.send(take_objects(1).len());
+        });
+        let found = looked.recv_timeout(std::time::Duration::from_secs(60));
+        drop(held);
+        assert_eq!(found, Ok(0));
+    }
+
+    impl WaitingFlag for loom::sync::atomic::AtomicBool {
+        fn say(&self, waiting: bool) {
+            self.store(waiting, loom::sync::atomic::Ordering::Release);
+        }
+
+        fn waiting(&self) -> bool {
+            self.load(loom::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    /// Two pushes against a drain that looks at the flag first: whatever the
+    /// first look finds, the one after the pushes has the rest, in order.
+    #[test]
+    fn a_flagged_list_gives_every_item_once_under_loom() {
+        loom::model(|| {
+            use loom::sync::atomic::AtomicBool;
+            use loom::sync::{Arc, Mutex};
+
+            let flag = Arc::new(AtomicBool::new(false));
+            let list = Arc::new(Mutex::new(Flagged::<u32>::default()));
+            let pusher = {
+                let (flag, list) = (Arc::clone(&flag), Arc::clone(&list));
+                loom::thread::spawn(move || {
+                    for item in [1, 2] {
+                        list.lock().expect("list lock").push(item, &*flag);
+                    }
+                })
+            };
+            let drain = || {
+                if !flag.waiting() {
+                    return Vec::new();
+                }
+                list.lock().expect("list lock").take(&*flag)
+            };
+            let mut got = drain();
+            pusher.join().expect("pusher");
+            got.extend(drain());
+            assert_eq!(got, [1, 2]);
+            assert!(!flag.waiting(), "a list drained empty says so");
+        });
+    }
 
     /// A read released after it reserved, across a drain and a new
     /// reservation (`release -> drain -> reserve -> settle_reading`): its
@@ -5935,12 +6306,10 @@ mod slots_showing_batch_tests {
 
 #[cfg(test)]
 mod make_ahead_tests {
-    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::sync::{Arc, OnceLock, mpsc};
     use std::time::Duration;
 
-    use super::{
-        ahead_or_now, allocator_failure_is_permanent, reserve_hosted_make, try_ahead,
-    };
+    use super::{HostedMaking, HostedTurn, ahead_or_now, allocator_failure_is_permanent, try_ahead};
 
     /// How long a test waits for another thread before it fails: far past
     /// any scheduling delay, so a broken wait fails instead of hanging.
@@ -6007,23 +6376,78 @@ mod make_ahead_tests {
         assert!(allocator_failure_is_permanent(true, true));
     }
 
-    #[test]
-    fn hosted_make_reservation_is_nonblocking_and_reusable() {
-        let making = Mutex::new(false);
-        let reservation = reserve_hosted_make(&making).expect("first maker reserves");
-        assert!(reserve_hosted_make(&making).is_none());
-        drop(reservation);
-        assert!(reserve_hosted_make(&making).is_some());
+    /// A texture to make: whose turn it is, and what a maker settled.
+    #[derive(Default)]
+    struct Shared {
+        making: HostedMaking,
+        made: OnceLock<u32>,
+    }
+
+    impl Shared {
+        fn turn(&self) -> HostedTurn<'_, u32> {
+            self.making.turn(|| self.made.get().copied())
+        }
+    }
+
+    /// Asks for a turn on a thread of its own, told of on the first channel,
+    /// and sends what it got on the second: the settled value, or none for a
+    /// turn to make.
+    fn ask(shared: &Arc<Shared>) -> (mpsc::Receiver<()>, mpsc::Receiver<Option<u32>>) {
+        let (asking_tx, asking) = mpsc::channel();
+        let (got_tx, got) = mpsc::channel();
+        let shared = Arc::clone(shared);
+        std::thread::spawn(move || {
+            let _ = asking_tx.send(());
+            let settled = match shared.turn() {
+                HostedTurn::Settled(value) => Some(value),
+                HostedTurn::Make(_making) => None,
+            };
+            let _ = got_tx.send(settled);
+        });
+        (asking, got)
     }
 
     #[test]
-    fn hosted_make_reservation_releases_after_unwind() {
-        let making = Mutex::new(false);
+    fn a_need_during_a_make_waits_for_it_and_gets_its_texture() {
+        let shared = Arc::new(Shared::default());
+        let HostedTurn::Make(making) = shared.turn() else { panic!("nothing is made yet") };
+        let (asking, got) = ask(&shared);
+        asking.recv_timeout(BOUND).expect("the second need asks");
+        // No answer while the make is in progress, whether it waits by now or
+        // has yet to ask.
+        assert_eq!(got.try_recv(), Err(mpsc::TryRecvError::Empty));
+        shared.made.set(7).expect("made once");
+        drop(making);
+        assert_eq!(got.recv_timeout(BOUND), Ok(Some(7)));
+        assert!(matches!(shared.turn(), HostedTurn::Settled(7)));
+    }
+
+    #[test]
+    fn a_make_that_settles_nothing_gives_the_turn_to_a_need_that_waits() {
+        let shared = Arc::new(Shared::default());
+        let HostedTurn::Make(making) = shared.turn() else { panic!("nothing is made yet") };
+        let (asking, got) = ask(&shared);
+        asking.recv_timeout(BOUND).expect("the second need asks");
+        drop(making);
+        assert_eq!(got.recv_timeout(BOUND), Ok(None));
+    }
+
+    #[test]
+    fn a_make_that_unwinds_releases_every_need_that_waits() {
+        let shared = Arc::new(Shared::default());
+        let mut waiting = Vec::new();
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _reservation = reserve_hosted_make(&making).expect("maker reserves");
+            let HostedTurn::Make(_making) = shared.turn() else { panic!("nothing is made yet") };
+            waiting.extend([ask(&shared), ask(&shared)]);
+            for (asking, _) in &waiting {
+                asking.recv_timeout(BOUND).expect("a need asks");
+            }
             panic!("injected hosted texture make panic");
         }));
         assert!(panic.is_err());
-        assert!(reserve_hosted_make(&making).is_some());
+        // Each gets the turn, one after the other.
+        for (_, got) in &waiting {
+            assert_eq!(got.recv_timeout(BOUND), Ok(None));
+        }
     }
 }

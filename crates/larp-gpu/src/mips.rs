@@ -572,6 +572,10 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
 const AHEAD_MAX_WORKERS: usize = 4;
 /// Places held in the queue of the workers that make textures ahead.
 const AHEAD_PLACES: usize = 16384;
+/// Textures each of the pool's workers awake is left with before another is
+/// woken: a change queues a handful, which one worker that is still warm makes
+/// sooner than several woken for one each.
+const AHEAD_BACKLOG: usize = 16;
 
 /// Has the `larp-mips-ahead` worker pool make `hosted`'s texture before the
 /// drain that sends its copies needs it, so the submitting thread finds it
@@ -580,9 +584,10 @@ const AHEAD_PLACES: usize = 16384;
 /// (diagnostics builds count the missed queue slot), or no pool, the drain
 /// makes it as
 /// before. The hand-over itself pushes onto a shared queue: it shares the
-/// queue mutex with workers' pops and wakes a sleeping worker, so it is
-/// short, not free. It is sent as a `Weak`, so a texture let go before a
-/// worker reaches it is not made and lives no longer.
+/// queue mutex with workers' pops and wakes the pool's lead worker if that
+/// sleeps, or another past [`AHEAD_BACKLOG`], so it is short, not free. It is
+/// sent as a `Weak`, so a texture let go before a worker reaches it is not
+/// made and lives no longer.
 ///
 /// Lock order: called under the handles' lock and the queue's ([`OPS`]);
 /// the work queue mutex is leaf-only and used only for the hand-over. The
@@ -618,6 +623,7 @@ fn ahead_thread() -> Option<&'static AheadQueue> {
             "larp-mips-ahead",
             workers,
             Some(AHEAD_PLACES),
+            AHEAD_BACKLOG,
             crate::host::frame_thread,
             |hosted: Weak<Hosted>| {
                 make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
