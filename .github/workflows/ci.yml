@@ -18,7 +18,7 @@ permissions:
 jobs:
   hygiene:
     name: Hygiene, LF Scripts & Binary Guard
-    runs-on: [self-hosted, larp-linux]
+    runs-on: [self-hosted, larp-linux-fast]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -118,7 +118,7 @@ jobs:
   # or network needed. Skipped when the branch has no linux/ folder.
   linux-scripts:
     name: Linux Scripts (shellcheck & tests)
-    runs-on: [self-hosted, larp-linux]
+    runs-on: [self-hosted, larp-linux-fast]
     env:
       SHELLCHECK_VERSION: v0.11.0
       SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
