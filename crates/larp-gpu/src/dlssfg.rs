@@ -2918,12 +2918,13 @@ impl Presenting {
     /// signals our fence behind it. False if there was no list or it did
     /// not run. The card's time in the list goes under `name` up to where
     /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
-    /// Only a complete display list returns the current frame from `record`.
+    /// Only a complete display list returns `Finish` from `record`; manual
+    /// generation preparation returns `Start`, and pacer lists return `None`.
     fn run<'a, 'frame: 'a>(
         &mut self,
         host: &Host,
         name: &'static str,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<&'a mut Presentation<'frame>>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<crate::reflex::FrameWork<'a, 'frame>>,
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
@@ -3021,7 +3022,7 @@ impl Presenting {
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         self.showing = Some(shown);
-        let display = reflex.as_deref_mut();
+        let display = reflex.as_deref_mut().map(crate::reflex::FrameWork::Finish);
         let ran = self.run(host, CARD_SHOWN, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -3176,7 +3177,7 @@ impl Presenting {
                         panel = crate::overlay::record(host, list, &ui_tex, format, size[0], size[1]);
                     }
                     list.ResourceBarrier(&[transition(&ui_tex, ui_state, PROXY_UI_REST)]);
-                    display
+                    display.map(crate::reflex::FrameWork::Finish)
                 });
                 if let Some(panel) = panel {
                     self.presenting.retire(Box::new(panel));
@@ -4200,7 +4201,7 @@ pub(crate) fn present(
                     fov: inputs.fov, frame_ms, reset, position, up, right, forward, hudless: None,
                 };
                 failure = proxy.prepare(list, &frame, wanted.flags).err();
-                return None;
+                return Some(crate::reflex::FrameWork::Start(reflex));
             }
             list.ResourceBarrier(&[transition(
                 &pictures.kept,
@@ -4327,7 +4328,7 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
-        None
+        Some(crate::reflex::FrameWork::Start(reflex))
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
