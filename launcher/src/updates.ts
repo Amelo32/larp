@@ -270,7 +270,7 @@ async function showPreviousVersions(): Promise<void> {
         // A double-click on Roll back must not approve the replacement.
         if (!dialog.open || event.detail > 1) return
         dialog.close()
-        void installUpdate('v' + version)
+        void installUpdate('vodka-v' + version)  // Amelo32/larp tags: vodka-v0.7.5-amelo.1
       }
     }
   } catch {

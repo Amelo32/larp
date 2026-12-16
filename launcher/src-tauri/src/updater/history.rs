@@ -2,20 +2,34 @@
 use super::*;
 use serde::de::DeserializeOwned;
 
-// v0.4.15 introduced the shared launcher/core build stamp.
-const FIRST_PAIRED_BUILD: &str = "0.4.15";
+/// Tags of this build's releases on Amelo32/larp: `vodka-v<VODKA version>-amelo.<n>`
+/// (`vodka-v0.7.5-amelo.1`). The same repository's `fork-v*` releases are the
+/// LarpCity build and are never offered here.
+pub(super) const TAG_PREFIX: &str = "vodka-v";
+// The first Amelo32 build: older releases are official VODKA's, on another repository.
+const FIRST_PAIRED_BUILD: &str = "0.7.5-amelo.1";
 
+/// The version of one of our release tags, `None` for anything else (official
+/// `v0.7.5`, LarpCity `fork-v1.6.3`, non-canonical numbers such as `amelo.01`).
 fn stable(tag: &str) -> Option<SemVer> {
-    let version = parse_semver(tag)?;
-    (tag == format!("v{}.{}.{}", version.major, version.minor, version.patch)).then_some(version)
+    let raw = tag.strip_prefix(TAG_PREFIX)?;
+    let version = parse_semver(raw)?;
+    let build: u64 = version.pre.strip_prefix("amelo.")?.parse().ok()?;
+    let canonical = format!(
+        "{}.{}.{}-amelo.{build}",
+        version.major, version.minor, version.patch
+    );
+    (raw == canonical).then_some(version)
 }
 
 fn rollback_version(tag: &str) -> Result<SemVer> {
-    let version = stable(tag).context("Choose a stable release tag such as v0.6.2")?;
+    let version = stable(tag).with_context(|| {
+        format!("Choose a release tag such as {TAG_PREFIX}{FIRST_PAIRED_BUILD}")
+    })?;
     ensure!(
         version >= parse_semver(FIRST_PAIRED_BUILD).unwrap()
             && version < parse_semver(CURRENT_VERSION).context("Invalid launcher version")?,
-        "Choose an older VODKA release from v{FIRST_PAIRED_BUILD} onward"
+        "Choose an older release from {TAG_PREFIX}{FIRST_PAIRED_BUILD} onward"
     );
     Ok(version)
 }
@@ -97,7 +111,7 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
         (1..=MAX_RELEASE_ZIP).contains(&zip.size) && (1..=65536).contains(&sums.size),
         "Invalid release asset size"
     );
-    let latest_version = tag[1..].to_owned();
+    let latest_version = tag[TAG_PREFIX.len()..].to_owned();
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
         update_available: is_newer(CURRENT_VERSION, &latest_version),
@@ -116,23 +130,33 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
 }
 
 pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
-    let suffix = match tag {
+    match tag {
         Some(tag) => {
             ensure!(stable(tag).is_some(), "Invalid release tag");
-            format!("/tags/{tag}")
+            info(source, fetch(source, &format!("/tags/{tag}"))?, Some(tag))
         }
-        None => "/latest".to_owned(),
-    };
-    info(source, fetch(source, &suffix)?, tag)
+        // GitHub's `/latest` is the repository's LarpCity build (`fork-v*`):
+        // take the newest complete `vodka-v*` release from the list instead.
+        None => newest(source, fetch(source, "?per_page=100")?)
+            .with_context(|| format!("No {TAG_PREFIX}* release on {REPO}")),
+    }
+}
+
+/// The newest complete release of this build among `releases`.
+fn newest(source: Source, releases: Vec<GitHubRelease>) -> Option<UpdateInfo> {
+    releases
+        .into_iter()
+        .filter_map(|release| {
+            let version = stable(&release.tag_name)?;
+            Some((version, info(source, release, None).ok()?))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, info)| info)
 }
 
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
     rollback_version(tag)?;
-    release(Source::GitHub, Some(tag)).or_else(|github| {
-        release(Source::Mirror, Some(tag)).map_err(|mirror| {
-            anyhow!("Could not verify {tag}. GitHub: {github:#}. Mirror: {mirror:#}")
-        })
-    })
+    release(Source::GitHub, Some(tag)).with_context(|| format!("Could not verify {tag}"))
 }
 
 fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
@@ -148,19 +172,11 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
 }
 
 fn list(source: Source) -> Result<Vec<UpdateInfo>> {
-    let suffix = match source {
-        Source::GitHub => "?per_page=100",
-        Source::Mirror => "?limit=100",
-    };
-    Ok(eligible(source, fetch(source, suffix)?))
+    Ok(eligible(source, fetch(source, "?per_page=100")?))
 }
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    list(Source::GitHub).or_else(|github| {
-        list(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not list releases. GitHub: {github:#}. Mirror: {mirror:#}")
-        })
-    })
+    list(Source::GitHub).context("Could not list releases")
 }
 
 // The checksum authenticates the ZIP against the release metadata. Check the
@@ -198,7 +214,13 @@ pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
-    let version = rollback_version(tag)?;
+    rollback_version(tag)?;
+    verify_pair_version(tag, core, launcher)
+}
+
+/// The launcher and runner come from one build, and the launcher says it is `tag`'s version.
+fn verify_pair_version(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
+    let version = stable(tag).context("Invalid release tag")?;
     ensure!(
         build_stamp(core)? == build_stamp(launcher)?,
         "Launcher and runner builds do not match"
@@ -247,59 +269,98 @@ mod tests {
     #[test]
     fn accepts_only_canonical_paired_older_versions() {
         for tag in [
-            "0.5.0",
-            "v0.5",
-            "v00.5.0",
-            "V0.5.0",
-            "v0.5.0 ",
-            "v0.5.0/../",
-            "v0.5.0+local",
-            "v0.5.1-beta",
-            "v0.4.14",
-            "v999.0.0",
-            &format!("v{CURRENT_VERSION}"),
+            "v0.7.5",
+            "0.7.5-amelo.1",
+            "fork-v1.6.3",
+            "vodka-v0.7.5",
+            "vodka-v0.7.5-beta.1",
+            "vodka-v0.7.5-amelo.01",
+            "vodka-v0.7.5-amelo.x",
+            "vodka-v0.7.5-amelo.1+local",
+            "vodka-v0.7.5-amelo.1 ",
+            "vodka-v0.7.5-amelo.1/../",
+            "Vodka-v0.7.5-amelo.1",
+            "vodka-v0.7.4-amelo.9",
+            "vodka-v999.0.0-amelo.1",
+            &format!("{TAG_PREFIX}{CURRENT_VERSION}"),
         ] {
             assert!(rollback_version(tag).is_err(), "{tag}");
         }
-        assert!(rollback_version("v0.4.15").is_ok());
+        assert!(stable("vodka-v0.7.5-amelo.1").is_some());
+        assert!(stable("vodka-v0.7.6-amelo.12").is_some());
+    }
+
+    #[test]
+    fn our_build_numbers_order_by_value() {
+        let v = |t: &str| stable(t).unwrap();
+        assert!(v("vodka-v0.7.5-amelo.2") > v("vodka-v0.7.5-amelo.1"));
+        assert!(v("vodka-v0.7.5-amelo.10") > v("vodka-v0.7.5-amelo.9"));
+        assert!(v("vodka-v0.7.6-amelo.1") > v("vodka-v0.7.5-amelo.10"));
+        assert!(is_newer("0.7.5-amelo.1", "0.7.5-amelo.2"));
+        assert!(!is_newer("0.7.5-amelo.2", "0.7.5-amelo.1"));
+    }
+
+    #[test]
+    fn newest_skips_larpcity_official_and_incomplete_releases() {
+        let source = Source::GitHub;
+        let mut input: Vec<_> = [
+            "fork-v1.6.3",
+            "vodka-v0.7.5-amelo.1",
+            "v0.7.6",
+            "vodka-v0.7.5-amelo.3",
+            "vodka-v0.7.5-amelo.2",
+            "vodka-v0.7.5-amelo.4",
+        ]
+        .map(|tag| fixture(source, tag))
+        .into();
+        // A release whose zip is still uploading is not offered.
+        input[5].assets.remove(0);
+        let latest = newest(source, input).unwrap();
+        assert_eq!(latest.latest_version, "0.7.5-amelo.3");
+        assert!(newest(source, vec![fixture(source, "fork-v1.6.3")]).is_none());
     }
 
     #[test]
     fn history_excludes_incomplete_drafts_and_duplicates_and_sorts_numerically() {
         let source = Source::GitHub;
+        // The launcher under test is CURRENT_VERSION; history offers older builds only.
         let mut input: Vec<_> = [
-            "v0.4.15", "v0.5.0", "v0.4.15", "v0.4.10", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4",
+            "vodka-v0.7.5-amelo.1",
+            "vodka-v0.7.5-amelo.1",
+            "fork-v1.6.3",
+            "v0.7.4",
+            "vodka-v0.7.5-amelo.0",
         ]
         .map(|tag| fixture(source, tag))
         .into();
         input[4].draft = true;
-        input[5].prerelease = true;
-        input[6].assets.pop();
-        input[7].assets.remove(0);
-        assert_eq!(
-            eligible(source, input)
-                .into_iter()
-                .map(|i| i.latest_version)
-                .collect::<Vec<_>>(),
-            ["0.5.0", "0.4.15"]
-        );
+        let older: Vec<_> = eligible(source, input)
+            .into_iter()
+            .map(|i| i.latest_version)
+            .collect();
+        if parse_semver(CURRENT_VERSION).unwrap() > parse_semver(FIRST_PAIRED_BUILD).unwrap() {
+            assert_eq!(older, ["0.7.5-amelo.1"]);
+        } else {
+            assert!(older.is_empty());
+        }
     }
 
     #[test]
-    fn mirror_must_match_requested_tag_and_all_urls() {
-        let mirror = Source::Mirror;
-        let tag = "v0.5.0";
-        assert!(info(mirror, fixture(mirror, tag), Some(tag)).is_ok());
-        assert!(info(mirror, fixture(mirror, tag), Some("v0.5.1")).is_err());
-        let mut bad = fixture(mirror, tag);
-        bad.assets[1].browser_download_url = fixture(Source::GitHub, tag)
-            .assets
-            .remove(1)
-            .browser_download_url;
-        assert!(info(mirror, bad, Some(tag)).is_err());
-        let mut dup = fixture(mirror, tag);
-        dup.assets.push(fixture(mirror, tag).assets.remove(0));
-        assert!(info(mirror, dup, Some(tag)).is_err());
+    fn release_must_match_requested_tag_and_all_urls() {
+        let github = Source::GitHub;
+        let tag = "vodka-v0.7.5-amelo.1";
+        assert!(info(github, fixture(github, tag), Some(tag)).is_ok());
+        assert!(info(github, fixture(github, tag), Some("vodka-v0.7.5-amelo.2")).is_err());
+        let mut bad = fixture(github, tag);
+        bad.assets[1].browser_download_url =
+            "https://github.com/skuza-oss/vodka/releases/download/v0.7.5/SHA256SUMS.txt".into();
+        assert!(info(github, bad, Some(tag)).is_err());
+        let mut dup = fixture(github, tag);
+        dup.assets.push(fixture(github, tag).assets.remove(0));
+        assert!(info(github, dup, Some(tag)).is_err());
+        let mut pre = fixture(github, tag);
+        pre.prerelease = true;
+        assert!(info(github, pre, Some(tag)).is_err());
     }
 
     #[test]
@@ -309,47 +370,46 @@ mod tests {
         for c in "VS_VERSION_INFO\0\0".encode_utf16() {
             exe.extend(c.to_le_bytes());
         }
-        for word in [0xfeef04bdu32, 0x10000, 5, 0, 5, 0] {
+        // Windows version resources hold major.minor.patch: 0.7.5 for 0.7.5-amelo.1.
+        for word in [0xfeef04bdu32, 0x10000, 7, 5 << 16, 7, 5 << 16] {
             exe.extend(word.to_le_bytes());
         }
-        verify_pair("v0.5.0", core, &exe).unwrap();
-        assert!(verify_pair("v0.5.1", core, &exe).is_err());
+        verify_pair_version("vodka-v0.7.5-amelo.1", core, &exe).unwrap();
+        assert!(verify_pair_version("vodka-v0.7.6-amelo.1", core, &exe).is_err());
         exe[20] = b'f';
-        assert!(verify_pair("v0.5.0", core, &exe).is_err());
+        assert!(verify_pair_version("vodka-v0.7.5-amelo.1", core, &exe).is_err());
         assert!(build_stamp(b"MZ...VODKA-BUILD-ID:dev;").is_err());
     }
 
     #[test]
     fn missing_or_null_title_and_notes_use_the_release_tag() {
+        let tag = "vodka-v0.7.5-amelo.1";
         for nullable in [false, true] {
             let mut json = serde_json::json!({
-                "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://github.com/skuza-oss/vodka/releases/tag/v0.5.0"
+                "tag_name": tag, "draft":false, "prerelease":false,
+                "html_url": format!("https://github.com/{REPO}/releases/tag/{tag}")
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;
                 json["body"] = serde_json::Value::Null;
             }
             let mut release: GitHubRelease = serde_json::from_value(json).unwrap();
-            release.assets = fixture(Source::GitHub, "v0.5.0").assets;
+            release.assets = fixture(Source::GitHub, tag).assets;
             let result = info(Source::GitHub, release, None).unwrap();
-            assert_eq!(result.release_name, "v0.5.0");
+            assert_eq!(result.release_name, tag);
             assert_eq!(result.notes, "");
         }
     }
 
     #[test]
-    #[ignore = "Live read-only request to both release hosts"]
-    fn official_history_and_mirror_tags_are_usable() {
-        for source in [Source::GitHub, Source::Mirror] {
-            let history = list(source).unwrap();
-            let first = history.first().expect("no eligible versions");
-            let tag = format!("v{}", first.latest_version);
-            let exact = release(source, Some(&tag)).unwrap();
-            assert_eq!(first.asset_url, exact.asset_url);
-            assert_eq!(first.checksums_url, exact.checksums_url);
-            assert_eq!(first.asset_size, exact.asset_size);
-            println!("{source:?}: {} releases through {tag}", history.len());
-        }
+    #[ignore = "Live read-only request to GitHub"]
+    fn our_history_is_usable() {
+        let history = list(Source::GitHub).unwrap();
+        let latest = release(Source::GitHub, None).unwrap();
+        println!(
+            "{} older releases, latest {}",
+            history.len(),
+            latest.latest_version
+        );
     }
 }

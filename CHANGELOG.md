@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.5-amelo.1 - VODKA 0.7.5 with Amelo32's fixes: updates from Amelo32/larp
+
+This is VODKA v0.7.5 built by [Amelo32/larp](https://github.com/Amelo32/larp) (branch `vodka`), the first of its builds. Game code is VODKA v0.7.5's: the shader cache and pipeline blobs of v0.7.5 stay valid.
+
+- **Updates come from Amelo32/larp:** the launcher offers this repository's `vodka-v*` releases (`vodka-v0.7.5-amelo.1`, `-amelo.2`, ...), newest build number first, and never official VODKA's (installing one would drop these fixes) nor the same repository's LarpCity builds (`fork-v*`). The git.gtahub.st mirror carries official builds only, so it is no longer asked.
+- **Roll back** lists only earlier `vodka-v*` builds of this repository.
+
 ## 0.7.5 - 1-click Reflex 2 Frame Warp runtime installer
 
 **Upgrading from v0.7.2, v0.7.3, or v0.7.4?** Keep your existing shader cache. v0.7.5 preserves **100% of existing CPU VSH5 shader translations and cached PSO blobs** with **zero full shader rebuild**.
