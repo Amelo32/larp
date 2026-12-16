@@ -18,7 +18,7 @@ permissions:
 jobs:
   hygiene:
     name: Hygiene, LF Scripts & Binary Guard
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, larp-linux]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -118,7 +118,7 @@ jobs:
   # or network needed. Skipped when the branch has no linux/ folder.
   linux-scripts:
     name: Linux Scripts (shellcheck & tests)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, larp-linux]
     env:
       SHELLCHECK_VERSION: v0.11.0
       SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
@@ -177,7 +177,7 @@ jobs:
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene
-    runs-on: windows-latest
+    runs-on: [self-hosted, larp-win]
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
@@ -248,7 +248,7 @@ jobs:
   # runs them).
   wine-tests:
     name: Wine Tests (Linux)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, larp-linux]
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
