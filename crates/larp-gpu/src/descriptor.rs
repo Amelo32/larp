@@ -74,7 +74,7 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
     pending: std::sync::Mutex<Vec<u32>>,
 }
 
@@ -94,7 +94,7 @@ impl Heap {
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_ref();
+            return h.as_deref();
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
@@ -110,9 +110,9 @@ impl Heap {
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
-                Some(h)
+                Some(std::sync::Arc::new(h))
             })
-            .as_ref()
+            .as_deref()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -239,15 +239,16 @@ pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
 }
 
-/// Runs `f` with every shader-visible heap kept alive, for a thread that is
-/// none of the title's: the title drops a heap only after its own threads'
-/// last use of it and knows of no other, and the drop waits for the lock held
-/// here. `f` must not take [`SHADER_HEAPS`] again, as [`release_dynamic`] and
-/// the pass over placed slots do (a second read waits behind a drop that waits
-/// for the first), and makes no call into the title.
-pub(crate) fn with_heaps_alive<R>(f: impl FnOnce() -> R) -> R {
+/// Looks up the shader-visible host heap and descriptor index for `handle`
+/// under a brief read of [`SHADER_HEAPS`], returning a cloned `Arc` so off-title
+/// callers (the slot-upkeep worker) release [`SHADER_HEAPS`] before taking any
+/// slot stripe or making a host D3D12 call. `Heap::drop` only waits for this
+/// lookup, never for worker D3D12 work.
+pub(crate) fn host_slot_alive(handle: u64) -> Option<(std::sync::Arc<host::HostHeap>, u32)> {
     let _live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    f()
+    let (heap, index) = shader_slot(handle)?;
+    let host = heap.host.get()?.as_ref()?;
+    Some((std::sync::Arc::clone(host), index))
 }
 
 /// Makes the host slot for the record at `handle` ahead of the submission's
@@ -256,11 +257,10 @@ pub(crate) fn with_heaps_alive<R>(f: impl FnOnce() -> R) -> R {
 /// was. A handle in no heap, as one whose heap the title dropped since, and a
 /// heap whose host heap is not there yet are left too.
 fn make_ahead(handle: u64) -> bool {
-    with_heaps_alive(|| {
-        let Some((heap, index)) = shader_slot(handle) else { return false };
-        let Some(Some(host)) = heap.host.get() else { return false };
-        host.mirror_by(index, handle, host::By::Ahead).is_some()
-    })
+    let Some((host, index)) = host_slot_alive(handle) else {
+        return false;
+    };
+    host.mirror_by(index, handle, host::By::Ahead).is_some()
 }
 
 /// A submission has finished, or a freed slot became ready with none
@@ -293,9 +293,12 @@ pub(crate) fn slot_upkeep_serving() -> bool {
 /// drain (`Host::texture_send`) goes over every written and every held slot,
 /// and finds those made here made.
 ///
-/// Lock order: [`SHADER_HEAPS`] (read), then the locks a making takes
-/// (`host::HostHeap::mirror_by`: the slot's stripe, the registry's, the
-/// holds'). [`upkeep::HANDED`]'s is held over none of them.
+/// Lock order: [`SHADER_HEAPS`] (read) is taken only to clone `Arc<HostHeap>`
+/// and released before any slot lock or D3D12 call. Inside `HostHeap`, the
+/// slot's stripe lock is held only to reserve the single-slot `AheadSlot` and
+/// judge under the registry/holds locks, then released across every host D3D12
+/// call and re-acquired briefly to publish. [`upkeep::HANDED`]'s lock is held
+/// over none of them.
 mod upkeep {
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};

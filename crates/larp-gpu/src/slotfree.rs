@@ -316,16 +316,30 @@ pub(crate) fn send() {
 }
 
 /// Pushes the slots whose wait is over, on the slot-upkeep worker. The worker
-/// is no thread of the title's, which lets go of a heap only after its own
-/// last use of it, so it keeps the heaps alive while a slot's holds end; not
-/// over the push, a call into the title.
+/// clones `Arc<HostHeap>` under a brief `SHADER_HEAPS` read and releases both
+/// `SHADER_HEAPS` and the slot's stripe before any host D3D12 null-view write;
+/// no lock is held over the title `push` call either.
 pub(crate) fn send_landed() {
     let push = PUSH.load(Relaxed);
     if push == 0 || !any_waiting() {
         return;
     }
     let taken = with_queue(|q, frame, started, finished| q.take_ready(frame, started, finished));
-    finish_send(push, taken, |slot| crate::descriptor::with_heaps_alive(|| end_holds(slot)));
+    finish_send(push, taken, end_holds_on_worker);
+}
+
+/// Worker-side equivalent of [`end_holds`]: keeps the host heap alive via an
+/// `Arc` instead of holding `SHADER_HEAPS` across descriptor updates, and nulls
+/// the returning slot with no stripe lock held across D3D12.
+fn end_holds_on_worker(slot: u64) {
+    let freed = crate::texevents::take_freed_hold(slot);
+    if let Some((host, index)) = crate::descriptor::host_slot_alive(slot) {
+        host.buffer_slot_returning(index);
+        if freed.is_some() || host.keeps(index) {
+            host.clear_returning_ahead(index, slot);
+        }
+    }
+    drop(freed);
 }
 
 /// Slots the submitting thread pushed although the slot-upkeep worker runs
