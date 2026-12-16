@@ -50,6 +50,7 @@ A **switch word**: `1`, `on`, `true` and `yes` turn a switch on; `0`, `off`, `fa
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
+| `LARP_BARRIER_MERGE` | `0`, `off`, `false`, `no` / `1`, `on`, `true`, `yes` | `1` | Global barriers of one call that wait for the same stages are sent as one, and coverage counts D3D12's aggregate stages (`DRAW`, `ALL_SHADING`). `0`: the old pass, which only drops covered barriers. A test switch for the pre-release that measures it. |
 | `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
 | `LARP_SDL_PATH` | Folder containing `SDL3.dll` | Folder containing `larp.exe` | Sets where the optional SDL controller backend looks for its DLL. See the [controller guide](controls-and-input.md) for SDL and native DualSense support. |
 | `LARP_CONTROLS_INI` | `<path>` | unset (searched) | Explicit path tried first (surrounding spaces and quotes are dropped). The first readable file wins, including an empty one. If the explicit path is unset or unreadable, LarpCity searches the Larp root, `data\7952987A\` under that root, the folder containing `larp.exe`, the working directory, and the folder containing the title's active `settings.ini`. The last location follows `LARP_DATA_DIR`; duplicate folders are tried once. |

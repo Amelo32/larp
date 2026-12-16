@@ -96,7 +96,12 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_DRAW: u32 = 0x2;
+const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
@@ -619,12 +624,35 @@ impl Global {
     /// that `other` enforces when both appear in the same `Barrier` call (after
     /// [`Read::host_access`] has normalized access pairs).
     fn subsumes(self, other: Global) -> bool {
-        let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
-        let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
         sync_covers(self.sync[0], other.sync[0])
             && sync_covers(self.sync[1], other.sync[1])
             && access_covers(self.access[0], other.access[0])
             && access_covers(self.access[1], other.access[1])
+    }
+
+    /// `self` and `other` as one barrier, where both wait for the same stages:
+    /// the union of their accesses on each side, if that is still a global
+    /// barrier D3D12 takes ([`Global::global_takes`]). `None` where they wait
+    /// for different stages or either side is `NO_ACCESS`, which flushes and
+    /// invalidates nothing and so has no union with a real access.
+    fn merged_with(self, other: Global) -> Option<Global> {
+        if self.sync != other.sync {
+            return None;
+        }
+        let union = |a: u32, b: u32| {
+            if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
+                None
+            } else if a == ACCESS_COMMON || b == ACCESS_COMMON {
+                Some(ACCESS_COMMON)
+            } else {
+                Some(a | b)
+            }
+        };
+        let merged = Global {
+            sync: self.sync,
+            access: [union(self.access[0], other.access[0])?, union(self.access[1], other.access[1])?],
+        };
+        merged.global_takes().then_some(merged)
     }
 
     #[cfg(feature = "diagnostics")]
@@ -637,6 +665,66 @@ impl Global {
             access_name(self.access[1])
         )
     }
+}
+
+/// Merges, in place and in order, the barriers of `kept` that wait for the
+/// same stages ([`Global::merged_with`]); a barrier that merges with none
+/// stays as it is.
+fn merge_same_sync(kept: &mut Vec<Global>) {
+    let mut write = 0usize;
+    for read in 0..kept.len() {
+        let g = kept[read];
+        if let Some((at, merged)) = (0..write).find_map(|i| kept[i].merged_with(g).map(|m| (i, m))) {
+            kept[at] = merged;
+        } else {
+            kept[write] = g;
+            write += 1;
+        }
+    }
+    kept.truncate(write);
+}
+
+/// The stages sync scope `s` waits for, with D3D12's aggregate scopes
+/// expanded to the scopes they supersede (Enhanced Barriers, "Aggregate
+/// Synchronization Scopes"): `DRAW` supersedes `INDEX_INPUT`,
+/// `VERTEX_SHADING`, `PIXEL_SHADING`, `DEPTH_STENCIL` and `RENDER_TARGET`;
+/// `ALL_SHADING` supersedes `VERTEX_SHADING`, `PIXEL_SHADING` and
+/// `COMPUTE_SHADING`. Constituents alone never claim the aggregate bit.
+fn expand_sync(s: u32) -> u32 {
+    let mut bits = s;
+    if s & SYNC_DRAW != 0 {
+        bits |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        bits |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
+    }
+    bits
+}
+
+/// Whether sync scope `a` waits for every stage `b` does ([`expand_sync`]);
+/// `ALL` waits for all.
+fn sync_covers(a: u32, b: u32) -> bool {
+    a & SYNC_ALL != 0 || expand_sync(b) & !expand_sync(a) == 0
+}
+
+/// Whether access `a` makes visible all that access `b` does, on one side of
+/// a barrier. `COMMON` stands for every access (as `AccessBefore`, every
+/// write; as `AccessAfter`, any layout-compatible read) but not for
+/// `NO_ACCESS`, which only `NO_ACCESS` covers; only `COMMON` covers
+/// `COMMON`, whose zero would pass every subset test.
+fn access_covers(a: u32, b: u32) -> bool {
+    a == b
+        || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
+        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && b != ACCESS_COMMON && b & !a == 0)
+}
+
+/// `LARP_BARRIER_MERGE` (default on; `0` for the old pass): global barriers of
+/// one call that wait for the same stages are sent as one ([`Global::merged_with`])
+/// before covered ones are dropped. On by default in the pre-release that
+/// measures it against the old pass; the switch goes when that settles.
+fn barrier_merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_BARRIER_MERGE").unwrap_or(true))
 }
 
 #[cfg(feature = "diagnostics")]
@@ -940,6 +1028,9 @@ impl Read {
             self.kept.clear();
             self.kept.push(FULL);
             return;
+        }
+        if barrier_merge() {
+            merge_same_sync(&mut self.kept);
         }
         let mut write = 0usize;
         for read in 0..self.kept.len() {
@@ -1458,7 +1549,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
-const SYNC_RENDER_TARGET: u32 = 0x40;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
 
 /// What becomes of a texture in the alias pool's heap
@@ -3655,5 +3745,51 @@ mod tests {
         assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
         assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
         assert!(Wait::after_compute("577248728544d74b").is_none());
+    }
+
+    /// D3D12's aggregate scopes cover the scopes they supersede, never the
+    /// other way round (Enhanced Barriers, "Aggregate Synchronization Scopes").
+    #[test]
+    fn aggregate_sync_scopes_cover_their_constituents_only() {
+        assert!(sync_covers(SYNC_DRAW, SYNC_PIXEL_SHADING));
+        assert!(sync_covers(SYNC_DRAW, SYNC_INDEX_INPUT | SYNC_RENDER_TARGET));
+        assert!(sync_covers(SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING | SYNC_VERTEX_SHADING));
+        assert!(!sync_covers(SYNC_ALL_SHADING, SYNC_DEPTH_STENCIL));
+        assert!(!sync_covers(SYNC_PIXEL_SHADING | SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING));
+        assert!(!sync_covers(SYNC_COMPUTE_SHADING, SYNC_DRAW));
+        assert!(sync_covers(SYNC_ALL, SYNC_COPY | SYNC_DRAW));
+    }
+
+    /// `COMMON` stands for every access but `NO_ACCESS`; only `COMMON` covers
+    /// `COMMON`; a specific access covers its subsets.
+    #[test]
+    fn access_coverage_keeps_no_access_and_common_apart() {
+        assert!(access_covers(ACCESS_COMMON, ACCESS_SHADER_RESOURCE));
+        assert!(!access_covers(ACCESS_COMMON, ACCESS_NO_ACCESS));
+        assert!(access_covers(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS));
+        assert!(!access_covers(ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE));
+        assert!(!access_covers(ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_COMMON));
+        assert!(access_covers(ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS));
+    }
+
+    /// Barriers merge only where they wait for the same stages and neither
+    /// side is `NO_ACCESS`; a merge of an entry with itself is that entry.
+    #[test]
+    fn same_sync_barriers_merge_and_others_stay() {
+        let uav = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        };
+        assert_eq!(uav.merged_with(uav), Some(uav));
+        let other_stages = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], ..uav };
+        assert_eq!(uav.merged_with(other_stages), None);
+        let nothing = Global { access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS], ..uav };
+        assert_eq!(uav.merged_with(nothing), None);
+        let common = Global { access: [ACCESS_COMMON, ACCESS_COMMON], ..uav };
+        assert_eq!(uav.merged_with(common), Some(common));
+
+        let mut kept = vec![uav, other_stages, uav, common];
+        merge_same_sync(&mut kept);
+        assert_eq!(kept, vec![common, other_stages]);
     }
 }
