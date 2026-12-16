@@ -4496,18 +4496,27 @@ pub fn on_preload_exit(hook: fn()) {
 pub fn preload_done(made: u64) -> ! {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
+    let limit = Duration::from_secs(flush_limit_s(
+        std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref(),
+    ));
     let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
+    loop {
+        let queued = super::blobs::queued_writes();
+        if let Some(code) = preload_exit_code(queued, began.elapsed(), limit) {
+            tracing::info!(
+                made,
+                blobs_not_written = queued,
+                exit_code = code,
+                "pipelines: preload done, leaving"
+            );
+            // This exit skips the runner's cleanup after run() returns.
+            if let Some(hook) = PRELOAD_EXIT.get() {
+                hook();
+            }
+            std::process::exit(code);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
-    // This exit skips the runner's cleanup after run() returns.
-    if let Some(hook) = PRELOAD_EXIT.get() {
-        hook();
-    }
-    std::process::exit(0);
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;
@@ -4526,11 +4535,14 @@ fn flush_limit_s(value: Option<&str>) -> u64 {
     value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
 }
 
-/// Whether a preload run leaves: the blob writer has none queued (and had
-/// a moment to be handed the last), or `limit` has passed. With a fixed
+/// The preload exit code once the writer has drained or the deadline has
+/// passed. Allow a moment for the last jobs to reach the writer. With a fixed
 /// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
-fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
-    waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+fn preload_exit_code(queued: u64, waited: Duration, limit: Duration) -> Option<i32> {
+    if waited >= limit {
+        return Some(i32::from(queued != 0));
+    }
+    (queued == 0 && waited >= Duration::from_secs(1)).then_some(0)
 }
 
 /// For tests of [`since_report`] through the frame meter (`crate::host`'s
@@ -4594,9 +4606,53 @@ pub(crate) mod testing {
     /// `LARP_PIPELINE_WAIT_MS`) for a pipeline nothing makes: it ends when
     /// the budget is spent.
     pub(crate) fn budgeted_wait_for_one_never_made(budget: Duration) {
-        wait_budgeted(&Pending::new(Vec::new(), None), u64::MAX - 1, budget);
+        let frames = budget_frames();
+        wait_budgeted(&Pending::new(Vec::new(), None), frames.nth(0), budget);
+    }
+
+    /// The frames a test passes to [`wait_budgeted`], held for as long as it
+    /// calls it ([`budget_frames`]).
+    pub(crate) struct BudgetFrames {
+        first: u64,
+        _held: std::sync::MutexGuard<'static, u64>,
+    }
+
+    impl BudgetFrames {
+        /// How many frames each holder is given.
+        const EACH: u64 = 16;
+
+        /// The holder's frame `n`: a higher `n` is a newer frame.
+        pub(crate) fn nth(&self, n: u64) -> u64 {
+            assert!(n < Self::EACH, "frame {n} of the {} a test is given", Self::EACH);
+            self.first + n
+        }
+    }
+
+    /// Frames for one test's calls of [`wait_budgeted`], newer than any given
+    /// out before, and the lock on that wait until the result is dropped.
+    ///
+    /// `wait_budgeted` keeps one budget for the whole process, the newest
+    /// frame's: a frame older than one it has seen gets nothing and does not
+    /// wait ([`run_with_frame_budget`]). With a fixed frame number in each
+    /// test, the one that ran after a test with higher numbers found no
+    /// budget and failed its check that the pipeline was waited for (three CI
+    /// runs). The lock keeps another test's waits from falling between this
+    /// one's, which would take the same budget away.
+    pub(crate) fn budget_frames() -> BudgetFrames {
+        // Far above the frames a device test's draws are in
+        // (`crate::frame::current`), and below `NO_DROPPED_FRAME`.
+        static NEXT: Mutex<u64> = Mutex::new(1 << 62);
+        // A test that failed holding it leaves the count as it should be.
+        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        let first = *next;
+        assert!(first < NO_DROPPED_FRAME - BudgetFrames::EACH, "out of frames below NO_DROPPED_FRAME");
+        *next = first + BudgetFrames::EACH;
+        BudgetFrames { first, _held: next }
     }
 }
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod window_visibility_test;
 
 #[cfg(test)]
 mod tests {
@@ -5697,15 +5753,16 @@ mod tests {
     }
 
     #[test]
-    fn a_preload_run_leaves_when_the_writer_has_none_queued_or_at_its_limit() {
+    fn preload_succeeds_when_the_queue_drains_and_fails_if_it_times_out_with_writes_pending() {
         let s = Duration::from_secs;
-        assert!(!flushed(5, s(0), s(120)));
-        assert!(!flushed(5, s(119), s(120)));
-        assert!(flushed(5, s(120), s(120)));
+        assert_eq!(preload_exit_code(5, s(0), s(120)), None);
+        assert_eq!(preload_exit_code(5, s(119), s(120)), None);
+        assert_eq!(preload_exit_code(5, s(120), s(120)), Some(1));
         // Not in its first second: the last blobs may not be queued yet.
-        assert!(!flushed(0, Duration::from_millis(500), s(120)));
-        assert!(flushed(0, s(1), s(120)));
-        assert!(flushed(0, s(0), s(0)));
+        assert_eq!(preload_exit_code(0, Duration::from_millis(500), s(120)), None);
+        assert_eq!(preload_exit_code(0, s(1), s(120)), Some(0));
+        assert_eq!(preload_exit_code(0, s(0), s(0)), Some(0));
+        assert_eq!(preload_exit_code(5, s(0), s(0)), Some(1));
     }
 
     #[test]
@@ -5718,8 +5775,10 @@ mod tests {
 
     #[test]
     fn a_wait_out_of_frame_budget_does_not_mark_the_pipeline_waited_for() {
-        // Frames no other test uses: `wait_budgeted`'s budget is per frame.
-        let frame = u64::MAX - 7;
+        // Frames no other test uses, newer than any used before:
+        // `wait_budgeted`'s budget is per frame, and the newest frame's.
+        let frames = super::testing::budget_frames();
+        let frame = frames.nth(0);
         let p = Pending::new(Vec::new(), None);
         // The frame's budget is used up: it returns without waiting, so a
         // worker's creation of `p` is not counted in play.
@@ -5727,13 +5786,14 @@ mod tests {
         assert!(!p.waited.load(Ordering::Relaxed));
         // A newer frame begins a budget of its own, so it waits (here until
         // the budget runs out, as nothing makes `p`): marked.
-        wait_budgeted(&p, frame + 1, Duration::from_millis(2));
+        wait_budgeted(&p, frames.nth(1), Duration::from_millis(2));
         assert!(p.waited.load(Ordering::Relaxed));
     }
 
     #[test]
     fn a_same_frame_repeat_after_a_budget_miss_does_not_mark_the_pipeline_waited_for() {
-        let frame = u64::MAX - 20;
+        let frames = super::testing::budget_frames();
+        let frame = frames.nth(0);
         let p = Pending::new(Vec::new(), None);
         let ask = |p: &Pending, frame| {
             run_budgeted_wait(

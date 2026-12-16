@@ -291,19 +291,47 @@ fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> ((u
 /// the *previous* lists before adding any of its own accesses. Texture uses
 /// need not specify a subresource, so the cut is conservative per host copy.
 /// The new scope remembers every access, including a read with no barrier.
+///
+/// `named` names each host copy once (a list's uses are keyed by it, the
+/// copy back's sources are listed once each): an entry found in the scope is
+/// then a previous list's, so one pass can look and add together. One named
+/// twice could only end a scope early, never miss an end.
 pub(crate) fn scope_cut(
     scope: &mut std::collections::HashMap<usize, bool, impl std::hash::BuildHasher>,
     named: impl IntoIterator<Item = (usize, bool, bool), IntoIter: Clone>,
 ) -> bool {
+    use std::collections::hash_map::Entry;
     let named = named.into_iter();
-    let cut = named.clone().any(|(t, before_none, _)| scope.get(&t).is_some_and(|after_none| *after_none || before_none));
-    if cut {
-        scope.clear();
+    debug_assert!(
+        {
+            let mut seen = std::collections::HashSet::new();
+            named.clone().all(|(t, ..)| seen.insert(t))
+        },
+        "a list names a host copy twice"
+    );
+    for (t, before_none, after_none) in named.clone() {
+        let ends = match scope.entry(t) {
+            Entry::Occupied(mut previous) => {
+                let ends = *previous.get() || before_none;
+                *previous.get_mut() |= after_none;
+                ends
+            }
+            Entry::Vacant(new) => {
+                new.insert(after_none);
+                false
+            }
+        };
+        if ends {
+            // The new scope holds this list's accesses alone: what this
+            // pass added so far goes with the old one.
+            scope.clear();
+            for (t, _, after_none) in named {
+                *scope.entry(t).or_insert(false) |= after_none;
+            }
+            return true;
+        }
     }
-    for (t, _, after_none) in named {
-        *scope.entry(t).or_insert(false) |= after_none;
-    }
-    cut
+    false
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -1086,6 +1114,8 @@ pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
+    /// The window visibility list and draw arguments must be visible to later work on this queue.
+    WindowVisibility,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1104,6 +1134,12 @@ pub(crate) enum Wait {
 }
 
 impl Wait {
+    /// After `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`): orders
+    /// its compute UAV writes before later work on this queue (refs #3622).
+    pub(crate) fn after_compute(hash: &str) -> Option<Self> {
+        (hash == "a1f6cdf8874960a9").then_some(Self::WindowVisibility)
+    }
+
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
     /// - After the clamp: its compute writes before; the fetch after.
@@ -1131,6 +1167,10 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
+            Wait::WindowVisibility => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1151,6 +1191,7 @@ impl Wait {
     fn name(self) -> &'static str {
         match self {
             Wait::ClampAfter => "after a clamp",
+            Wait::WindowVisibility => "after the window visibility dispatch",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1164,6 +1205,7 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
+            Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -2533,13 +2575,19 @@ pub(crate) mod stats {
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const SITE_STRUCTURE_COPY_BEFORE: usize = 34;
     pub(crate) const SITE_STRUCTURE_COPY_AFTER: usize = 35;
-    const COUNTERS: usize = 36;
+    pub(crate) const SITE_WINDOW_VISIBILITY: usize = 36;
+    const COUNTERS: usize = 37;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
     pub(crate) static PAIRS: Mutex<Option<HashMap<Global, u64>>> = Mutex::new(None);
     /// Buffer entries by the object they name.
     pub(crate) static OBJECTS: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn count(c: usize) -> u64 {
+        COUNT[c].load(Relaxed)
+    }
 
     pub(crate) fn add(c: usize, n: u64) {
         COUNT[c].fetch_add(n, Relaxed);
@@ -2701,7 +2749,8 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
-             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp; {:.1} of these between \
+             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp, {:.1} after window \
+             visibility; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2713,6 +2762,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_VISIBILITY],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -3112,6 +3162,61 @@ mod tests {
         // But a use after a SyncAfter NONE does.
         assert!(!scope_cut(&mut scope, [(2, false, true)]));
         assert!(scope_cut(&mut scope, [(2, false, false)]));
+    }
+
+    /// The rule of [`scope_cut`] in two passes: the whole list against the
+    /// previous lists, then its own accesses added.
+    fn scope_cut_in_two_passes(scope: &mut std::collections::HashMap<usize, bool>, named: &[(usize, bool, bool)]) -> bool {
+        let cut = named.iter().any(|(t, before_none, _)| scope.get(t).is_some_and(|after_none| *after_none || *before_none));
+        if cut {
+            scope.clear();
+        }
+        for &(t, _, after_none) in named {
+            *scope.entry(t).or_insert(false) |= after_none;
+        }
+        cut
+    }
+
+    #[test]
+    fn scope_cut_matches_the_two_pass_rule_over_random_lists() {
+        // xorshift64: the same lists on every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % below
+        };
+        let (mut cuts, mut kept) = (0, 0);
+        for _ in 0..200 {
+            let mut one = std::collections::HashMap::new();
+            let mut two = std::collections::HashMap::new();
+            for _ in 0..40 {
+                // Up to 12 of 48 textures, each once, in a random order.
+                let mut textures: Vec<usize> = (0..48).collect();
+                let named: Vec<(usize, bool, bool)> = (0..next(13))
+                    .map(|_| {
+                        let t = textures.swap_remove(next(textures.len() as u64) as usize);
+                        (t, next(12) == 0, next(12) == 0)
+                    })
+                    .collect();
+                let cut = scope_cut(&mut one, named.iter().copied());
+                assert_eq!(cut, scope_cut_in_two_passes(&mut two, &named), "{named:?}");
+                assert_eq!(one, two, "{named:?}");
+                if cut { cuts += 1 } else { kept += 1 }
+            }
+        }
+        assert!(cuts > 100 && kept > 100, "both outcomes must be tried: {cuts} cuts, {kept} without");
+    }
+
+    #[test]
+    fn a_cut_found_at_the_last_texture_keeps_only_this_lists_accesses() {
+        let mut scope = std::collections::HashMap::new();
+        assert!(!scope_cut(&mut scope, [(1, false, false), (2, false, true)]));
+        // 1 and 3 are added before 2 shows the cut; 1's entry of the old
+        // scope must not leak its state, nor 2's its SyncAfter NONE.
+        assert!(scope_cut(&mut scope, [(1, false, true), (3, false, false), (2, false, false)]));
+        assert_eq!(scope, std::collections::HashMap::from([(1, true), (3, false), (2, false)]));
     }
 
     fn tex(resource: usize, sub: u32, from: u32, to: u32, flags: u32) -> Texture {
@@ -3516,5 +3621,14 @@ mod tests {
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE2D, true), Some(RtvKind::Texture2DArray));
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE3D, true), Some(RtvKind::Texture3D));
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_BUFFER, false), None);
+    }
+
+    #[test]
+    fn window_visibility_orders_its_writes_for_later_consumers() {
+        let order = Wait::after_compute("a1f6cdf8874960a9").unwrap().global();
+        assert!(order.global_takes() && order.orders_indirect());
+        assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(Wait::after_compute("577248728544d74b").is_none());
     }
 }

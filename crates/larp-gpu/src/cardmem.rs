@@ -163,7 +163,7 @@ impl Snapshot {
     }
 
     fn under_pressure(self) -> bool {
-        self.local.used > self.local.target() || self.spill_pressure()
+        self.local.over_target() || self.spill_pressure()
     }
 
     // Refusing a copy can send it to the already tight shared segment.
@@ -177,6 +177,11 @@ impl Snapshot {
 const NON_LOCAL_MARGIN_DIVISOR: u64 = 20;
 
 impl Figures {
+    // A zero budget gives no pressure signal. Placement still honors the limit.
+    fn over_target(self) -> bool {
+        self.budget != 0 && self.used > self.target()
+    }
+
     /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
@@ -301,7 +306,7 @@ fn look_state() -> Look {
     l.placed_look = reset_placed_word(&PLACED_SINCE);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|s| s.local.used > s.local.target()) {
+    if l.figures.is_some_and(|s| s.local.over_target()) {
         add(LOOKS_OVER, 1);
     }
     let reading = *l;
@@ -1218,6 +1223,16 @@ mod tests {
              of 19 streamed textures placed 10 on 4 KiB, 11 MB less than at 64 KiB; staging placed: 3 card-mapped, \
              1 upload fallback, 2 upload over-budget; non-local memory: 9216 MB in use of 10240 MB"
         );
+    }
+
+    #[test]
+    fn zero_local_budget_does_not_thin_textures_without_refusals() {
+        let s = Snapshot::from_video_memory([0, 4 * GB, GB, GB], 0, Some(false));
+        let sample = Sample { card_over: s.under_pressure(), ..CALM };
+        let mut p = Pressure::default();
+        assert!(run(&mut p, sample, RAISE_FRAMES * 2).is_empty());
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert!(local_sample(4 * GB, 4 * GB).under_pressure());
     }
 
     #[test]
