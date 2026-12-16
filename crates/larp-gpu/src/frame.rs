@@ -250,6 +250,8 @@ pub(crate) extern "system" fn wait(
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
         crate::stall::start();
+        // The frame begins here for Reflex's count of frames. Its submission
+        // is marked at its first work (`crate::reflex::submit_started`).
         crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.

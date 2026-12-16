@@ -620,8 +620,9 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let bundled = !expected.is_empty();
     for path in paths {
-        match load(&path) {
+        match load(&path, bundled) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
@@ -682,7 +683,9 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants_with(dir, &mut files, &mut refused, cfg!(feature = "diagnostics"), |path, base, label, refused| {
+        load_variant(path, base, label, refused, bundled)
+    });
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -700,11 +703,11 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
     Ok(files)
 }
 
-fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64, bundled: bool) -> Option<File> {
     if !path.is_file() {
         return None;
     }
-    match load(path) {
+    match load(path, bundled) {
         Ok((_, mut variant)) => {
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
@@ -734,12 +737,6 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
-    attach_variants_with(dir, files, refused, cfg!(feature = "diagnostics"), load_variant);
-}
-
-/// [`attach_variants`] for a build known to be a diagnostics build or not,
-/// reading each variant file through `load_variant`.
 fn attach_variants_with(
     dir: &Path,
     files: &mut HashMap<(String, &'static str), File>,
@@ -1003,9 +1000,23 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// Returns whether a custom file needed an in-memory digest repair.
+fn check_digest(bytes: &mut [u8], bundled: bool) -> Result<bool, String> {
+    let digest = larp_shader::emit::container_digest(bytes);
+    let stored = bytes.get_mut(4..20).ok_or("missing DXIL digest")?;
+    if stored == digest {
+        return Ok(false);
+    }
+    if bundled {
+        return Err("invalid DXIL digest, restore shader-replace from the matching release".to_owned());
+    }
+    stored.copy_from_slice(&digest);
+    Ok(true)
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -1027,11 +1038,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     }
     let bindings = bindings(&c)?;
     let native_16bit = uses_native_16bit(&c);
-    let digest = larp_shader::emit::container_digest(&bytes);
-    let digest_set = bytes[4..20] != digest;
-    if digest_set {
-        bytes[4..20].copy_from_slice(&digest);
-    }
+    let digest_set = check_digest(&mut bytes, bundled)?;
     let file = File {
         path: path.to_owned(),
         bytes,
@@ -1080,6 +1087,10 @@ fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
 /// version 1 (24-byte records) then the resource kind and flags).
 fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
+    psv_bindings(psv)
+}
+
+fn psv_bindings(psv: &[u8]) -> Result<Vec<Binding>, String> {
     let word = |at: usize| {
         psv.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -1093,6 +1104,10 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let stride = word(8 + info)? as usize;
     if stride < 16 {
         return Err(format!("PSV0 resource records of {stride} bytes"));
+    }
+    // The last record must include even the fields the host does not read.
+    if count > psv.len().saturating_sub(12 + info) / stride {
+        return Err("PSV0 resource table extends past the part".to_owned());
     }
     (0..count)
         .map(|i| {
@@ -1664,6 +1679,30 @@ mod tests {
     }
 
     const NAME: &str = "191ecaed66eea3b1.compute.dxil";
+
+    #[test]
+    fn corrupt_bundled_shader_is_rejected_without_rewriting_its_digest() {
+        let mut bytes = [0u8; 32];
+        let digest = larp_shader::emit::container_digest(&bytes);
+        bytes[4..20].copy_from_slice(&digest);
+        assert_eq!(super::check_digest(&mut bytes, true), Ok(false));
+        bytes[31] ^= 1;
+        assert!(super::check_digest(&mut bytes, true).is_err());
+        assert_eq!(&bytes[4..20], &digest);
+        assert_eq!(super::check_digest(&mut bytes, false), Ok(true));
+        assert_eq!(super::check_digest(&mut bytes, true), Ok(false));
+    }
+
+    #[test]
+    fn psv_requires_the_entire_declared_record_including_flags() {
+        let mut bytes = [0u8; 36];
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(super::psv_bindings(&bytes).unwrap().len(), 1);
+        assert!(super::psv_bindings(&bytes[..35]).is_err());
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(super::psv_bindings(&bytes).is_err());
+    }
 
     /// Attaches the variants of one replacement whose folder holds the files
     /// `present` (paths relative to the folder). Returns the file with its

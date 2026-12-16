@@ -2408,13 +2408,14 @@ struct Presenting {
     step: Duration,
     failures: u32,
     /// The first generated picture of the title's last frame, until the card
-    /// has made it: our fence's value behind it, and the title's present.
+    /// has made it: our fence's value behind it, the title's present, and
+    /// when it was sent ([`Anchor`]).
     /// The pictures that wait are shown at their steps from when it is made
     /// ([`pacer`]), not from the present: it is shown the moment it is made,
     /// a generation's time after the present, and the title's own picture,
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
-    anchor: Option<(u64, Instant)>,
+    anchor: Option<Anchor>,
     /// Closed-loop GPU-work-midpoint pacer for 2x FG (`LARP_FG_MIDFRAME`).
     mid: Midframe,
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
@@ -2429,7 +2430,8 @@ static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
 /// ([`midframe_decide`] of `LARP_FG_MIDFRAME` and the driver's graphics
-/// queue count, [`Host::graphics_queues`]). Decided once, and said once.
+/// queue count). Decided once, and said once with the count where it can be
+/// read ([`Host::graphics_queues`]: under vkd3d-proton).
 fn midframe_on(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2469,28 +2471,68 @@ fn midframe_decide(asked: Option<bool>, queue_count: Option<u32>) -> bool {
 /// Midframe pacing's default: on wherever the driver's graphics queue count
 /// (its queue family's `queueCount`) is known, which is under vkd3d-proton
 /// ([`Host::graphics_queues`]), whatever the count; off where it is not (a
-/// native D3D12 driver, not measured).
+/// native D3D12 driver: measured on one card only, below, so there
+/// `LARP_FG_MIDFRAME=1` turns it on until a second card is measured).
 ///
 /// The count does not decide whether the pictures need it: the title's
 /// graphics work and the lists that put our pictures into the window both
-/// run on host queue [`crate::queues::GRAPHICS`], one D3D12 queue and so
-/// one Vulkan queue, with 1 graphics queue in the family or 16. A picture
-/// timed from the CPU lands on the card behind whatever of the title's
-/// next frame was sent before it. On an RTX 4090 under Proton with 16
-/// queues (`LARP_CARD_TIMES` steps on the card's clock, `ShownMeter`),
-/// without it the title's picture reached the window a median 7-10 ms
-/// before the next generated one and 21-23 ms after the one before it,
-/// with a quarter of the steps under a quarter of the average; with it,
-/// 15-16 ms each way and none.
+/// run on host queue [`crate::queues::GRAPHICS`], one D3D12 queue (and under
+/// vkd3d-proton one Vulkan queue, with 1 graphics queue in the family or
+/// 16). A picture timed from the CPU lands on the card behind whatever of
+/// the title's next frame was sent before it. Steps on the card's clock
+/// (`LARP_CARD_TIMES`, `ShownMeter`), without it and with it:
+///
+/// - RTX 4090 under Proton, 16 queues: the title's picture reached the
+///   window a median 7-10 ms before the next generated one and 21-23 ms
+///   after the one before it, a quarter of the steps under a quarter of the
+///   average; with it, 15-16 ms each way and none.
+/// - RTX 3070 Ti on Windows 11 (native driver, `LARP_FG_MIDFRAME=1`), FSR
+///   2x from about 20 fps with the card at 97-100%: 2 ms into the generated
+///   picture and 40-44 ms into the title's, 39-40% of the steps under a
+///   quarter of the average, 95th percentile 44-51 ms; with it, 23 ms each
+///   way, 0-0.3% and 29 ms.
 fn midframe_default(queue_count: Option<u32>) -> bool {
     queue_count.is_some()
 }
 
+/// [`Presenting::anchor`]: the first generated picture the pacer waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Anchor {
+    /// Our fence's value behind the picture.
+    value: u64,
+    /// The title's present: the times of the pictures that wait count from
+    /// here.
+    since: Instant,
+    /// When the picture went onto the card's queue, a preparation (the
+    /// generation's own work on this thread) after `since`. How deep the
+    /// queue is, which is how long the card took to make it, counts from
+    /// here: counted from the present, a slow preparation in front of an
+    /// idle card reads as a deep queue.
+    sent: Instant,
+}
+
+/// How long the card took to make the anchor's picture, of the `took` since
+/// the title's present: what is left after the time it was prepared in.
+fn queue_time(took: Duration, anchor: &Anchor) -> Duration {
+    took.saturating_sub(anchor.sent.saturating_duration_since(anchor.since))
+}
+
+/// A sample the card has not completed in this long is not one (a stalled
+/// queue, a fence that will not get there): [`Midframe::drain_completed_at`]
+/// lets it go, and the pacer stops looking every 500 us for it.
+const OBSERVE_STALE: Duration = Duration::from_secs(1);
+
 struct Midframe {
     prev_lists: f64,
     split_frac: f64,
-    /// Pending GPU fence observations: `(fence_value, is_generated, was_injected)`.
-    observe: VecDeque<(u64, bool, bool)>,
+    /// True while recent 2x frames completed in `< step / 2` (shallow GPU queue:
+    /// FPS-capped, CPU-bound, or menu). Suppresses arming `MIDFRAME_TARGET` at
+    /// `present()` so `graphics_submitted()` cannot hijack `Kept` early before
+    /// `pacer()`'s anchor wait finishes.
+    shallow_queue: bool,
+    /// Pending GPU fence observations: `(fence_value, sent_at, is_generated, was_injected)`,
+    /// `sent_at` being when the picture went onto the queue (not the title's present).
+    observe: VecDeque<(u64, Instant, bool, bool)>,
     last_gpu_gen: Option<Instant>,
     last_gpu_kept: Option<Instant>,
     last_dt_gen_to_kept: Option<(f64, bool)>,
@@ -2501,6 +2543,7 @@ impl Midframe {
         Self {
             prev_lists: 0.0,
             split_frac: 0.50,
+            shallow_queue: false,
             observe: VecDeque::new(),
             last_gpu_gen: None,
             last_gpu_kept: None,
@@ -2525,11 +2568,21 @@ impl Midframe {
         }
     }
 
-    fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
+    /// Returns `target` only when the GPU queue is not shallow, keeping
+    /// `MIDFRAME_TARGET` disarmed while FPS-capped / CPU-bound.
+    fn target_for_present(&self, target: usize) -> usize {
+        if self.shallow_queue { 0 } else { target }
+    }
+
+    fn note_queue_depth(&mut self, took: Duration, step: Duration) {
+        self.shallow_queue = took < step / 2;
+    }
+
+    fn push_observe(&mut self, fence: u64, sent_at: Instant, is_gen: bool, injected: bool) {
         if self.observe.len() >= 12 {
             self.observe.pop_front();
         }
-        self.observe.push_back((fence, is_gen, injected));
+        self.observe.push_back((fence, sent_at, is_gen, injected));
     }
 
     /// Records one completed GPU present timestamp and nudges `split_frac` so
@@ -2562,17 +2615,69 @@ impl Midframe {
         }
     }
 
-    fn drain_completed(&mut self, fence: &ID3D12Fence) {
+    fn drain_completed(&mut self, fence: &ID3D12Fence, step: Duration) {
         // SAFETY: our fence.
         let done = unsafe { fence.GetCompletedValue() };
-        let now = Instant::now();
-        while let Some(&(val, is_gen, injected)) = self.observe.front() {
+        self.drain_completed_at(done, Instant::now(), step);
+    }
+
+    fn drain_completed_at(&mut self, done: u64, now: Instant, step: Duration) {
+        while let Some(&(val, sent_at, is_gen, injected)) = self.observe.front() {
             if done < val {
+                // Not completed. One that has waited [`OBSERVE_STALE`] is let
+                // go unrecorded, and the next looked at; a later completion
+                // cannot pair with it (`record_gpu_completion` takes no gap
+                // over 150 ms).
+                if now.saturating_duration_since(sent_at) >= OBSERVE_STALE {
+                    self.observe.pop_front();
+                    continue;
+                }
                 break;
             }
             self.observe.pop_front();
+            if is_gen {
+                self.note_queue_depth(now.saturating_duration_since(sent_at), step);
+            }
             self.record_gpu_completion(now, is_gen, injected);
         }
+    }
+
+    fn reset_for_mode_switch(&mut self) {
+        self.observe.clear();
+        self.shallow_queue = false;
+        self.last_gpu_gen = None;
+        self.last_gpu_kept = None;
+        self.last_dt_gen_to_kept = None;
+    }
+}
+
+/// What the batch that crosses the midframe target does with the title's
+/// picture that waits ([`crossing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crossing {
+    /// A deep queue: the picture goes onto the queue now.
+    Inject,
+    /// A shallow queue: disarmed, the pacer's timer shows the picture.
+    Shallow,
+    /// Too early to tell: stays armed for the next batch or the pacer.
+    Wait,
+}
+
+/// The pacer judges a frame's queue by how long the card took to make the
+/// generated picture (under half a step: shallow, the card is idle and a
+/// picture put on the queue now would land at once, right behind the
+/// generated one). A batch can cross the target before the pacer has looked;
+/// `judged` is then `Some((made, since the picture was sent))` (sent, not
+/// the title's present: [`Anchor::sent`]), and the same rule is applied here, so that the order of the two threads does not
+/// change the outcome. `None`: the pacer has looked and left the target
+/// armed, or no wait was started (`LARP_FG_PACE_MADE=0`).
+fn crossing(judged: Option<(bool, Duration)>, step: Duration) -> Crossing {
+    match judged {
+        None => Crossing::Inject,
+        // Half a step gone with the picture not made, or only just: deep.
+        Some((_, took)) if took >= step / 2 => Crossing::Inject,
+        Some((true, _)) => Crossing::Shallow,
+        Some((false, _)) => Crossing::Wait,
     }
 }
 
@@ -2600,13 +2705,38 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if target == 0 || total < target {
         return;
     }
+    // The pacer may not have judged this frame's queue yet (`Presenting::anchor`
+    // still set): the batch must not take the title's picture ahead of that.
+    let judged = p.anchor.map(|anchor| {
+        // SAFETY: our fence.
+        let made = unsafe { p.fence.GetCompletedValue() } >= anchor.value;
+        (made, anchor.sent.elapsed())
+    });
+    let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+    let step = p.interval / (each + 1);
+    match crossing(judged, step) {
+        Crossing::Inject => {}
+        Crossing::Shallow => {
+            // The pacer times it from the CPU clock, as it does unarmed.
+            MIDFRAME_TARGET.store(0, Release);
+            if let Some((_, took)) = judged {
+                p.mid.note_queue_depth(took, step);
+            }
+            drop(presenting);
+            wake_pacer();
+            return;
+        }
+        // Still armed: the next batch looks again, and the pacer's own
+        // judgement or its safety time shows the picture if none comes.
+        Crossing::Wait => return,
+    }
     MIDFRAME_TARGET.store(0, Release);
     if let Some((_, shown)) = p.waiting.pop_front() {
         p.let_go_of_anchor();
         let before = p.sent;
         p.show(host, shown, None);
         if p.sent > before {
-            p.mid.push_observe(p.sent, false, true);
+            p.mid.push_observe(p.sent, Instant::now(), false, true);
         }
         drop(presenting);
         wake_pacer();
@@ -2788,12 +2918,13 @@ impl Presenting {
     /// signals our fence behind it. False if there was no list or it did
     /// not run. The card's time in the list goes under `name` up to where
     /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
-    /// Only a complete display list returns the current frame from `record`.
+    /// Only a complete display list returns `Finish` from `record`; manual
+    /// generation preparation returns `Start`, and pacer lists return `None`.
     fn run<'a, 'frame: 'a>(
         &mut self,
         host: &Host,
         name: &'static str,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<&'a mut Presentation<'frame>>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<crate::reflex::FrameWork<'a, 'frame>>,
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
@@ -2891,7 +3022,7 @@ impl Presenting {
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         self.showing = Some(shown);
-        let display = reflex.as_deref_mut();
+        let display = reflex.as_deref_mut().map(crate::reflex::FrameWork::Finish);
         let ran = self.run(host, CARD_SHOWN, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -3046,7 +3177,7 @@ impl Presenting {
                         panel = crate::overlay::record(host, list, &ui_tex, format, size[0], size[1]);
                     }
                     list.ResourceBarrier(&[transition(&ui_tex, ui_state, PROXY_UI_REST)]);
-                    display
+                    display.map(crate::reflex::FrameWork::Finish)
                 });
                 if let Some(panel) = panel {
                     self.presenting.retire(Box::new(panel));
@@ -3761,6 +3892,7 @@ fn switch(
             p.land();
         }
         forget_inputs();
+        MIDFRAME_TARGET.store(0, Release);
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
@@ -3771,6 +3903,9 @@ fn switch(
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
+            // Release: pairs with Acquire load of MIDFRAME_TARGET in graphics_submitted().
+            MIDFRAME_TARGET.store(0, Release);
+            p.mid.reset_for_mode_switch();
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
@@ -4066,7 +4201,7 @@ pub(crate) fn present(
                     fov: inputs.fov, frame_ms, reset, position, up, right, forward, hudless: None,
                 };
                 failure = proxy.prepare(list, &frame, wanted.flags).err();
-                return None;
+                return Some(crate::reflex::FrameWork::Start(reflex));
             }
             list.ResourceBarrier(&[transition(
                 &pictures.kept,
@@ -4193,7 +4328,7 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
-        None
+        Some(crate::reflex::FrameWork::Start(reflex))
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
@@ -4318,12 +4453,15 @@ pub(crate) fn present(
     // even steps of its frame time.
     let before = p.sent;
     p.show(host, Shown::Generated(0), Some(reflex));
+    // On the queue from here; `now`, the title's present, is a generation's
+    // preparation earlier and stays the start of the pictures' times.
+    let sent = Instant::now();
     if midframe_on(host) {
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
-        if p.sent > before {
-            p.mid.push_observe(p.sent, true, false);
-            MIDFRAME_TARGET.store(target, Release);
+        if p.sent > before && each == 1 {
+            p.mid.push_observe(p.sent, sent, true, false);
+            MIDFRAME_TARGET.store(p.mid.target_for_present(target), Release);
         } else {
             MIDFRAME_TARGET.store(0, Release);
         }
@@ -4334,7 +4472,7 @@ pub(crate) fn present(
     // The steps start when the card has made that picture (`pacer`), if
     // one was presented.
     p.let_go_of_anchor();
-    p.anchor = (pace_from_made() && p.sent > before).then_some((p.sent, now));
+    p.anchor = (pace_from_made() && p.sent > before).then_some(Anchor { value: p.sent, since: now, sent });
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -4599,7 +4737,7 @@ fn pacer_wait_ms(remaining: Duration) -> Option<u32> {
 
 /// [`Presenting::let_go_of_anchor`] on its parts: the picture an `anchor`
 /// waits for is counted once, as shown `now`; none without an anchor.
-fn let_go_of(anchor: &mut Option<(u64, Instant)>, meter: &mut ShownMeter, now: Instant) {
+fn let_go_of(anchor: &mut Option<Anchor>, meter: &mut ShownMeter, now: Instant) {
     if anchor.take().is_some() {
         meter.shown(Shown::Generated(0), 0, now);
     }
@@ -4682,6 +4820,36 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 /// cannot improve pacing and only leaves the GPU idle until the stall clears.
 fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
     since + took + step
+}
+
+/// With the midframe target armed, where the pictures that wait go once the
+/// first generated one is made, `took` after the title's present and
+/// `queued` after it was sent ([`queue_time`]). True: a shallow queue, and
+/// the caller disarms the target.
+fn armed_deadlines(
+    waiting: &mut VecDeque<(Instant, Shown)>,
+    since: Instant,
+    took: Duration,
+    queued: Duration,
+    step: Duration,
+) -> bool {
+    if queued < step / 2 {
+        // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
+        for (at, _) in waiting.iter_mut() {
+            *at += took;
+        }
+        true
+    } else {
+        // Deep GPU queue (GPU-bound): keep midframe injection armed so
+        // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
+        // bound the fallback timer to `Gen_completed + step` so a CPU
+        // hitch before the 50% mark never leaves the GPU sitting idle.
+        let safety = midframe_safety_deadline(since, took, step);
+        for (at, _) in waiting.iter_mut() {
+            *at = safety;
+        }
+        false
+    }
 }
 
 /// What frame generation showed ([`Presenting::show`]), for a line every 5 s (release builds
@@ -4903,7 +5071,7 @@ fn a_picture_let_go_of_is_counted_once() {
     let t = Instant::now();
     let mut meter = ShownMeter::new();
     meter.shown(Shown::Kept, 0, t);
-    let mut anchor = Some((1, t));
+    let mut anchor = Some(Anchor { value: 1, since: t, sent: t });
     let_go_of(&mut anchor, &mut meter, t + Duration::from_millis(5));
     assert_eq!((anchor, meter.into_generated.len()), (None, 1));
     // No anchor: nothing to count.
@@ -5023,6 +5191,17 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     assert_eq!(percentile(&mut v, 1.0), 5.0);
 }
 
+/// A deep GPU queue can keep the midframe pacer waiting past the ordinary
+/// cap. Give it at least four title frames and 250 ms to observe completion,
+/// then let the existing safety timer schedule the kept picture.
+fn anchor_wait_limit(interval: Duration, most: Duration, mid_armed: bool) -> Duration {
+    if mid_armed {
+        interval.saturating_mul(4).max(most).max(Duration::from_millis(250))
+    } else {
+        most
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -5035,48 +5214,51 @@ fn pacer() {
         if let Some(p) = presenting.as_mut() {
             p.land();
             if midframe_on(host) {
-                p.mid.drain_completed(&p.fence);
+                let step = p.interval / (generated_each().max(1) + 1);
+                p.mid.drain_completed(&p.fence, step);
             }
         }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Waits via GPU fence
         // completion event (falling back to 500 us wait only if unavailable);
-        // waited for and shifted by at most `anchor_wait_cap`
+        // without an armed midframe target, wait and shift by at most `anchor_wait_cap`
         // (`interval / (each + 1) - margin`), so the title's own picture
         // (`Kept`, queued at `interval * each / (each + 1)`) always stays
         // strictly ahead of its next present across 2x, 3x, and 4x.
         // From 4x up, `anchor_deadlines` keeps `Kept` at its own time
         // and fits the generated pictures before it.
         if let Some(p) = presenting.as_mut()
-            && let Some((value, since)) = p.anchor
+            && let Some(anchor) = p.anchor
         {
+            let Anchor { value, since, .. } = anchor;
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
+            // The queue's depth, from when the picture was sent; `took`,
+            // from the title's present, moves the pictures' times.
+            let queued = queue_time(took, &anchor);
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
             let mid_armed = midframe_on(host) && MIDFRAME_TARGET.load(Acquire) != 0;
-            if made || (!mid_armed && took >= most) {
+            let wait_limit = anchor_wait_limit(p.interval, most, mid_armed);
+            if made || took >= wait_limit {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
+                let step = p.interval / (each + 1);
+                if midframe_on(host) && each == 1 {
+                    p.mid.note_queue_depth(queued, step);
+                }
                 if mid_armed {
-                    let step = p.interval / (each + 1);
-                    if took < step / 2 {
-                        // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
+                    if !made {
+                        tracing::warn!(
+                            fence = value,
+                            waited = ?took,
+                            "frame generation: timed out waiting for the first generated picture",
+                        );
+                    }
+                    if armed_deadlines(&mut p.waiting, since, took, queued, step) {
                         MIDFRAME_TARGET.store(0, Release);
-                        for (at, _) in p.waiting.iter_mut() {
-                            *at += took;
-                        }
-                    } else {
-                        // Deep GPU queue (GPU-bound): keep midframe injection armed so
-                        // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
-                        // bound the fallback timer to `Gen_completed + step` so a CPU
-                        // hitch before the 50% mark never leaves the GPU sitting idle.
-                        let safety = midframe_safety_deadline(since, took, step);
-                        for (at, _) in p.waiting.iter_mut() {
-                            *at = safety;
-                        }
                     }
                 } else {
                     anchor_deadlines(&mut p.waiting, since, took.min(most));
@@ -5167,8 +5349,8 @@ fn pacer() {
                         p.show(host, shown, None);
                         if midframe_on(host) {
                             MIDFRAME_TARGET.store(0, Release);
-                            if p.sent > before {
-                                p.mid.push_observe(p.sent, false, false);
+                            if p.sent > before && generated_each() == 1 && matches!(shown, Shown::Kept) {
+                                p.mid.push_observe(p.sent, Instant::now(), false, false);
                             }
                         }
                     }
@@ -6014,7 +6196,11 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod midframe_tests {
-    use super::{Duration, Instant, Midframe, midframe_decide, midframe_default};
+    use super::{
+        Anchor, Crossing, Duration, Instant, Midframe, OBSERVE_STALE, Shown, VecDeque, anchor_deadlines,
+        anchor_wait_cap, anchor_wait_limit, armed_deadlines, crossing, midframe_decide, midframe_default,
+        queue_time,
+    };
 
     #[test]
     fn midframe_converges_when_kept_too_late_or_too_early() {
@@ -6120,6 +6306,202 @@ mod midframe_tests {
             !midframe_decide(None, None),
             "unset with the count unknown: the default, off"
         );
+    }
+
+    #[test]
+    fn midframe_anchor_wait_limit_bounds_midframe_and_preserves_plain_cap() {
+        let interval = Duration::from_millis(33);
+        let most = anchor_wait_cap(interval, 1);
+        assert_eq!(anchor_wait_limit(interval, most, false), most);
+
+        let limit = anchor_wait_limit(interval, most, true);
+        assert_eq!(limit, Duration::from_millis(250));
+        assert!(limit > most);
+
+        assert_eq!(
+            anchor_wait_limit(Duration::from_millis(100), Duration::from_millis(45), true),
+            Duration::from_millis(400)
+        );
+
+        let large_most = Duration::from_millis(500);
+        assert_eq!(anchor_wait_limit(interval, large_most, true), large_most);
+    }
+
+    // A 32 ms title frame at 2x (16 ms step): the card made the generated
+    // picture 1 ms after it was sent, and the batch that crosses the target
+    // comes at 2 ms, before the pacer has looked. The title's picture must
+    // not follow the generated one by 2 ms.
+    #[test]
+    fn midframe_crossing_before_the_pacer_looks_leaves_a_shallow_queue_alone() {
+        let step = Duration::from_millis(16);
+        let ms = Duration::from_millis;
+        assert_eq!(crossing(Some((true, ms(2))), step), Crossing::Shallow);
+        // Not made yet, 2 ms in: a shallow queue's picture may be made the
+        // next moment, a deep one's not for half a step. Nothing is shown.
+        assert_eq!(crossing(Some((false, ms(2))), step), Crossing::Wait);
+        // Half a step gone: deep, as the pacer has it.
+        assert_eq!(crossing(Some((false, ms(8))), step), Crossing::Inject);
+        assert_eq!(crossing(Some((true, ms(9))), step), Crossing::Inject);
+        // The pacer looked first and left the target armed: deep.
+        assert_eq!(crossing(None, step), Crossing::Inject);
+    }
+
+    // A 32 ms title frame at 2x (16 ms step) whose generated picture took
+    // 6.5 ms to prepare: sent 6.5 ms after the title's present, made by an
+    // idle card 1 ms later. More than half a step has passed since the
+    // present when either thread looks, but the queue is shallow, and the
+    // title's picture must follow the generated one by a step whichever
+    // looks first: not by 2 ms.
+    #[test]
+    fn midframe_preparation_time_is_not_queue_time_whichever_thread_looks_first() {
+        let us = Duration::from_micros;
+        let step = us(16_000);
+        let present = Instant::now();
+        let anchor = Anchor { value: 7, since: present, sent: present + us(6_500) };
+        let made_at = us(7_500);
+        let kept = |waiting: &VecDeque<(Instant, Shown)>| waiting.back().unwrap().0.duration_since(present);
+        let waits = || VecDeque::from([(present + step, Shown::Kept)]);
+
+        // The batch first: it crosses the target 8.5 ms after the present,
+        // 2 ms after the picture was sent. Shallow: it takes nothing.
+        let crossed = present + us(8_500);
+        let since_sent = crossed.duration_since(anchor.sent);
+        assert_eq!(since_sent, us(2_000));
+        assert_eq!(crossing(Some((true, since_sent)), step), Crossing::Shallow);
+        // The control, the time counted from the present as before: deep,
+        // the title's picture 2 ms behind the generated one.
+        assert_eq!(crossing(Some((true, crossed.duration_since(present))), step), Crossing::Inject);
+        // The pacer then looks at 9.5 ms with the target disarmed.
+        let mut waiting = waits();
+        let took = us(9_500);
+        anchor_deadlines(&mut waiting, present, took.min(anchor_wait_cap(step * 2, 1)));
+        assert_eq!(kept(&waiting), us(25_500));
+        assert!(kept(&waiting) >= made_at + step);
+
+        // The pacer first, at 7.5 ms, with the target armed: 1 ms on the
+        // queue, shallow, and its own timer shows the title's picture.
+        let mut waiting = waits();
+        let took = made_at;
+        let queued = queue_time(took, &anchor);
+        assert_eq!(queued, us(1_000));
+        assert!(armed_deadlines(&mut waiting, present, took, queued, step), "shallow: disarmed");
+        assert_eq!(kept(&waiting), us(23_500));
+        assert!(kept(&waiting) >= made_at + step);
+        let mut mid = Midframe::new();
+        mid.note_queue_depth(queued, step);
+        assert_eq!(mid.target_for_present(100), 0, "and the next frame starts disarmed");
+
+        // The observation the pacer drains carries the same time.
+        let mut mid = Midframe::new();
+        mid.push_observe(anchor.value, anchor.sent, true, false);
+        mid.drain_completed_at(anchor.value, present + made_at, step);
+        assert_eq!(mid.target_for_present(100), 0);
+    }
+
+    // The same preparation in front of a busy card: the picture is made
+    // 10 ms after it was sent. Deep in both orders, as before.
+    #[test]
+    fn midframe_a_deep_queue_stays_deep_behind_a_preparation() {
+        let us = Duration::from_micros;
+        let step = us(16_000);
+        let present = Instant::now();
+        let anchor = Anchor { value: 7, since: present, sent: present + us(6_500) };
+
+        // The batch crosses 8 ms after the picture was sent, not made yet.
+        assert_eq!(crossing(Some((false, us(8_000))), step), Crossing::Inject);
+        // Early in that wait it leaves the picture alone.
+        assert_eq!(crossing(Some((false, us(2_000))), step), Crossing::Wait);
+
+        // The pacer sees it made 16.5 ms after the present, 10 ms on the queue.
+        let took = us(16_500);
+        let queued = queue_time(took, &anchor);
+        assert_eq!(queued, us(10_000));
+        let mut waiting = VecDeque::from([(present + step, Shown::Kept)]);
+        assert!(!armed_deadlines(&mut waiting, present, took, queued, step), "deep: stays armed");
+        assert_eq!(waiting.back().unwrap().0.duration_since(present), took + step);
+        let mut mid = Midframe::new();
+        mid.note_queue_depth(queued, step);
+        assert_eq!(mid.target_for_present(100), 100);
+
+        // A picture sent with no preparation: both times are the same.
+        let at_once = Anchor { value: 8, since: present, sent: present };
+        assert_eq!(queue_time(us(3_000), &at_once), us(3_000));
+        // A clock read out of order never underflows.
+        let odd = Anchor { value: 9, since: present + us(5), sent: present };
+        assert_eq!(queue_time(us(3_000), &odd), us(3_000));
+        assert_eq!(queue_time(us(1_000), &anchor), Duration::ZERO);
+    }
+
+    // A fence that stalls: what the card has not completed in a second is
+    // let go unrecorded, so the pacer does not go on looking for it every
+    // 500 us, and a completion behind it is still taken.
+    #[test]
+    fn midframe_lets_go_of_a_sample_the_card_never_completes() {
+        let ms = Duration::from_millis;
+        let step = ms(16);
+        let t0 = Instant::now();
+        let mut mid = Midframe::new();
+        mid.push_observe(10, t0, true, false);
+        mid.push_observe(11, t0 + ms(8), false, true);
+
+        // Not completed and young: both stay.
+        mid.drain_completed_at(9, t0 + OBSERVE_STALE - ms(1), step);
+        assert_eq!(mid.observe.len(), 2);
+        // The first is a second old: let go. The second is 8 ms younger.
+        mid.drain_completed_at(9, t0 + OBSERVE_STALE, step);
+        assert_eq!(mid.observe.len(), 1);
+        assert!(mid.last_gpu_gen.is_none(), "not recorded as a completion");
+        assert!(!mid.shallow_queue, "and no judgement of the queue from it");
+        mid.drain_completed_at(9, t0 + OBSERVE_STALE + ms(8), step);
+        assert!(mid.observe.is_empty());
+        assert!(mid.last_gpu_kept.is_none());
+
+        // A stale one in front of a completed one: the completed is recorded.
+        mid.push_observe(12, t0, true, false);
+        mid.push_observe(13, t0 + OBSERVE_STALE, false, false);
+        let now = t0 + OBSERVE_STALE + ms(5);
+        mid.drain_completed_at(11, now, step);
+        assert_eq!(mid.observe.len(), 1, "12 let go, 13 not completed yet");
+        mid.drain_completed_at(13, now + ms(1), step);
+        assert!(mid.observe.is_empty());
+        assert_eq!(mid.last_gpu_kept, Some(now + ms(1)));
+    }
+
+    #[test]
+    fn midframe_disarms_on_shallow_queue_and_rearms_when_deep() {
+        let mut mid = Midframe::new();
+        let target = mid.arm_for_next_frame(200, 1);
+        assert!(target > 0);
+        // Initially not marked shallow -> present() arms the target.
+        assert_eq!(mid.target_for_present(target), target);
+
+        // Shallow GPU queue (e.g. 30 FPS cap: Gen finishes in 3.5 ms < step/2 = 8.3 ms):
+        // suppress MIDFRAME_TARGET so graphics_submitted() cannot hijack Kept early.
+        let step = Duration::from_micros(16_667);
+        mid.note_queue_depth(Duration::from_micros(3_500), step);
+        assert_eq!(mid.target_for_present(target), 0);
+
+        // Deep GPU queue (GPU-bound: Gen takes 12 ms >= step/2): re-arm for next present.
+        mid.note_queue_depth(Duration::from_millis(12), step);
+        assert_eq!(mid.target_for_present(target), target);
+
+        // `drain_completed_at` also clears `shallow_queue` when GPU depth recovers
+        // (e.g. when `LARP_FG_PACE_MADE=0` leaves `p.anchor` unset), and `reset_for_mode_switch`
+        // clears stale observations across `2x <-> 3x+` transitions.
+        let t0 = Instant::now();
+        mid.push_observe(10, t0, true, false);
+        mid.drain_completed_at(10, t0 + Duration::from_millis(2), step);
+        assert_eq!(mid.target_for_present(target), 0);
+
+        mid.push_observe(11, t0 + Duration::from_millis(20), true, false);
+        mid.drain_completed_at(11, t0 + Duration::from_millis(32), step);
+        assert_eq!(mid.target_for_present(target), target);
+
+        mid.push_observe(12, t0 + Duration::from_millis(40), true, false);
+        mid.note_queue_depth(Duration::from_millis(1), step);
+        mid.reset_for_mode_switch();
+        assert!(mid.observe.is_empty());
+        assert_eq!(mid.target_for_present(target), target);
     }
 }
 

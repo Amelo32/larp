@@ -1535,24 +1535,9 @@ fn save_atomic(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut attempt = 0;
-    let (tmp, mut file) = loop {
-        let mut name = path.as_os_str().to_owned();
-        name.push(format!(".{}.{attempt}.new", std::process::id()));
-        let tmp = PathBuf::from(name);
-        match std::fs::File::create_new(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
-            Err(e) => return Err(e),
-        }
-    };
-    let written = std::io::Write::write_all(&mut file, text.as_bytes());
-    drop(file);
-    let result = written.and_then(|()| {
-        if can_replace { std::fs::rename(&tmp, path) } else { publish_new(&tmp, path) }
-    });
-    let _ = std::fs::remove_file(tmp);
-    result
+    crate::settings::save_ini_with(path, text, |temp, destination| {
+        if can_replace { std::fs::rename(temp, destination) } else { publish_new(temp, destination) }
+    })
 }
 
 fn parse_soft_trigger_scale(entries: &HashMap<String, String>) -> f32 {
@@ -3517,21 +3502,21 @@ pub fn handle_window_message(
         let _ = register_raw_mouse_if_unset(target);
     }
 
-    // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
+    // Fast path for high-rate captured `WM_INPUT` packets: skip the map activity check
     // when the 8 ms poll recently confirmed the map is closed.
     let hint_fresh = {
         let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
         last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
     };
-    let on_map = if message == wm::WM_INPUT
+    let map_generation = if message == wm::WM_INPUT
         && owns_capture(target)
         && !MAP_RELEASED.load(Ordering::Relaxed)
         && hint_fresh
         && !MAP_OPEN_HINT.load(Ordering::Relaxed)
     {
-        false
+        None
     } else {
-        crate::mapmouse::is_map_active()
+        crate::mapmouse::active_input_generation()
     };
     let menu_open = crate::settings::is_open();
     if menu_open {
@@ -3552,7 +3537,7 @@ pub fn handle_window_message(
         return true;
     }
 
-    if on_map {
+    if let Some(generation) = map_generation {
         let pad_active = pad_last_active();
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && owns_capture(target) && !pad_active {
@@ -3582,13 +3567,13 @@ pub fn handle_window_message(
                 set_capture(hwnd, false);
                 MAP_RELEASED.store(true, Ordering::Relaxed);
                 if route.to_map {
-                    let _ = crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+                    let _ = crate::mapmouse::on_message(generation, hwnd, message, wparam, lparam);
                 }
                 return false;
             }
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-            if crate::mapmouse::on_message(hwnd, message, wparam, lparam) {
+            if crate::mapmouse::on_message(generation, hwnd, message, wparam, lparam) {
                 note_kbm_activity();
                 if pad_active && owns_capture(target) {
                     set_capture(hwnd, false);

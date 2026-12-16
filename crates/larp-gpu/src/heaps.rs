@@ -467,6 +467,25 @@ impl Piece {
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
 /// Its bytes are not zeroed.
+/// Normalizes a placed buffer's `InitialState` for `CreatePlacedResource`.
+///
+/// Per D3D12 rules, buffers on `DEFAULT` (`Card`) and `CUSTOM` (`Shared`) heaps
+/// always start in `D3D12_RESOURCE_STATE_COMMON` (except `RAYTRACING_ACCELERATION_STRUCTURE`
+/// on `DEFAULT` heaps), while `UPLOAD` starts in `GENERIC_READ` and `READBACK` in `COPY_DEST`.
+pub(crate) fn placed_buffer_initial_state(
+    kind: Kind,
+    requested: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_STATES {
+    match kind {
+        Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
+        Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
+        Kind::Card if requested == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE => {
+            requested
+        }
+        Kind::Card | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
+    }
+}
+
 #[track_caller]
 pub(crate) fn buffer(
     device: &ID3D12Device,
@@ -478,6 +497,7 @@ pub(crate) fn buffer(
 ) -> Option<ID3D12Resource> {
     let len = piece_len(size)?;
     let (heap, number, at) = take(device, kind, len)?;
+    let initial_state = placed_buffer_initial_state(kind, state);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -491,7 +511,7 @@ pub(crate) fn buffer(
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, initial_state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         give(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -824,5 +844,39 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn placed_buffer_initial_state_normalizes_buffers_to_d3d12_rules() {
+        assert_eq!(
+            placed_buffer_initial_state(Kind::Card, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            D3D12_RESOURCE_STATE_COMMON
+        );
+        assert_eq!(
+            placed_buffer_initial_state(
+                Kind::Card,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            ),
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+        );
+        assert_eq!(
+            placed_buffer_initial_state(
+                Kind::Shared,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            ),
+            D3D12_RESOURCE_STATE_COMMON
+        );
+        assert_eq!(
+            placed_buffer_initial_state(Kind::Shared, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            D3D12_RESOURCE_STATE_COMMON
+        );
+        assert_eq!(
+            placed_buffer_initial_state(Kind::Upload, D3D12_RESOURCE_STATE_COMMON),
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        );
+        assert_eq!(
+            placed_buffer_initial_state(Kind::ReadBack, D3D12_RESOURCE_STATE_COMMON),
+            D3D12_RESOURCE_STATE_COPY_DEST
+        );
     }
 }
