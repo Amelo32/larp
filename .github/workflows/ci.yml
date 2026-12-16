@@ -178,7 +178,9 @@ jobs:
     name: Windows Build & Tests
     needs: hygiene
     runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-win-mq' || 'larp-win' }}"]
-    timeout-minutes: 45
+    # A cold build on a busy runner has taken 45 minutes; 60 leaves room and
+    # still stops a hung job well inside the merge queue's own timeout.
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
@@ -263,8 +265,10 @@ jobs:
   # runs them).
   wine-tests:
     name: Wine Tests (Linux)
-    runs-on: [self-hosted, larp-linux]
-    timeout-minutes: 45
+    # Merge-queue runs get their own runners, as the Windows job does, so a
+    # backlog of pull-request runs cannot hold up the queue.
+    runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-linux-mq' || 'larp-linux' }}"]
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
