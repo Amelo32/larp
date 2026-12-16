@@ -27,6 +27,37 @@ const ARENA: u64 = 16 << 20;
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// How long an idle spare arena stays pooled before `trim` releases it.
 pub(crate) const IDLE_MS: u64 = 5_000;
+/// With [`hold_peak`], how long a ring keeps as many arenas as it last had
+/// busy at once before that peak may fall.
+const PEAK_HOLD_MS: u64 = 300_000;
+
+/// `LARP_STAGING_HOLD` (default off): a ring keeps as many arenas as it had
+/// busy at once within the last [`PEAK_HOLD_MS`], however long they idle,
+/// so a burst of streaming (aiming, zooming, a fast drive) does not make and
+/// release 16 MiB arenas again each time. Costs the memory of the held
+/// arenas. Off while it is measured; then it becomes the default or goes.
+fn hold_peak() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_STAGING_HOLD"))
+}
+
+/// The most arenas a ring had busy at once, and when that was last reached.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Peak {
+    busy: usize,
+    at: u64,
+}
+
+impl Peak {
+    /// Notes `busy` arenas in use at `now`; the peak to keep. A peak older
+    /// than [`PEAK_HOLD_MS`] falls to what is busy now.
+    fn note(&mut self, busy: usize, now: u64) -> usize {
+        if busy >= self.busy || now.saturating_sub(self.at) >= PEAK_HOLD_MS {
+            *self = Peak { busy, at: now };
+        }
+        self.busy
+    }
+}
 
 /// Where a ring's upload memory is made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +253,8 @@ struct RingCore<B> {
     made_arenas: u64,
     reused_arenas: u64,
     made_own: u64,
+    /// [`hold_peak`]'s record.
+    peak: Peak,
 }
 
 impl<B: Clone> RingCore<B> {
@@ -235,6 +268,7 @@ impl<B: Clone> RingCore<B> {
             made_arenas: 0,
             reused_arenas: 0,
             made_own: 0,
+            peak: Peak { busy: 0, at: 0 },
         }
     }
 
@@ -386,13 +420,29 @@ impl<B: Clone> RingCore<B> {
     }
 
     fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        self.trim_with(finished, now, hold_peak())
+    }
+
+    /// [`RingCore::trim`]; with `hold`, never below the recent peak of busy
+    /// arenas ([`Peak`]).
+    fn trim_with(&mut self, finished: u64, now: u64, hold: bool) -> Vec<B> {
+        let mut keep = 0;
+        if hold {
+            let busy = self.arenas.iter().flatten().filter(|a| !a.reusable(finished)).count();
+            keep = self.peak.note(busy, now);
+        }
+        let mut alive = self.arenas.iter().flatten().count();
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if alive <= keep {
+                break;
+            }
             if Some(i) == self.current {
                 continue;
             }
-            if slot.as_mut().is_some_and(|a| a.expired(finished, now)) {
-                released.push(slot.take().expect("slot checked Some").buffer);
+            if let Some(a) = slot.take_if(|a| a.expired(finished, now)) {
+                released.push(a.buffer);
+                alive -= 1;
             }
         }
         released
@@ -1751,5 +1801,17 @@ mod tests {
         let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(staging.core.arenas.len(), 2);
         assert_eq!(staging.core.arenas[1].as_ref().unwrap().sent_in, 9);
+    }
+
+    /// The peak rises at once, holds for [`PEAK_HOLD_MS`] and then falls to
+    /// what is busy at that moment.
+    #[test]
+    fn the_staging_peak_holds_then_falls() {
+        let mut peak = Peak::default();
+        assert_eq!(peak.note(3, 0), 3);
+        assert_eq!(peak.note(1, 1_000), 3);
+        assert_eq!(peak.note(5, 2_000), 5);
+        assert_eq!(peak.note(0, 2_000 + PEAK_HOLD_MS - 1), 5);
+        assert_eq!(peak.note(1, 2_000 + PEAK_HOLD_MS), 1);
     }
 }

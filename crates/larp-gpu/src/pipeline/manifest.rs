@@ -59,6 +59,8 @@ const STALE: &str = "another build's, replaced at the next save";
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // Upload staging arenas kept at their recent peak (`staging`): memory only.
+    "LARP_STAGING_HOLD",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
