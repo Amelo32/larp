@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{Made, Piece, RingHeap, Staging, Want};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,7 +526,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     coalesced_blocks: Vec::new(),
     scratch: Vec::new(),
     block_buf: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    staging: Staging::new("upload memory of the fed graphics heap", RingHeap::CardMappedOnWine, uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -2712,6 +2712,13 @@ mod coalesce_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_feeds_upload_memory_is_the_cards_only_under_wine() {
+        let heap = feed().staging.heap();
+        assert!(!heap.card_mapped(false), "on Windows title threads write the PC's memory");
+        assert!(heap.card_mapped(true), "under Wine the arenas stay in the card's memory");
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();

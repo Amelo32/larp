@@ -6397,6 +6397,27 @@ fn scratch_twin() -> bool {
         on
     })
 }
+
+/// Whether a scratch chunk with an upload buffer ([`scratch_twin`]) was ever
+/// made: until then no list holds one, and no prelude looks for one. Never
+/// cleared, as such a chunk comes back from [`SPARE`] at any time.
+static SCRATCH_TWINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Raises `twinned` for a chunk made with `upload`, before any list has it.
+fn note_twinned<T>(twinned: &std::sync::atomic::AtomicBool, upload: Option<&T>) {
+    if upload.is_some() {
+        // Release: pairs with the Acquire load in `HostList::prelude`. The
+        // list that takes the chunk is submitted after this store.
+        twinned.store(true, Ordering::Release);
+    }
+}
+
+/// Whether a list may need a prelude: it has fills done on the card, or its
+/// scratch chunks may have upload buffers to copy up.
+fn prelude_due(no_fills: bool, twinned: bool) -> bool {
+    !no_fills || twinned
+}
+
 /// Twinned scratch ([`scratch_twin`]): chunks made and their bytes since
 /// the start; since the last frame line, preludes that copied and the bytes.
 #[cfg(feature = "diagnostics")]
@@ -6522,6 +6543,41 @@ fn packed_words_do_not_overlap_an_aligned_cbv_or_run_past_the_chunk() {
     assert_eq!(scratch_span::<4>(cbv.end, 4), 512..516);
     assert_eq!(scratch_span::<4>(SCRATCH_FIRST - 4, 4).end, SCRATCH_FIRST);
     assert!(scratch_span::<256>(SCRATCH_FIRST - 4, 256).end > SCRATCH_FIRST);
+}
+
+#[cfg(test)]
+#[test]
+fn a_prelude_is_due_for_fills_or_once_scratch_was_twinned() {
+    // (no fills, twinned)
+    assert!(!prelude_due(true, false));
+    assert!(prelude_due(true, true));
+    assert!(prelude_due(false, false));
+    assert!(prelude_due(false, true));
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_is_twinned_from_the_first_chunk_with_an_upload_buffer_on() {
+    let twinned = std::sync::atomic::AtomicBool::new(false);
+    let is_on = || twinned.load(Ordering::Acquire);
+    // A chunk by its upload buffer, made as `take_chunk` makes one.
+    let make = |upload: Option<u32>| {
+        note_twinned(&twinned, upload.as_ref());
+        upload
+    };
+    let mut spare = Spare::new();
+
+    assert!(spare.give(make(None), SCRATCH_FIRST, SPARE_MOST).is_none());
+    assert!(!is_on(), "a chunk without an upload buffer");
+    assert_eq!(spare.take(SCRATCH_FIRST), Some(None));
+    assert!(!is_on(), "the same chunk from the spares");
+
+    assert!(spare.give(make(Some(7)), SCRATCH_FIRST, SPARE_MOST).is_none());
+    assert!(is_on(), "a chunk with an upload buffer");
+    let _ = make(None);
+    assert!(is_on(), "a later chunk without one");
+    assert_eq!(spare.take(SCRATCH_FIRST), Some(Some(7)));
+    assert!(is_on(), "the twinned chunk came back from the spares");
 }
 
 #[cfg(test)]
@@ -6657,6 +6713,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    note_twinned(&SCRATCH_TWINNED, upload.as_ref());
     Some(Chunk {
         buffer,
         data: data as usize,
@@ -10639,7 +10696,8 @@ impl Host {
     /// neither host queue: every host submission from this one on goes
     /// behind them ([`Host::behind_copies`]). Each was taken at the title's
     /// event for its bytes (a write lock's close, initial data, a use under
-    /// an open lock), into a buffer of its own in the card's memory. On the
+    /// an open lock), into upload memory (`crate::staging`): on Windows the
+    /// PC's, under Wine the card's where its budget has room. On the
     /// console a CPU write there is seen by all GPU work that has not run, so
     /// the title itself keeps lists still to run from depending on those
     /// bytes as they were: a buffer object no shader writes (it leaves the
@@ -10666,9 +10724,11 @@ impl Host {
         } else {
             Vec::new()
         };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
+        let (owned, up): (Vec<_>, Vec<_>) = if owned_all.iter().any(|send| send.copy.readback().is_some()) {
+            owned_all.into_iter().partition(|send| send.copy.readback().is_some())
+        } else {
+            (Vec::new(), owned_all)
+        };
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
@@ -10744,16 +10804,11 @@ impl Host {
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
+            // The pieces are retired as they are, each with the buffer it
+            // wrote and its upload buffer: an arena's reference does not
+            // hold up its reuse (`crate::pieces::take`).
             let mut retired_bytes: usize = 0;
-            let mut retired_to: Vec<ID3D12Resource> = Vec::with_capacity(pieces.len());
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-            for p in pieces {
-                if p.own_upload {
-                    retired_bytes = retired_bytes.saturating_add(p.copy.len as usize);
-                    retired_up.push(p.copy.from);
-                }
-                retired_to.push(p.copy.to);
-            }
             let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
                 Vec::with_capacity(up.len());
             for send in up {
@@ -10771,17 +10826,17 @@ impl Host {
                     }
                 }
             }
-            if !retired_to.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 // A copy length does not bound the destination or shadow backing.
-                let bytes = if retired_to.is_empty() && retired_shadows.is_empty() {
+                let bytes = if pieces.is_empty() && retired_shadows.is_empty() {
                     retired_bytes
                 } else {
                     0
                 };
                 retire_release_payload(
-                    retired_to.len() + retired_up.len() + retired_shadows.len(),
+                    pieces.len() + retired_up.len() + retired_shadows.len(),
                     bytes,
-                    (retired_to.into_iter(), retired_up.into_iter(), retired_shadows.into_iter()),
+                    (pieces.into_iter(), retired_up.into_iter(), retired_shadows.into_iter()),
                 );
             }
         }
@@ -11252,18 +11307,10 @@ impl Host {
         // buffer written (an arena cut is kept by its arena until then, and
         // a piece's own buffer is let go when its release has settled).
         if crate::perf_flags::opt_copy_batch() {
-            let mut retired_to = Vec::with_capacity(copies.len());
-            let mut retired_up = Vec::new();
-            for c in copies {
-                if c.own_upload {
-                    retired_up.push(c.copy.from);
-                }
-                retired_to.push(c.copy.to);
-            }
-            retire((retired_to, retired_up));
+            retire(copies);
         } else {
             for c in copies {
-                if c.own_upload {
+                if c.own_upload() {
                     retire(c.copy.from);
                 }
                 retire(c.copy.to);
@@ -13523,8 +13570,16 @@ impl Host {
     /// so report the total only once the submission lock has been released.
     fn send_late(&self, queue: usize, send: impl FnOnce(&mut LockedSubmission<'_>) -> usize) {
         let prep = SubmissionPrep::new(std::time::Instant::now());
-        self.sweep(true);
-        let mut submitted = self.lock_submission(prep);
+        // Zones of their own, each ended before the next: the stages of the
+        // submissions `send` makes are not inside them.
+        {
+            let _zone = crate::submitzones::enter(crate::submitzones::Place::Sweep);
+            self.sweep(true);
+        }
+        let mut submitted = {
+            let _zone = crate::submitzones::enter(crate::submitzones::Place::Lock);
+            self.lock_submission(prep)
+        };
         let n_lists = send(&mut submitted);
         if n_lists == 0 {
             submitted.prep.end_empty();
@@ -15517,6 +15572,11 @@ impl HostList {
         let _zone = larp_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
+        // Acquire: pairs with the Release store in `note_twinned`.
+        let twinned = SCRATCH_TWINNED.load(Ordering::Acquire);
+        if !prelude_due(fills.is_empty(), twinned) {
+            return None;
+        }
         // The list's scratch chunks in the card's memory ([`scratch_twin`]):
         // the bytes used of each, from its upload buffer. A chunk before
         // the one in use is copied whole (the list went on for want of room
@@ -15524,7 +15584,7 @@ impl HostList {
         // The vectors are the thread's, kept with their capacity from one
         // prelude to the next, as this path runs for every list submitted.
         let mut bufs = PRELUDE_BUFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-        {
+        if twinned {
             let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             for (i, (c, size)) in s.chunks.iter().enumerate().take(s.current + 1) {
                 let len = if i < s.current { *size } else { s.used };
