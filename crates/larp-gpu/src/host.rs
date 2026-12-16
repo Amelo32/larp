@@ -10938,7 +10938,7 @@ impl Host {
             if let Some((queued, _buffer)) = heap {
                 for q in queued {
                     if q.arena.is_none() {
-                        retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                        retired_bytes = retired_bytes.saturating_add(q.retired_bytes());
                         retired_up.push(q.buffer);
                     }
                 }
