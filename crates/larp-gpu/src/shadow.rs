@@ -4447,7 +4447,11 @@ struct Sends {
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
-    staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
+    staging: crate::staging::Staging::new(
+        "upload memory of buffer objects and taken buffers",
+        crate::staging::RingHeap::CardMappedOnWine,
+        crate::bufobj::upload_memory,
+    ),
 });
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -5819,6 +5823,13 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_sends_upload_memory_is_the_cards_only_under_wine() {
+        let heap = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).staging.heap();
+        assert!(!heap.card_mapped(false), "on Windows title threads write the PC's memory");
+        assert!(heap.card_mapped(true), "under Wine the arenas stay in the card's memory");
+    }
 
     #[test]
     fn taken_ranges_are_skipped_only_for_non_owned_windows() {
