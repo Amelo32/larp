@@ -1535,24 +1535,9 @@ fn save_atomic(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut attempt = 0;
-    let (tmp, mut file) = loop {
-        let mut name = path.as_os_str().to_owned();
-        name.push(format!(".{}.{attempt}.new", std::process::id()));
-        let tmp = PathBuf::from(name);
-        match std::fs::File::create_new(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
-            Err(e) => return Err(e),
-        }
-    };
-    let written = std::io::Write::write_all(&mut file, text.as_bytes());
-    drop(file);
-    let result = written.and_then(|()| {
-        if can_replace { std::fs::rename(&tmp, path) } else { publish_new(&tmp, path) }
-    });
-    let _ = std::fs::remove_file(tmp);
-    result
+    crate::settings::save_ini_with(path, text, |temp, destination| {
+        if can_replace { std::fs::rename(temp, destination) } else { publish_new(temp, destination) }
+    })
 }
 
 fn parse_soft_trigger_scale(entries: &HashMap<String, String>) -> f32 {
