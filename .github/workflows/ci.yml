@@ -177,7 +177,7 @@ jobs:
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene
-    runs-on: [self-hosted, larp-win]
+    runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-win-mq' || 'larp-win' }}"]
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
