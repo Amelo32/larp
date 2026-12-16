@@ -666,6 +666,103 @@ fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
     if quad { s.quad_translated() } else { s.translated() }
 }
 
+/// `LARP_SHADOW_PS_STRIP` (default off): depth-only graphics pipelines (no
+/// render target, a depth target) leave out a pixel stage that provably
+/// writes nothing ([`pixel_stage_writes_nothing`]), so the card rasterizes
+/// depth alone, as for the shadow maps. Off while it is measured; then it
+/// becomes the default and the switch goes. Being a `LARP_*` variable
+/// outside the manifest's runtime-only list, it is part of the pipelines'
+/// identity, so blobs made with and without it are kept apart.
+fn shadow_ps_strip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SHADOW_PS_STRIP");
+        if on {
+            tracing::info!("host pipelines: pixel stages that write nothing are left out of depth-only passes (LARP_SHADOW_PS_STRIP)");
+        }
+        on
+    })
+}
+
+/// Whether pixel stage `ps` (`ps_quad`: its quad mask variant) of a pipeline
+/// with state `g` (`quad`: a quad mask variant) writes nothing but what the
+/// card writes without it: no render target is bound and a depth target is,
+/// alpha to coverage is off, the console program exports no depth, stencil
+/// or coverage and never kills a pixel ([`console_pixel_writes_nothing`]),
+/// and neither its program nor its translation (a replacement's is refused)
+/// stores to memory ([`dxil_pixel_writes_nothing`]). Any of them unknown:
+/// false.
+fn pixel_stage_writes_nothing(g: &GraphicsState, quad: bool, ps: &Shader, ps_quad: bool) -> bool {
+    if quad
+        || ps_quad
+        || g.targets.NumRenderTargets != 0
+        || g.depth_format == DXGI_FORMAT_UNKNOWN
+        || g.blend.AlphaToCoverageEnable.as_bool()
+    {
+        return false;
+    }
+    let Some(t) = translation(ps, false) else { return false };
+    if t.replaced || t.stores || t.stores_by_address || t.stores_images || !t.host.root_uavs.is_empty() {
+        return false;
+    }
+    let console = larp_shader::Container::parse(&ps.container)
+        .ok()
+        .and_then(|c| larp_shader::native_programs(c.part(larp_shader::FourCC::DXIL)?.data).ok());
+    let Some(programs) = console else { return false };
+    let mut pixel = programs.iter().filter(|p| matches!(p.stage, larp_shader::HwStage::Ps)).peekable();
+    if pixel.peek().is_none()
+        || !pixel.all(|p| {
+            matches!(&p.io, larp_shader::native::StageIo::Ps { db_shader_control, .. }
+                if console_pixel_writes_nothing(*db_shader_control))
+        })
+    {
+        return false;
+    }
+    ps.dxil(t, false).is_ok_and(|bytes| dxil_pixel_writes_nothing(&bytes))
+}
+
+/// Whether a console pixel program with `DB_SHADER_CONTROL` `control` leaves
+/// the depth and stencil targets and every pixel's coverage to the card:
+/// none of Z export (bit 0), stencil value and op export (1, 2), kill (6),
+/// coverage mask export (8), and running on a failed hierarchical test or a
+/// no-op (13, 14) is set.
+fn console_pixel_writes_nothing(control: u32) -> bool {
+    const WRITES: u32 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 6 | 1 << 8 | 1 << 13 | 1 << 14;
+    control & WRITES == 0
+}
+
+/// Whether translated pixel shader `dxil` writes nothing beyond render
+/// targets: no output of its signature is a system value (depth, coverage,
+/// stencil reference), `PSV0` says no depth output, and `SFI0` asks for no
+/// stencil reference, inner coverage, ROVs or UAVs. A part missing or
+/// unreadable: false.
+fn dxil_pixel_writes_nothing(dxil: &[u8]) -> bool {
+    use larp_shader::FourCC;
+    let Ok(c) = larp_shader::Container::parse(dxil) else { return false };
+    let Some(outputs) = c.part(FourCC::OSG1).and_then(|p| signature_system_values(p.data)) else { return false };
+    if outputs.iter().any(|&system| system != 0) {
+        return false;
+    }
+    if c.part(FourCC::PSV0).and_then(|p| p.data.get(4).copied()) != Some(0) {
+        return false;
+    }
+    // D3D_SHADER_REQUIRES_STENCIL_REF, INNER_COVERAGE, ROVS, 64_UAVS,
+    // UAVS_AT_EVERY_STAGE.
+    const WRITES: u64 = 0x0200 | 0x0400 | 0x1000 | 0x0008 | 0x0004;
+    let flags = c.part(FourCC::SFI0).and_then(|p| Some(u64::from_le_bytes(p.data.get(..8)?.try_into().ok()?)));
+    flags.is_some_and(|flags| flags & WRITES == 0)
+}
+
+/// The system value of each element of a DXBC signature part (`ISG1`,
+/// `OSG1`): a count and an offset, then 32 bytes an element, its system
+/// value at byte 12. `None` if the part is shorter than it says.
+fn signature_system_values(part: &[u8]) -> Option<Vec<u32>> {
+    let word = |at: usize| Some(u32::from_le_bytes(part.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let count = word(0)? as usize;
+    let first = word(4)? as usize;
+    (0..count).map(|i| word(first.checked_add(i.checked_mul(32)?)?.checked_add(12)?)).collect()
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -817,7 +914,7 @@ impl HostPipeline {
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
-        let stages = if let Some(cs) = compute {
+        let mut stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
@@ -835,6 +932,18 @@ impl HostPipeline {
         }
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
+        }
+        // A depth-only pass's pixel stage that writes nothing is left out
+        // (`LARP_SHADOW_PS_STRIP`): the card then rasterizes depth alone.
+        if let Some(g) = g
+            && quad_stage.is_none()
+            && stages.len() == 2
+            && stages[1].1 == D3D12_SHADER_VISIBILITY_PIXEL
+            && shadow_ps_strip()
+            && pixel_stage_writes_nothing(g, quad, stages[1].0, stages[1].2)
+        {
+            stages.pop();
+            tracing::debug!(?shaders, "host pipeline: the depth-only pass's pixel stage left out (LARP_SHADOW_PS_STRIP)");
         }
         // The synthetic pixel stage is last, after the first stage it matches.
         let quad_stage_index = quad_stage.as_ref().map(|_| stages.len() - 1);
@@ -3102,5 +3211,36 @@ mod host_blend_tests {
         let host = host_blend_for(&both, &t, false);
         assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
         assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+    }
+}
+
+#[cfg(test)]
+mod pixel_strip_tests {
+    use super::{console_pixel_writes_nothing, signature_system_values};
+
+    /// `DB_SHADER_CONTROL`: each of Z, stencil value and op export, kill,
+    /// coverage mask export, and running on a failed hierarchical test or a
+    /// no-op keeps the pixel stage; early Z (bit 4) and others do not.
+    #[test]
+    fn a_console_pixel_program_that_exports_or_kills_is_kept() {
+        assert!(console_pixel_writes_nothing(0));
+        assert!(console_pixel_writes_nothing(1 << 4 | 1 << 12));
+        for bit in [0, 1, 2, 6, 8, 13, 14] {
+            assert!(!console_pixel_writes_nothing(1 << bit), "bit {bit}");
+        }
+    }
+
+    /// A signature part: a count, an offset to the elements, then 32 bytes an
+    /// element with its system value at byte 12; a short part reads as `None`.
+    #[test]
+    fn signature_system_values_are_read_and_a_short_part_is_refused() {
+        let mut part = vec![0u8; 8 + 2 * 32];
+        part[0..4].copy_from_slice(&2u32.to_le_bytes());
+        part[4..8].copy_from_slice(&8u32.to_le_bytes());
+        part[8 + 12..8 + 16].copy_from_slice(&0u32.to_le_bytes());
+        part[40 + 12..40 + 16].copy_from_slice(&65u32.to_le_bytes());
+        assert_eq!(signature_system_values(&part), Some(vec![0, 65]));
+        assert_eq!(signature_system_values(&part[..54]), None);
+        assert_eq!(signature_system_values(&[]), None);
     }
 }
