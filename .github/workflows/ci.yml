@@ -210,11 +210,24 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         run: rustup toolchain install
 
+      # Self-hosted runners keep this folder between jobs (one per runner, so two
+      # runners on one machine never share it): builds are incremental instead of
+      # cold, which keeps merge-queue runs inside the queue's check timeout.
+      # actions/checkout cleans the workspace, so the folder sits outside it.
+      - name: Use a per-runner build folder outside the workspace
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: pwsh
+        run: |
+          $dir = Join-Path 'C:\cargo-target' $env:RUNNER_NAME
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          "CARGO_TARGET_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
+          cache-targets: false
 
       - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: steps.filter.outputs.code_changed == 'true'
@@ -237,7 +250,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
-          path: target/release/larp.exe
+          path: ${{ env.CARGO_TARGET_DIR }}/release/larp.exe
           retention-days: 7
           if-no-files-found: error
 
