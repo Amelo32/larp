@@ -45,6 +45,119 @@ const SRVS: u32 = 6;
 /// adding one never shortens the lifetime of a generated frame's descriptors.
 const TABLES: u32 = 96;
 
+/// The tables one generation takes from the ring: [`Context::generate`] one a
+/// generated frame, and [`interface`] as many again when the picture is
+/// without the interface (`bare`).
+pub(crate) fn tables_for(outputs: usize, bare: bool) -> u32 {
+    let generated = (outputs as u32).min(MOST);
+    if bare { generated + outputs as u32 } else { generated }
+}
+
+/// The ring's tables still named by lists that have not finished, each
+/// under the fence value signalled behind its list. The ring hands out
+/// tables in order and wraps after [`TABLES`], onto the oldest: a list
+/// takes tables only when they fit beside those still held, so a table is
+/// never rewritten while a list that reads it can still run. Rewriting a
+/// descriptor a pending list reads redirects that list's reads and writes;
+/// keeping the resource alive does not protect the descriptor.
+#[derive(Default)]
+pub(crate) struct Ledger {
+    held: std::collections::VecDeque<(u64, u32)>,
+}
+
+impl Ledger {
+    /// The tables still held once lists up to `finished` have run.
+    pub(crate) fn in_use(&mut self, finished: u64) -> u32 {
+        self.held.retain(|&(value, _)| value > finished);
+        self.held.iter().map(|&(_, n)| n).sum()
+    }
+
+    /// Whether `wanted` tables fit beside `in_use`.
+    pub(crate) fn fits(in_use: u32, wanted: u32) -> bool {
+        in_use.saturating_add(wanted) <= TABLES
+    }
+
+    /// `tables` taken by the list signalled with `value`.
+    pub(crate) fn hold(&mut self, value: u64, tables: u32) {
+        if tables > 0 {
+            self.held.push_back((value, tables));
+        }
+    }
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+
+    /// The ring's slots a reservation of `n` from `next` takes.
+    fn span(next: u32, n: u32) -> Vec<u32> {
+        (0..n).map(|k| (next + k) % TABLES).collect()
+    }
+
+    #[test]
+    fn five_outputs_with_completion_stalled_never_rewrite_a_pending_table() {
+        let mut ledger = Ledger::default();
+        let mut next = 0u32;
+        // Tables of lists not yet finished, by their fence value.
+        let mut pending: Vec<(u64, Vec<u32>)> = Vec::new();
+        let mut admitted = Vec::new();
+        for frame in 1..=12u64 {
+            let in_use = ledger.in_use(0);
+            // As the presenter does: the picture without the interface when
+            // both passes fit, the title's picture when only generation does,
+            // else no generation this frame.
+            let wanted = [tables_for(5, true), tables_for(5, false)].into_iter().find(|&n| Ledger::fits(in_use, n));
+            let Some(n) = wanted else {
+                admitted.push((frame, 0));
+                continue;
+            };
+            let taken = span(next, n);
+            for (value, theirs) in &pending {
+                assert!(taken.iter().all(|t| !theirs.contains(t)), "frame {frame} rewrote tables of pending list {value}");
+            }
+            next += n;
+            ledger.hold(frame, n);
+            pending.push((frame, taken));
+            admitted.push((frame, n));
+        }
+        // Nine whole frames fit in 96 tables, the tenth only without the
+        // interface pass, and then nothing until a list finishes.
+        assert_eq!(admitted[..9].iter().map(|&(_, n)| n).sum::<u32>(), 90);
+        assert_eq!(admitted[9], (10, 5));
+        assert_eq!(admitted[10], (11, 0));
+        assert_eq!(admitted[11], (12, 0));
+
+        // List 1 finishes: its ten tables are free, and are the next taken.
+        let in_use = ledger.in_use(1);
+        assert_eq!(in_use, 85);
+        pending.retain(|(value, _)| *value > 1);
+        assert!(Ledger::fits(in_use, tables_for(5, true)));
+        let taken = span(next, tables_for(5, true));
+        for (value, theirs) in &pending {
+            assert!(taken.iter().all(|t| !theirs.contains(t)), "reuse after list 1 hit pending list {value}");
+        }
+    }
+
+    #[test]
+    fn tables_for_counts_both_passes() {
+        assert_eq!(tables_for(5, false), 5);
+        assert_eq!(tables_for(5, true), 10);
+        assert_eq!(tables_for(1, true), 2);
+        assert_eq!(tables_for(0, true), 0);
+        assert_eq!(tables_for(7, false), MOST);
+    }
+
+    #[test]
+    fn a_list_that_took_no_table_holds_none() {
+        let mut ledger = Ledger::default();
+        ledger.hold(3, 0);
+        assert_eq!(ledger.in_use(0), 0);
+        ledger.hold(4, 6);
+        assert_eq!(ledger.in_use(3), 6);
+        assert_eq!(ledger.in_use(4), 0);
+    }
+}
+
 /// The constants' 32-bit values (`Constants` in the shader).
 const CONSTANTS: u32 = 16;
 

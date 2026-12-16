@@ -1739,6 +1739,8 @@ struct Presenting {
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// MVFG's descriptor tables still named by lists of ours not yet run.
+    mvfg_tables: crate::mvfg::Ledger,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
@@ -2099,6 +2101,7 @@ impl Presenting {
             feature: None,
             refused: None,
             retiring: Vec::new(),
+            mvfg_tables: Default::default(),
             waiting: VecDeque::new(),
             last: None,
             #[cfg(feature = "diagnostics")]
@@ -3500,6 +3503,12 @@ pub(crate) fn present(
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
     let mut replaced_history = None;
+    // MVFG's descriptor tables free beside those lists of ours not yet run
+    // still name ([`crate::mvfg::Ledger`]), and those this list takes.
+    // SAFETY: our fence.
+    let tables_in_use = p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() });
+    let mut tables_taken = 0u32;
+    let mut tables_full = false;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -3589,7 +3598,11 @@ pub(crate) fn present(
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
                         let ditto = context.library() == crate::ffx::Library::Ditto;
                         let ready = || ditto && crate::mvfg::interface_ready();
-                        let bare = bare_picture(hudless.as_ref(), &pictures.kept, ready);
+                        // The pass that puts the interface back takes a table:
+                        // without a free one, the title's picture is given.
+                        let bare = bare_picture(hudless.as_ref(), &pictures.kept, ready)
+                            .filter(|_| crate::mvfg::Ledger::fits(tables_in_use, 1));
+                        tables_taken = u32::from(bare.is_some());
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -3621,29 +3634,40 @@ pub(crate) fn present(
                         // DittoSR, it is given the picture without the interface,
                         // and the interface is put back over each generated frame,
                         // unmoved ([`crate::mvfg::interface`]).
+                        // Both passes take tables from MVFG's ring: given the
+                        // title's picture when only the generation's fit, and
+                        // no generation this frame when none do.
                         let ready = crate::mvfg::interface_ready;
-                        let bare = bare_picture(hudless.as_ref(), &pictures.kept, ready);
-                        let frame = crate::mvfg::Frame {
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: bare.unwrap_or(&pictures.kept),
-                            outputs: &pictures.generated,
-                            size,
-                            format,
-                            render: feature.made_for.render,
-                            depth_size: inputs.render,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            depth_inverted: inputs.depth_inverted,
-                            reset,
-                            bare: bare.is_some(),
-                        };
-                        let generated = context.generate(list, &frame).map(|old| {
-                            replaced_history = old;
-                        });
-                        failure = bare_failure(generated, bare, |bare| {
-                            crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
-                        });
+                        let outputs = pictures.generated.len();
+                        let bare = bare_picture(hudless.as_ref(), &pictures.kept, ready)
+                            .filter(|_| crate::mvfg::Ledger::fits(tables_in_use, crate::mvfg::tables_for(outputs, true)));
+                        let wanted = crate::mvfg::tables_for(outputs, bare.is_some());
+                        if !crate::mvfg::Ledger::fits(tables_in_use, wanted) {
+                            tables_full = true;
+                        } else {
+                            tables_taken = wanted;
+                            let frame = crate::mvfg::Frame {
+                                depth: &inputs.copies.depth,
+                                vectors: &inputs.copies.vectors,
+                                picture: bare.unwrap_or(&pictures.kept),
+                                outputs: &pictures.generated,
+                                size,
+                                format,
+                                render: feature.made_for.render,
+                                depth_size: inputs.render,
+                                vectors_scale: inputs.vectors_scale,
+                                planes: inputs.planes,
+                                depth_inverted: inputs.depth_inverted,
+                                reset,
+                                bare: bare.is_some(),
+                            };
+                            let generated = context.generate(list, &frame).map(|old| {
+                                replaced_history = old;
+                            });
+                            failure = bare_failure(generated, bare, |bare| {
+                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                            });
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -3664,6 +3688,10 @@ pub(crate) fn present(
         }
         None
     });
+    if ran {
+        let sent = p.sent;
+        p.mvfg_tables.hold(sent, tables_taken);
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     // Earlier lists can still name these even though the same MVFG context now owns new copies.
@@ -3700,6 +3728,21 @@ pub(crate) fn present(
             || None,
         );
         return aside(p, failed);
+    }
+    if tables_full && failure.is_none() {
+        // Not a failure: the lists before this one have not run yet, and
+        // their descriptor tables are not rewritten. The title's picture
+        // is shown, and the next generation starts anew.
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "MVFG frame generation: earlier lists of ours have not run; a frame is shown without generated ones (said once)"
+            );
+        }
+        p.anew = true;
+        p.earlier = None;
+        p.show(host, Shown::Kept, Some(reflex));
+        return true;
     }
     if (!use_proxy && feature.is_none()) || failure.is_some() {
         if let Some(proxy) = proxy.as_deref_mut() {
