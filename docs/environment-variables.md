@@ -29,7 +29,7 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 
 ## 2. Environment Variables (`LARP_*`)
 
-The bundled `series-s.cmd` and `series-x.cmd` launchers clear inherited `LARP_*` variables. In the Windows NVIDIA [v1.3.1-rc.1](https://github.com/larpcity/larp/releases/tag/v1.3.1-rc.1) through rc.3, create `Larp\user.env` beside `options.ini` and put one `NAME=value` setting per line (for example, `LARP_D3D12_DRED=1`). The launcher reads `user.env` after applying `options.ini`, then runs `user.ps1` from the same folder if present.
+The bundled `series-s.cmd` and `series-x.cmd` launchers clear inherited `LARP_*` variables. In the Windows NVIDIA [v1.3.1-rc.1](https://github.com/larpcitybackup/larp/releases/tag/v1.3.1-rc.1) through rc.3, create `Larp\user.env` beside `options.ini` and put one `NAME=value` setting per line (for example, `LARP_D3D12_DRED=1`). The launcher reads `user.env` after applying `options.ini`, then runs `user.ps1` from the same folder if present.
 
 Put `user.env` comments on their own lines. In rc.3, `LARP_FRAME_RATE=60 # cap` passes `60 # cap` as the value. Use this form instead:
 
