@@ -16885,21 +16885,15 @@ impl HostList {
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
-    /// (Or at the list's close, on the recording thread, for a table or root
+    /// (Or at the list's close, on the recording thread, for a table's
     /// constant view whose source is in the transient pool:
     /// `crate::fillclose`.)
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
-        self.defer_fill_sized(dst, src, len, len, from);
-    }
-
-    /// [`HostList::defer_fill`] with the engine's known constant size `known`
-    /// (`0` when unknown, e.g. an unsized root view).
-    pub(crate) fn defer_fill_sized(&self, dst: *mut u8, src: *const u8, len: usize, known: usize, from: StepFrom) {
         // A piece's address is not memory: its system copy is read
         // (`crate::pieces`).
         let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
         let mut deferred = self.deferred();
-        if deferred.at_close.hold_sized(dst as usize, src as usize, len, known, from) {
+        if deferred.at_close.hold(dst as usize, src as usize, len, from) {
             return;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
