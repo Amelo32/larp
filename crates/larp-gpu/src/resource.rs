@@ -2609,6 +2609,22 @@ fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
     clearable_desc_with(d, crate::barriers::clearable)
 }
 
+/// Match the zero clear recorded on discard for a pooled colour target
+/// unless the title supplied its own optimized clear value.
+fn pool_clear_value(
+    clear_value: Option<[u32; 5]>,
+    pool_flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    host_format: u32,
+) -> Option<[u32; 5]> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    clear_value.or_else(|| {
+        (pool_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            && !pool_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            && !crate::barriers::is_typeless_format(host_format))
+        .then_some([host_format, 0, 0, 0, 0])
+    })
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -2729,6 +2745,7 @@ fn host_texture(
         let mut texture: Option<ID3D12Resource> = None;
         if let Some((pool_heap, offset)) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
+            let pool_clear = pool_clear_value(clear_value, pool_desc1.Flags, d.format);
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
@@ -2737,7 +2754,7 @@ fn host_texture(
                     *offset,
                     &pool_desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
-                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    pool_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
                     &mut texture,
                 )
@@ -5339,6 +5356,29 @@ mod copyable_footprints_tests {
 #[cfg(test)]
 mod clearable_desc_tests {
     use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn a_pooled_uav_gets_a_zero_clear_only_as_a_typed_colour_target() {
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        // R8G8B8A8_UNORM and its typeless family.
+        assert_eq!(pool_clear_value(None, target | uav, 28), Some([28, 0, 0, 0, 0]));
+        assert_eq!(pool_clear_value(None, target, 28), Some([28, 0, 0, 0, 0]));
+        assert_eq!(pool_clear_value(None, uav, 28), None);
+        assert_eq!(pool_clear_value(None, target, 27), None);
+        assert_eq!(pool_clear_value(None, depth, 40), None);
+        assert_eq!(pool_clear_value(None, target | depth, 40), None);
+    }
+
+    #[test]
+    fn the_titles_clear_value_wins_even_for_a_typeless_pool_resource() {
+        let clear = Some([28, 1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()]);
+        for format in [28, 27] {
+            assert_eq!(pool_clear_value(clear, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, format), clear);
+        }
+    }
 
     fn desc(flags: u32) -> ResourceDesc {
         ResourceDesc {
