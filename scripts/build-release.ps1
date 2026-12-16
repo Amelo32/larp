@@ -184,7 +184,8 @@ $versions = [ordered]@{
     'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 }
 $mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne $version })
-if ($version -notmatch '^\d+\.\d+\.\d+$' -or $mismatches.Count) {
+# Amelo32/larp builds carry their build number: 0.7.5-amelo.1 (tag vodka-v0.7.5-amelo.1).
+if ($version -notmatch '^\d+\.\d+\.\d+(-amelo\.[1-9][0-9]*)?$' -or $mismatches.Count) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
 

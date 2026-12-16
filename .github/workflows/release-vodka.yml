@@ -1,0 +1,135 @@
+name: VODKA release (Amelo32)
+
+# Builds the VODKA build of Amelo32/larp (branch `vodka`: VODKA with our fixes) with
+# scripts/build-release.ps1: vodka-win64.zip, VODKA-Setup.exe and SHA256SUMS.txt.
+# A pushed tag vodka-v<version> (git tag vodka-v0.7.5-amelo.1 && git push amelo vodka-v0.7.5-amelo.1)
+# also publishes them as a GitHub release; a manual run (Actions > VODKA release (Amelo32) >
+# Run workflow, branch vodka) only keeps them as a downloadable artifact.
+#
+# The same repository publishes the LarpCity build as fork-v* releases (release-fork.yml on
+# local-131). A VODKA release is published with --latest=false, so GitHub's "latest" release,
+# which the LarpCity launcher's Stable channel reads, stays a fork-v* one. The VODKA launcher
+# lists the releases and picks the newest vodka-v* itself (launcher/src-tauri/src/updater/history.rs).
+on:
+  push:
+    tags: ['vodka-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-vodka-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Build and pack VODKA (Windows x64)
+    # Publishing waits for the owner's approval, as the LarpCity release does.
+    environment: release
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # The tag and every version the launcher reads must agree: the launcher offers an
+      # update only when the tag's version is newer than its own.
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Get-Content -Raw launcher/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if ($v -notmatch '^\d+\.\d+\.\d+-amelo\.[1-9][0-9]*$') { throw "Launcher version $v is not <vodka version>-amelo.<n>." }
+          if ('${{ github.ref_type }}' -eq 'tag' -and '${{ github.ref_name }}' -ne "vodka-v$v") {
+            throw "Tag ${{ github.ref_name }} does not match the launcher's version (vodka-v$v)."
+          }
+          "value=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        shell: pwsh
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher/src-tauri -> target/launcher
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: pnpm through corepack
+        shell: pwsh
+        run: corepack enable
+
+      - name: NSIS (installer)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+
+      # The launcher's Rust tests embed the built web UI (launcher/dist).
+      - name: Launcher web UI and its tests
+        working-directory: launcher
+        env:
+          COREPACK_ENABLE_AUTO_PIN: '0'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm test
+
+      - name: Launcher tests
+        working-directory: launcher/src-tauri
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/launcher
+        run: cargo test --locked
+
+      - name: Build and pack
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: ./scripts/build-release.ps1
+
+      - name: Keep the files as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-amelo-${{ steps.version.outputs.value }}
+          path: |
+            dist/vodka-win64.zip
+            dist/VODKA-Setup.exe
+            dist/SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish the release (tags only)
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = '${{ steps.version.outputs.value }}'
+          $sums = (Get-Content -Raw dist/SHA256SUMS.txt).TrimEnd()
+          # This version's CHANGELOG.md section, then the checksums.
+          $log = Get-Content -Raw -Encoding utf8 CHANGELOG.md
+          $m = [regex]::Match($log, "(?ms)^## $([regex]::Escape($v))\b.*?(?=^## |\z)")
+          $section = if ($m.Success) { ($m.Value -replace '(?m)\A## [^\r\n]*\r?\n', '').Trim() } else { '' }
+          $fence = '```'
+          $notes = @(
+            "VODKA with Amelo32's fixes, built from ${{ github.sha }} (branch ``vodka``) by this repository's workflow.",
+            '',
+            'Install: run VODKA-Setup.exe, or extract vodka-win64.zip. An installed build updates itself from this repository''s vodka-v* releases.',
+            '',
+            $section,
+            '',
+            'SHA-256:',
+            $fence, $sums, $fence
+          ) -join "`n"
+          gh release create '${{ github.ref_name }}' dist/vodka-win64.zip dist/VODKA-Setup.exe dist/SHA256SUMS.txt `
+            --title "VODKA $v (Amelo32, Windows)" --notes $notes --latest=false
