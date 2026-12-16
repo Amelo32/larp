@@ -379,10 +379,27 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelaunchState {
+    Ready,
+    Unconfirmed { disabled_zone_trace: bool },
+}
+
+fn prepare_relaunch(
+    is_run: bool,
+    wait_previous: impl FnOnce() -> bool,
+    disable_zone_trace: impl FnOnce() -> bool,
+) -> RelaunchState {
+    if !is_run || wait_previous() {
+        return RelaunchState::Ready;
+    }
+    let disabled_zone_trace = disable_zone_trace();
+    RelaunchState::Unconfirmed {
+        disabled_zone_trace,
+    }
+}
+
 fn main() -> Result<()> {
-    // Read first (it loads no Direct3D 12): a run started by itself (as Steam
-    // starts it), with no launcher to keep the log, keeps it in the package's
-    // logs\play.log as the launchers do, from its first line on.
     let cli = Cli::parse();
     // The crash dump's helper loads nothing else: no log, no Direct3D 12
     // choice, no profiler wait. The crashed process waits for its exit code.
@@ -390,11 +407,49 @@ fn main() -> Result<()> {
     if let Command::CrashDump { words } = &cli.command {
         std::process::exit(larp_loader::crash_dump_helper(words));
     }
-    if matches!(cli.command, Command::Run { .. }) {
+    let is_run = matches!(cli.command, Command::Run { .. });
+    // Wait for any relaunched predecessor before `own_log::keep()` or trace/log
+    // startup so the child cannot race on `logs\play.log` or truncate a shared
+    // `LARP_ZONE_TRACE` file; if exit is not confirmed, drop `LARP_ZONE_TRACE`.
+    let relaunch_state = prepare_relaunch(
+        is_run,
+        larp_hle::modules::lifecycle::wait_for_previous,
+        || {
+            let had_trace = std::env::var_os("LARP_ZONE_TRACE").is_some();
+            // SAFETY: single-threaded startup before logging, Tracy, or title threads read the env.
+            unsafe { std::env::remove_var("LARP_ZONE_TRACE") };
+            had_trace
+        },
+    );
+    // Read first (it loads no Direct3D 12): a run started by itself (as Steam
+    // starts it), with no launcher to keep the log, keeps it in the package's
+    // logs\play.log as the launchers do, from its first line on.
+    if is_run {
         own_log::keep();
     }
     agility::choose();
     larp_core::logging::init();
+    if let RelaunchState::Unconfirmed { disabled_zone_trace } = relaunch_state {
+        if disabled_zone_trace {
+            tracing::warn!(
+                "relaunch: predecessor exit was not confirmed; disabling shared LARP_ZONE_TRACE output for this run"
+            );
+        } else {
+            tracing::warn!(
+                "relaunch: predecessor exit was not confirmed; continuing launch without waiting longer"
+            );
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    let _trace = {
+        struct Flush;
+        impl Drop for Flush {
+            fn drop(&mut self) {
+                larp_tracy::flush();
+            }
+        }
+        Flush
+    };
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     larp_core::i18n::initialize(cli.lang.as_deref());
@@ -543,6 +598,8 @@ fn main() -> Result<()> {
             {
                 marker.arm_for_run();
             }
+            #[cfg(feature = "diagnostics")]
+            larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(larp_tracy::flush));
             let result = run::run(
                 &exe,
                 unimplemented,
@@ -631,10 +688,59 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Cli, Command, ConfigKey, config_get_path, describe_game_dir, parse_budget_mb,
-        resolved_pipelines, title_profile_paths,
+        Cli, Command, ConfigKey, RelaunchState, config_get_path, describe_game_dir,
+        parse_budget_mb, prepare_relaunch, resolved_pipelines, title_profile_paths,
     };
     use clap::Parser;
+
+    #[test]
+    fn relaunch_wait_disables_zone_trace_only_when_run_predecessor_is_unconfirmed() {
+        let mut waited = false;
+        let mut disabled = false;
+        assert_eq!(
+            prepare_relaunch(
+                false,
+                || {
+                    waited = true;
+                    false
+                },
+                || {
+                    disabled = true;
+                    true
+                },
+            ),
+            RelaunchState::Ready
+        );
+        assert!(!waited);
+        assert!(!disabled);
+
+        let mut disabled = false;
+        assert_eq!(
+            prepare_relaunch(
+                true,
+                || true,
+                || {
+                    disabled = true;
+                    true
+                },
+            ),
+            RelaunchState::Ready
+        );
+        assert!(!disabled);
+
+        assert_eq!(
+            prepare_relaunch(true, || false, || true),
+            RelaunchState::Unconfirmed {
+                disabled_zone_trace: true
+            }
+        );
+        assert_eq!(
+            prepare_relaunch(true, || false, || false),
+            RelaunchState::Unconfirmed {
+                disabled_zone_trace: false
+            }
+        );
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
