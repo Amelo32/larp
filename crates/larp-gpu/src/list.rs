@@ -319,6 +319,11 @@ pub(crate) struct Detached {
 }
 
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn for_test(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: Vec::new(), _state: None }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -359,8 +364,9 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// `crate::host::is_intel`, `release` on every other host). By MaxiMaster3557's
 /// cnf-larp-arc-b580 (`ed0a635e`), on Intel Arc Battlemage (`32.0.101.9175`) releasing
 /// command lists or allocators that recorded title draws causes `0x8000...` GPU page
-/// faults in other running lists (#2246).
-fn keep_command_memory() -> bool {
+/// faults in other running lists (#2246). `crate::allocators` reads it too: its
+/// threads' pools of reset allocators then keep every allocator given back.
+pub(crate) fn keep_command_memory() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
         let keep = match std::env::var("LARP_COMMAND_MEMORY").ok().as_deref().map(str::trim) {
@@ -976,26 +982,15 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
-    let mut order = Vec::new();
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
-            continue;
-        }
+    take_in_order(lists, |this, taken| {
         let Some(fresh) = spare_list() else {
-            continue;
+            return;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
-            continue;
+            return;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
@@ -1003,25 +998,108 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
-        for part in earlier {
-            places.push(taken.len());
-            taken.push(Detached {
-                host: part.host,
-                _uploads: Vec::new(),
-                _state: None,
-            });
-        }
-        places.push(taken.len());
+        taken.extend(earlier.into_iter().map(|part| Detached {
+            host: part.host,
+            _uploads: Vec::new(),
+            _state: None,
+        }));
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
+    })
+}
+
+/// What `take` adds for each of `lists`, and the order it runs in: `take`
+/// is asked once per list, however often the list is named, and adds the
+/// list's parts one after another; each naming runs all of them. Null lists
+/// are left out, and one `take` added nothing for is asked again where it is
+/// named again.
+fn take_in_order<T>(lists: &[This], mut take: impl FnMut(This, &mut Vec<T>)) -> (Vec<T>, Vec<usize>) {
+    let mut taken: Vec<T> = Vec::with_capacity(lists.len());
+    let mut order = Vec::with_capacity(lists.len());
+    // The lists taken: where in `taken` their parts begin, and how many.
+    let mut seen: Vec<(This, usize, usize)> = Vec::with_capacity(lists.len());
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        if let Some(&(_, start, len)) = seen.iter().find(|(t, ..)| *t == this) {
+            order.extend(start..start + len);
+            continue;
+        }
+        let start = taken.len();
+        take(this, &mut taken);
+        let len = taken.len() - start;
+        if len > 0 {
+            order.extend(start..start + len);
+            seen.push((this, start, len));
+        }
     }
     (taken, order)
+}
+
+#[cfg(test)]
+mod take_in_order_tests {
+    use super::{This, take_in_order};
+
+    /// A title list's address (never read).
+    fn list(n: usize) -> This {
+        (n * 0x1000) as This
+    }
+
+    /// The parts of list `n` as `n * 10 + part`, `parts[n]` of them.
+    fn run(named: &[usize], parts: &[usize]) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let lists: Vec<This> = named.iter().map(|&n| list(n)).collect();
+        let mut asked = Vec::new();
+        let (taken, order) = take_in_order(&lists, |this, taken: &mut Vec<usize>| {
+            let n = this as usize / 0x1000;
+            asked.push(n);
+            taken.extend((0..parts[n]).map(|part| n * 10 + part));
+        });
+        (taken, order, asked)
+    }
+
+    #[test]
+    fn a_list_named_twice_is_taken_once_and_runs_twice() {
+        let (taken, order, asked) = run(&[1, 2, 1], &[0, 1, 1]);
+        assert_eq!(asked, [1, 2]);
+        assert_eq!(taken, [10, 20]);
+        assert_eq!(order, [0, 1, 0]);
+    }
+
+    #[test]
+    fn a_cut_list_named_twice_runs_all_its_parts_in_order_each_time() {
+        // List 2 is three parts, between and behind lists of one and two.
+        let (taken, order, asked) = run(&[1, 2, 3, 2, 3], &[0, 1, 3, 2]);
+        assert_eq!(asked, [1, 2, 3]);
+        assert_eq!(taken, [10, 20, 21, 22, 30, 31]);
+        assert_eq!(order, [0, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn null_lists_are_left_out() {
+        let (taken, order, asked) = run(&[0, 2, 0, 1], &[9, 1, 1]);
+        assert_eq!(asked, [2, 1], "a null list is never asked for");
+        assert_eq!(taken, [20, 10]);
+        assert_eq!(order, [0, 1]);
+        assert_eq!(run(&[0, 0], &[9]), (vec![], vec![], vec![]));
+        assert_eq!(run(&[], &[]), (vec![], vec![], vec![]));
+    }
+
+    #[test]
+    fn a_list_with_no_spare_for_it_is_left_out_and_asked_again() {
+        // No spare host list at the first ask of list 1; there is one later.
+        let mut spares = [false, true, true].into_iter();
+        let (taken, order) = take_in_order(&[list(1), list(2), list(1), list(1)], |this, taken: &mut Vec<usize>| {
+            if spares.next().expect("asked once more than there are lists to take") {
+                taken.push(this as usize / 0x1000);
+            }
+        });
+        assert_eq!(taken, [2, 1]);
+        assert_eq!(order, [0, 1, 1]);
+    }
 }
 
 pub(crate) extern "system" fn create_allocator(
@@ -2252,6 +2330,68 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+fn resolve_extent(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    shape: [u32; 3],
+    sub: u32,
+) -> Result<[i32; 2], &'static str> {
+    if !crate::barriers::subresource_in_range(shape, crate::barriers::WHOLE, sub) {
+        return Err("subresource index out of range");
+    }
+    // Each array slice and depth/stencil plane repeats the same mip chain.
+    let mip = sub % shape[0];
+    const OVERFLOW: &str = "resolve extent overflow";
+    let width = desc.Width.checked_shr(mip).ok_or(OVERFLOW)?;
+    let height = desc.Height.checked_shr(mip).ok_or(OVERFLOW)?;
+    Ok([
+        i32::try_from(width.max(1)).map_err(|_| OVERFLOW)?,
+        i32::try_from(height.max(1)).map_err(|_| OVERFLOW)?,
+    ])
+}
+
+#[derive(Debug, PartialEq)]
+enum ResolveDispatch {
+    Full,
+    Region(windows::Win32::Foundation::RECT),
+}
+
+fn resolve_dispatch(
+    dst: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_shape: [u32; 3],
+    dst_sub: u32,
+    src: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src_shape: [u32; 3],
+    src_sub: u32,
+) -> Result<ResolveDispatch, &'static str> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+
+    // Both commands resolve an MSAA texture into a single-sampled texture.
+    if src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || dst.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+    {
+        return Err("non-Texture2D resource");
+    }
+    if src.SampleDesc.Count <= 1 || dst.SampleDesc.Count != 1 {
+        return Err("invalid MSAA sample counts");
+    }
+    let dst_extent = resolve_extent(dst, dst_shape, dst_sub)?;
+    let src_extent = resolve_extent(src, src_shape, src_sub)?;
+    // ResolveSubresource requires matching base dimensions as well as matching mip extents.
+    if dst.Width == src.Width
+        && dst.Height == src.Height
+        && dst.DepthOrArraySize == src.DepthOrArraySize
+        && dst_extent == src_extent
+    {
+        return Ok(ResolveDispatch::Full);
+    }
+    Ok(ResolveDispatch::Region(windows::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: dst_extent[0].min(src_extent[0]),
+        bottom: dst_extent[1].min(src_extent[1]),
+    }))
+}
+
 extern "system" fn resolve(
     this: This,
     dst: This,
@@ -2264,11 +2404,10 @@ extern "system" fn resolve(
     maybe_cut(this, 1);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            crate::resource::host_copy(dst),
+            crate::resource::host_copy(src),
         )
     {
-        use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         const RESOLVE_DEST: u32 = 0x1000;
@@ -2276,28 +2415,43 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        // SAFETY: both host copies own their live textures.
+        let (a, b) = unsafe { (to.texture.GetDesc(), from.texture.GetDesc()) };
+        let dispatch = match resolve_dispatch(&a, to.shape(), dst_sub, &b, from.shape(), src_sub) {
+            Ok(dispatch) => dispatch,
+            Err(reason) => {
+                static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        ?dst, dst_sub, ?src, src_sub,
+                        "resolve: skipped due to {reason} (said once)"
+                    );
+                });
+                return;
+            }
+        };
         list.leave_mesh();
-        uses(list, dst, RESOLVE_DEST);
-        uses(list, src, RESOLVE_SOURCE);
+        list.uses(dst, &to, RESOLVE_DEST);
+        list.uses(src, &from, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) and live textures; the region is inside both.
+        let (to, from) = (&to.texture, &from.texture);
+        let format = if crate::resource::stands_in(dst) {
+            a.Format
+        } else {
+            DXGI_FORMAT(format as i32)
+        };
+        // SAFETY: the open list holds both textures. resolve_dispatch checked
+        // the subresources and bounded any region by both selected mips.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else {
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
-                list.list7.ResolveSubresourceRegion(
+            match dispatch {
+                ResolveDispatch::Full => list
+                    .list
+                    .ResolveSubresource(to, dst_sub, from, src_sub, format),
+                ResolveDispatch::Region(rect) => list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -2307,7 +2461,7 @@ extern "system" fn resolve(
                     Some(&rect),
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
-                );
+                ),
             }
         }
     }
@@ -4180,9 +4334,138 @@ mod legacy_barrier_tests {
 #[cfg(test)]
 mod spec_guard_tests {
     use super::{
-        dsv_clear_flags, indirect_buffer_address, indirect_record_bytes, resolve_range_fits,
-        same_subresource_copy_conflicts,
+        ResolveDispatch, dsv_clear_flags, indirect_buffer_address, indirect_record_bytes,
+        resolve_dispatch, resolve_range_fits, same_subresource_copy_conflicts,
     };
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    fn resolve_texture(
+        width: u64,
+        height: u32,
+        mips: u16,
+        slices: u16,
+        samples: u32,
+    ) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            MipLevels: mips,
+            DepthOrArraySize: slices,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: samples,
+                Quality: 0,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn region(right: i32, bottom: i32) -> Result<ResolveDispatch, &'static str> {
+        Ok(ResolveDispatch::Region(RECT {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
+        }))
+    }
+
+    #[test]
+    fn resolve_clips_equal_bases_to_the_selected_mip() {
+        let dst = resolve_texture(257, 3, 4, 3, 1);
+        let src = resolve_texture(257, 3, 1, 3, 4);
+        // Four mips per slice, three slices per plane: plane 1, slice 2, mip 2.
+        assert_eq!(
+            resolve_dispatch(&dst, [4, 3, 2], 22, &src, [1, 3, 2], 5),
+            region(64, 1)
+        );
+        assert_eq!(
+            resolve_dispatch(&dst, [4, 3, 2], 24, &src, [1, 3, 2], 5),
+            Err("subresource index out of range")
+        );
+        assert_eq!(
+            resolve_dispatch(&dst, [4, 3, 2], 22, &src, [1, 3, 2], 6),
+            Err("subresource index out of range")
+        );
+    }
+
+    #[test]
+    fn resolve_uses_region_for_matching_mips_of_different_bases() {
+        let dst = resolve_texture(512, 256, 3, 2, 1);
+        let src = resolve_texture(256, 128, 1, 2, 4);
+        // Slice 1, mip 1 of the destination matches slice 1 of the MSAA source.
+        assert_eq!(
+            resolve_dispatch(&dst, [3, 2, 1], 4, &src, [1, 2, 1], 1),
+            region(256, 128)
+        );
+    }
+
+    #[test]
+    fn resolve_uses_full_for_matching_bases_and_selected_slices() {
+        let dst = resolve_texture(512, 256, 3, 3, 1);
+        let src = resolve_texture(512, 256, 1, 3, 4);
+        assert_eq!(
+            resolve_dispatch(&dst, [3, 3, 1], 6, &src, [1, 3, 1], 1),
+            Ok(ResolveDispatch::Full)
+        );
+    }
+
+    #[test]
+    fn resolve_uses_region_for_different_array_sizes() {
+        let dst = resolve_texture(128, 64, 1, 1, 1);
+        let src = resolve_texture(128, 64, 1, 2, 4);
+        assert_eq!(
+            resolve_dispatch(&dst, [1, 1, 1], 0, &src, [1, 2, 1], 1),
+            region(128, 64)
+        );
+    }
+
+    #[test]
+    fn resolve_clips_each_axis_to_the_smaller_extent() {
+        let dst = resolve_texture(256, 64, 1, 1, 1);
+        let src = resolve_texture(128, 128, 1, 1, 4);
+        assert_eq!(
+            resolve_dispatch(&dst, [1; 3], 0, &src, [1; 3], 0),
+            region(128, 64)
+        );
+    }
+
+    #[test]
+    fn resolve_requires_msaa_to_single_sample_2d_textures() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+
+        let dst = resolve_texture(128, 64, 1, 1, 1);
+        let src = resolve_texture(128, 64, 1, 1, 4);
+        let volume_dst = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            ..dst
+        };
+        let volume_src = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            ..src
+        };
+        let dispatch = |to, from| resolve_dispatch(to, [1; 3], 0, from, [1; 3], 0);
+        assert_eq!(dispatch(&dst, &src), Ok(ResolveDispatch::Full));
+        assert_eq!(dispatch(&volume_dst, &src), Err("non-Texture2D resource"));
+        assert_eq!(dispatch(&dst, &volume_src), Err("non-Texture2D resource"));
+        assert_eq!(dispatch(&dst, &dst), Err("invalid MSAA sample counts"));
+        assert_eq!(dispatch(&src, &src), Err("invalid MSAA sample counts"));
+    }
+
+    #[test]
+    fn resolve_rejects_extents_outside_rect_range_before_clipping() {
+        let dst = resolve_texture(128, 64, 1, 1, 1);
+        let src = resolve_texture(128, 64, 1, 1, 4);
+        let wide = resolve_texture(i32::MAX as u64 + 1, 64, 1, 1, 1);
+        let tall = resolve_texture(128, i32::MAX as u32 + 1, 1, 1, 4);
+        let dispatch = |to, from| resolve_dispatch(to, [1; 3], 0, from, [1; 3], 0);
+        assert_eq!(dispatch(&dst, &src), Ok(ResolveDispatch::Full));
+        assert_eq!(dispatch(&wide, &src), Err("resolve extent overflow"));
+        assert_eq!(dispatch(&dst, &tall), Err("resolve extent overflow"));
+    }
 
     #[test]
     fn same_subresource_copy_conflicts_enforces_subresource_and_box_overlap() {

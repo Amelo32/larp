@@ -1112,7 +1112,7 @@ pub fn prepare() -> Result<String, String> {
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
-    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = larp_core::switch::on("LARP_DLSS_LOG");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -2001,7 +2001,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let wanted_render = feature_render(ctx.max_render, render, upscale);
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov: f32 = read(desc, 0x1A4);
@@ -2403,4 +2403,25 @@ mod nan_guard_tests {
         assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
         assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
     }
+}
+
+/// The render size a DLSS feature is made for: the context's largest
+/// render size, held to the output (an upscaler never renders more than it
+/// shows, and NGX refuses a feature whose render size is larger than its
+/// output), and never smaller than this dispatch's render size.
+fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|i| max_render[i].min(output[i]).max(render[i]))
+}
+
+#[cfg(test)]
+#[test]
+fn a_feature_renders_at_most_the_output_and_at_least_the_dispatch() {
+    // The usual case: the context's largest render size, under the output.
+    assert_eq!(feature_render([1707, 960], [1280, 720], [2560, 1440]), [1707, 960]);
+    // A context declared larger than its output: held to the output.
+    assert_eq!(feature_render([3840, 2160], [1707, 960], [2560, 1440]), [2560, 1440]);
+    // A dispatch past the context's largest: the dispatch's size.
+    assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
+    // Native: the output.
+    assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
 }

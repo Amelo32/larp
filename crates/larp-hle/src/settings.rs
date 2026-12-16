@@ -532,7 +532,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(larp_gpu::sharpen::DEFAULT)),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::RrPreset => larp_gpu::rr::ask_preset(value.map(|v| v as u32)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -642,7 +642,10 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use extra::{env_chooses, set_by_menu, shader_heap_is};
+pub use extra::{
+    HeapRead, HeapTarget, NV_PROFILE_EXISTING_PROFILE_EXIT, env_chooses, nv_heap_command,
+    set_by_menu, shader_heap_is,
+};
 
 /// The settings set a launcher picks (local change): `LARP_SETTINGS_SET`,
 /// letters, digits, `-` and `_` only; none for the plain files.
@@ -694,6 +697,13 @@ fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
 /// A value of the menu's own file beside `settings`.
 pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
     menu_values(settings).remove(key)
+}
+
+/// Read the menu file once on the first lookup in a startup pass. When
+/// the environment and command line supply every choice, skip the file.
+pub fn menu_reader(settings: &Path) -> impl Fn(&str) -> Option<String> {
+    let values = std::cell::LazyCell::new(move || menu_values(settings));
+    move |key| values.get(key).cloned()
 }
 
 /// The settings file's keys that are the layer's own and no option of the
@@ -805,6 +815,26 @@ mod layer_tests {
     }
 
     #[test]
+    fn startup_reads_the_menu_on_first_use_and_keeps_one_snapshot() {
+        let dir = std::env::temp_dir().join(format!("larp-menu-reader-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let menu = dir.join("menu_style.ini");
+        std::fs::write(&menu, "controls = pad\n").unwrap();
+        let value = super::menu_reader(&settings);
+        std::fs::write(&menu, "controls = mnk\nstream_budget = 512\n").unwrap();
+        let controls = value("controls");
+        std::fs::write(&menu, "stream_budget = 1024\n").unwrap();
+        let budget = value("stream_budget");
+        let next = super::menu_reader(&settings)("stream_budget");
+        std::fs::remove_file(&menu).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(controls.as_deref(), Some("mnk"));
+        assert_eq!(budget.as_deref(), Some("512"));
+        assert_eq!(next.as_deref(), Some("1024"));
+    }
+
+    #[test]
     fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
         let text = file::default_text();
         for key in LAYER_KEYS {
@@ -834,9 +864,48 @@ pub fn console_from_command_line(given: bool) {
 
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
-    let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    save_ini_with(path, text, |temp, destination| std::fs::rename(temp, destination))
+}
+
+/// Publishes a complete INI file using the caller's replacement or first-save policy.
+pub(crate) fn save_ini_with(
+    path: &Path,
+    text: &str,
+    mut publish: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+
+    let mut attempt = 0u64;
+    let (temp, mut file) = loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.{attempt}.new", std::process::id()));
+        let temp = PathBuf::from(name);
+        match std::fs::File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => attempt += 1,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| {
+        // Bound time spent retrying on the input path. Windows scanners can
+        // briefly deny access, sharing or locking during a rename.
+        const RETRY_MS: [u64; 3] = [1, 2, 4];
+        let mut delays = RETRY_MS.into_iter();
+        loop {
+            let Err(error) = publish(&temp, path) else { return Ok(()) };
+            if !cfg!(windows) || !matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+                return Err(error);
+            }
+            let Some(delay) = delays.next() else { return Err(error) };
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    });
+    if result.is_err() || !cfg!(windows) {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -1708,6 +1777,67 @@ mod tests {
         env_values, env_with, file, get, hand_over, legacy_ui_size, lod_hold, lod_say, menu, parse, put,
         apply_draw_scale, lod_want_value, render_scale, scaled_draw_value, state, test_globals,
     };
+
+    // The strength the layer uses where none is set is one the menu offers,
+    // and the one it names as the default.
+    #[test]
+    fn the_sharpening_left_unset_is_the_choice_the_menu_names() {
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").expect("sharpening setting exists");
+        let named = s.target.layer_default().expect("a layer option names its default");
+        let choice = s.choices.iter().find(|c| c.text == named).expect("the default is one of the choices");
+        assert_eq!(choice.value, larp_gpu::sharpen::DEFAULT);
+        assert!(s.choices.iter().any(|c| c.text == "off" && c.value == 0.0), "off stays a choice");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn ini_publication_retries_only_transient_locks_and_reuses_the_staged_file() {
+        let path = std::env::temp_dir().join(format!("larp-ini-retry-{}.ini", std::process::id()));
+        for (code, failures, expected) in [(5, 1, 2), (32, 2, 3), (33, 8, 4), (183, 1, 1)] {
+            let mut attempts = 0;
+            let mut staged = None;
+            let result = super::save_ini_with(&path, "ready", |temp, destination| {
+                assert_eq!(staged.get_or_insert_with(|| temp.to_owned()), temp);
+                assert_eq!(std::fs::read_to_string(temp).unwrap(), "ready");
+                attempts += 1;
+                if attempts <= failures {
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                std::fs::rename(temp, destination)
+            });
+            assert_eq!(attempts, expected);
+            assert!(!staged.unwrap().exists());
+            if failures < expected {
+                result.unwrap();
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn saving_settings_preserves_other_staged_writes_and_cleans_up_failures() {
+        let root = std::env::temp_dir().join(format!("larp-settings-staging-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.ini");
+        let staged = root.join("settings.ini.new");
+        std::fs::write(&staged, "another writer").unwrap();
+        super::save(&path, "first").unwrap();
+        super::save(&path, "second").unwrap();
+        let other = std::fs::read_to_string(&staged).ok();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let blocked = root.join("blocked.ini");
+        std::fs::create_dir(&blocked).unwrap();
+        let error = super::save(&blocked, "ignored");
+        let entries = std::fs::read_dir(&root).unwrap().count();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(other.as_deref(), Some("another writer"));
+        assert_eq!(contents, "second");
+        assert!(error.is_err());
+        assert_eq!(entries, 3);
+    }
 
     #[test]
     fn the_render_scale_left_to_the_title_reads_as_the_console_default() {

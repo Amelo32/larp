@@ -1337,6 +1337,7 @@ dependencies = [
  "larp-mod-api",
  "larp-pe",
  "larp-tracy",
+ "loom",
  "opus-pure",
  "tracing",
  "windows",

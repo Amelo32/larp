@@ -1783,7 +1783,7 @@ fn vsh2_encode_decode_round_trips_all_fields() {
     let (shader, meta) = sample_shader_and_meta();
     let code_key = Some((704, 0x38bf_6bf8_a176_2414));
     let rules = [0x5Au8; 32];
-    let facts = emit::ProgramFacts::from_bits(0b10_0101).expect("valid facts");
+    let facts = emit::ProgramFacts::from_bits(0b110_0101).expect("valid facts");
     let encoded = encode_entry(&shader, &meta, code_key, facts, &rules);
     assert_eq!(&encoded[..4], b"VSH2");
 
@@ -1793,6 +1793,17 @@ fn vsh2_encode_decode_round_trips_all_fields() {
     assert_eq!(decoded.code_key, code_key);
     assert_eq!(decoded.facts, facts);
     assert_eq!(decoded.rules, rules);
+
+    let rules_pos = encoded
+        .windows(32)
+        .position(|w| w == rules)
+        .expect("rules bytes in VSH2");
+    let flags_pos = rules_pos - 44;
+    let mut bad_flags = encoded.clone();
+    let raw_flags = u32::from_le_bytes(bad_flags[flags_pos..flags_pos + 4].try_into().unwrap());
+    assert_eq!(raw_flags >> 8, 0b110_0101);
+    bad_flags[flags_pos..flags_pos + 4].copy_from_slice(&(raw_flags | ((1u32 << 7) << 8)).to_le_bytes());
+    assert!(decode_entry(&bad_flags).is_none());
 
     // Corruptions / older headers must be rejected cleanly.
     let mut bad_magic = encoded.clone();
@@ -1970,9 +1981,22 @@ fn vsh2_cold_miss_returns_in_memory_and_persists_in_background() {
 
     cache.wait_for_writes_for_test();
     assert!(path.is_file(), "background writer must persist VSH2 file on flush");
-    let disk_entry = decode_entry(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(disk_entry.shader, shader);
-    assert_eq!(disk_entry.meta, meta);
+    let reopened = Cache::open(&dir.0).unwrap();
+    let (disk_shader, disk_meta) = cached_with(
+        &reopened,
+        "shader.dxil",
+        &b,
+        true,
+        false,
+        &c,
+        h,
+        larp_shader::emit::Strips::default(),
+        &container,
+        || panic!("must read persisted VSH2 entry from disk"),
+    )
+    .unwrap();
+    assert_eq!(disk_shader, shader);
+    assert_eq!(disk_meta, meta);
 }
 
 fn empty_meta() -> NativeMeta {

@@ -1699,6 +1699,55 @@ pub(super) mod gpu {
             }
         }
 
+        /// The console orders -0 below +0 (RDNA2 ISA, `v_max_f32` / `v_min_f32`): the max of
+        /// two zeros is +0 unless both are -0, the min -0 unless both are +0. A reciprocal of
+        /// the max carries that sign into an infinity, so a max that gives -0 where the console
+        /// gives +0 turns +inf into -inf.
+        ///
+        /// Under `bits = 0` (the emulated form), every backend must match the console's exact
+        /// signed bits. Under `bits = 1` (native DXIL `FMax`/`FMin`), DXIL leaves the zero sign
+        /// of two zeros open on any driver, so only the magnitude is guaranteed.
+        #[test]
+        fn fmax_fmin_bit0_signed_zero_and_rcp_match_rdna2_contract() {
+            const P: u32 = 0x0000_0000; // +0.0
+            const N: u32 = 0x8000_0000; // -0.0
+            const PINF: u32 = 0x7F80_0000;
+            const NINF: u32 = 0xFF80_0000;
+            let cases = [[P, P, 0, 0], [P, N, 0, 0], [N, P, 0, 0], [N, N, 0, 0]];
+            // v0 = op(v1, v2); for the reciprocal, v0 = v_rcp_f32(v_max_f32(v1, v2)).
+            let max = [vop2(0x10, 0, 2, vgpr(1))];
+            let min = [vop2(0x0F, 0, 2, vgpr(1))];
+            let rcp_of_max = [vop2(0x10, 0, 2, vgpr(1)), vop1(0x2A, 0, vgpr(0))];
+            // (name, body, the console's result per case, the result's magnitude)
+            let programs: [(&str, &[u32], [u32; 4], u32); 3] = [
+                ("v_max_f32", &max, [P, P, P, N], 0),
+                ("v_min_f32", &min, [P, N, N, N], 0),
+                ("v_rcp_f32(v_max_f32)", &rcp_of_max, [PINF, PINF, PINF, NINF], PINF),
+            ];
+            for bits in [0, 1] {
+                for (name, body, want, magnitude) in programs {
+                    for (label, got) in eval_shader(bits, body, &cases) {
+                        for ((&[a, b, ..], &g), &w) in cases.iter().zip(&got).zip(&want) {
+                            if bits == 1 {
+                                // DXIL leaves the sign of FMax / FMin of two zeros open on any
+                                // driver, so only the magnitude is the contract for the native form.
+                                assert_eq!(
+                                    g & 0x7FFF_FFFF,
+                                    magnitude,
+                                    "{label} bits={bits} {name} ({a:#010x}, {b:#010x}): got {g:#010x}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    g, w,
+                                    "{label} bits={bits} {name} ({a:#010x}, {b:#010x}): got {g:#010x}, console {w:#010x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         #[test]
         fn legacy_mul_bit1_matches_baseline_across_edge_cases_and_constants() {
             let mut pair_cases = Vec::new();
@@ -2628,6 +2677,334 @@ pub(super) mod gpu {
         .expect("lane pairs");
         assert_eq!(wave, Some(32));
         assert_eq!(emitted.dxil, paired.dxil);
+    }
+
+    fn counter_forms_for(body: &[u32], threads: [u32; 3], wave32: bool) -> (HostShader, HostShader) {
+        let build = |emitted| {
+            let mut compute = test_cs_io(threads);
+            if threads[1] > 1 {
+                compute.rsrc2 |= 1 << 11;
+            }
+            let mut native = cs_native(body, false, compute, true, None, 16);
+            if threads[1] > 1 {
+                let clobber_v1 = vop1(0x001, 1, sgpr(0)).to_le_bytes();
+                assert_eq!(&native.code[12..16], &clobber_v1);
+                native.code.drain(12..16);
+            }
+            let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            if emitted {
+                let shader =
+                    super::super::emit(&no_container(), &native, &p, &st, &io, &res).expect("emit");
+                if let Ok(mut v) =
+                    validator::Validator::load(validator::Validator::default_path().as_deref())
+                {
+                    let mut copy = shader.dxil.clone();
+                    v.validate(&mut copy).expect("DXIL validation failed");
+                }
+                return shader;
+            }
+            let l = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            let shader = HostShader {
+                stage: HwStage::Cs,
+                dxil: l.dxil,
+                user_data: l.user_data,
+                static_samplers: Vec::new(),
+                samplers: l.samplers,
+                root_cbvs: l.root_cbvs,
+                promoted_cbvs: l.promoted_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: res.root_indexed_views.clone(),
+                half_views: l.half_views,
+                half_accesses: l.half_accesses,
+                lds_meetings: l.lds_meetings,
+                constant_reads: l.constant_reads,
+                slot_views: l.slot_views,
+            };
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+            shader
+        };
+        let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+        let forms = (build(false), build(true));
+        lower::TEST_HOST_WAVE32.set(was);
+        forms
+    }
+
+    fn counter_forms(body: &[u32], wave32: bool) -> (HostShader, HostShader) {
+        counter_forms_for(body, [64, 1, 1], wave32)
+    }
+
+    #[test]
+    fn multiple_returning_lds_counter_atomics_take_lane_pairs() {
+        let body = &[
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x4A0C_0181, // v_add_nc_u32 v6, 1, v0
+            0xD880_0008,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xD880_000C,
+            0x0800_0605, // ds_add_rtn_u32 v8, v5, v6 offset:12
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1107, // v_add_nc_u32 v0, v7, v8
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        let (wide, wide_emitted) = counter_forms(body, false);
+        assert_eq!(wide.dxil, wide_emitted.dxil);
+        assert_ne!(split.dxil, emitted.dxil);
+        let native = cs_native(body, false, test_cs_io([64, 1, 1]), true, None, 16);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let (paired, wave) = super::super::lane_pairs(
+            &no_container(),
+            super::super::by_hash::hash(&no_container()),
+            &native,
+            &p,
+        )
+        .expect("lane pairs");
+        assert_eq!(wave, Some(32));
+        assert_eq!(emitted.dxil, paired.dxil);
+    }
+
+    #[test]
+    fn lane_private_returning_lds_atomics_with_float_min_keep_split_form() {
+        let body = &[
+            0x340E_0082, // v_lshlrev_b32 v7, 2, v0 (4 * tid.x)
+            0x7E0A_0280, // v_mov_b32 v5, 0 (unrelated intervening instruction)
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0000,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6
+            0xD848_0000,
+            0x0000_0507, // ds_min_f32 v7, v5 (emits CAS loop refused by lane_pairs)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_eq!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn shared_same_address_returning_lds_atomics_still_take_lane_pairs() {
+        let body = &[
+            0x7E0A_0280, // v_mov_b32 v5, 0 (shared counter address)
+            0xD880_0008,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xD880_0008,
+            0x0800_0605, // ds_add_rtn_u32 v8, v5, v6 offset:8
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1107, // v_add_nc_u32 v0, v7, v8
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_ne!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn shared_distinct_high_byte_offset_lds_atomics_still_take_lane_pairs() {
+        let body = &[
+            0x7E0A_0280, // v_mov_b32 v5, 0 (shared base)
+            0xD880_0000,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:0
+            0xD880_0100,
+            0x0800_0605, // ds_add_rtn_u32 v8, v5, v6 offset:256
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1107, // v_add_nc_u32 v0, v7, v8
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_ne!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn same_address_after_a_register_redefinition_still_takes_lane_pairs() {
+        let body = &[
+            0x7E0A_0200, // v_mov_b32 v5, v0 (lane-private address)
+            0xD880_0008,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0x7E0A_0201, // v_mov_b32 v5, v1
+            0xD880_0008,
+            0x0800_0605, // ds_add_rtn_u32 v8, v5, v6 offset:8
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1107, // v_add_nc_u32 v0, v7, v8
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_ne!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn single_returning_lds_counter_atomic_keeps_two_host_waves() {
+        let body = &[
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0008,
+            0x0700_0005, // ds_add_rtn_u32 v7, v5, v0 offset:8
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0307, // v_mov_b32 v0, v7
+        ];
+        let (split, emitted) = counter_forms(body, true);
+        assert_eq!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn shared_row_strided_counters_in_32x2x1_and_32x1x2_take_lane_pairs() {
+        let body = &[
+            0x340E_0082, // v_lshlrev_b32 v7, 2, v0 (4 * tid.x; repeats across rows)
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0080,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6 offset:128
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        for threads in [[32, 2, 1], [32, 1, 2]] {
+            let (split, emitted) = counter_forms_for(body, threads, true);
+            assert_ne!(emitted.dxil, split.dxil, "threads={threads:?} must pair shared 4*x counters");
+        }
+    }
+
+    #[test]
+    fn private_y_strided_counters_in_1x64x1_keep_split_form() {
+        let body = &[
+            0x340E_0282, // v_lshlrev_b32 v7, 2, v1 (4 * tid.y)
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0000,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6
+            0xD848_0000,
+            0x0000_0507, // ds_min_f32 v7, v5 (emits CAS loop refused by lane_pairs)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split, emitted) = counter_forms_for(body, [1, 64, 1], true);
+        assert_eq!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn private_flattened_32x2x1_counters_keep_split_form() {
+        let body = &[
+            0x340A_0285, // v_lshlrev_b32 v5, 5, v1 (32 * tid.y)
+            0x4A0A_0B00, // v_add_nc_u32 v5, v0, v5 (x + 32 * y)
+            0x340E_0A82, // v_lshlrev_b32 v7, 2, v5 (4 * (x + 32 * y))
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0000,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6
+            0xD848_0000,
+            0x0000_0507, // ds_min_f32 v7, v5 (emits CAS loop refused by lane_pairs)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split, emitted) = counter_forms_for(body, [32, 2, 1], true);
+        assert_eq!(emitted.dxil, split.dxil);
+    }
+
+    #[test]
+    fn private_flattened_32x2x1_v_add_lshl_counters_keep_split_form_and_shared_refuses() {
+        // v_add_lshl_u32 v7, v0, v11, 2 with v11 = 32 * tid.y -> 4 * (x + 32 * y).
+        let private_body = &[
+            0x3416_0285, // v_lshlrev_b32 v11, 5, v1 (32 * tid.y)
+            0xD747_0007,
+            (256u32) | (267u32 << 9) | (130u32 << 18), // v_add_lshl_u32 v7, v0, v11, 2
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0000,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6
+            0xD848_0000,
+            0x0000_0507, // ds_min_f32 v7, v5 (CAS loop refused by lane_pairs)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split, emitted) = counter_forms_for(private_body, [32, 2, 1], true);
+        assert_eq!(emitted.dxil, split.dxil);
+
+        // Shared flat index (4 * (x + x) = 8 * x, collides across y=0/1) must still pair and refuse ds_min_f32.
+        let shared_body = &[
+            0xD747_0007,
+            (256u32) | (256u32 << 9) | (130u32 << 18), // v_add_lshl_u32 v7, v0, v0, 2
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0000,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6
+            0xD848_0000,
+            0x0000_0507, // ds_min_f32 v7, v5
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let native = cs_native(shared_body, false, test_cs_io([32, 2, 1]), true, None, 16);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let shared_res = super::super::emit(&no_container(), &native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE32.set(was);
+        assert!(matches!(shared_res, Err(ShaderError::Unsupported { .. })));
+    }
+
+    #[test]
+    fn exec_masked_lds_address_and_move_take_lane_pairs() {
+        let v_cmp_lt_u32_vcc_v1_v10 = 0x7C00_0000 | (0xC1 << 17) | (10 << 9) | 257;
+        let s_and_saveexec_s20_vcc = 0xBE80_0000 | (20 << 16) | (0x24 << 8) | 106;
+        let s_mov_exec_s20 = 0xBEFE_0414;
+
+        // Masked v_lshlrev_b32 v7, 2, v1 under y < 32.
+        let masked_shift = &[
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0x7E14_02A0, // v_mov_b32 v10, 32
+            v_cmp_lt_u32_vcc_v1_v10,
+            s_and_saveexec_s20_vcc,
+            0x340E_0282, // v_lshlrev_b32 v7, 2, v1 (guarded 4*y)
+            s_mov_exec_s20,
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0100,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6 offset:256
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split, emitted) = counter_forms_for(masked_shift, [1, 64, 1], true);
+        assert_ne!(emitted.dxil, split.dxil, "masked address write must pair");
+
+        // Masked v_mov_b32 v7, v11 after computing v11 = 4*y unconditionally.
+        let masked_move = &[
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0x3416_0282, // v_lshlrev_b32 v11, 2, v1 (4*y)
+            0x7E14_02A0, // v_mov_b32 v10, 32
+            v_cmp_lt_u32_vcc_v1_v10,
+            s_and_saveexec_s20_vcc,
+            0x7E0E_030B, // v_mov_b32 v7, v11 (guarded move)
+            s_mov_exec_s20,
+            0xD880_0000,
+            0x0800_0007, // ds_add_rtn_u32 v8, v7, v0
+            0xD880_0100,
+            0x0900_0607, // ds_add_rtn_u32 v9, v7, v6 offset:256
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x4A00_1308, // v_add_nc_u32 v0, v8, v9
+        ];
+        let (split_mv, emitted_mv) = counter_forms_for(masked_move, [1, 64, 1], true);
+        assert_ne!(emitted_mv.dxil, split_mv.dxil, "masked address move must pair");
     }
 
     /// Lane `n` of a console wave writes `n + v2` to its dword of group memory under a mask, and
@@ -6213,6 +6590,27 @@ pub(super) mod gpu {
             "pure-table raw SRV and raw UAV must both keep the VIEW_LIMIT UMin (nolim={nolim_umins}, lim={lim_umins})"
         );
 
+        // Reads of the pure-table raw SRV wider or narrower than one dword, each
+        // stored to the UAV from byte 0: `s_buffer_load_dwordx4`, `buffer_load_dwordx4`,
+        // and `buffer_load_ubyte` at byte 0 with `buffer_load_ushort` at byte 2.
+        let pure_reading = |load: &[u32], dwords: u8| {
+            let mut code: Vec<u32> = vec![s_mov_b32(1, 0x80), s_mov_b32(3, 0x80)];
+            code.extend_from_slice(&s_load_dwordx4(4, 0));
+            code.extend_from_slice(&s_load_dwordx4(8, 2));
+            code.extend_from_slice(load);
+            code.extend((0..dwords).flat_map(|k| buffer_store_dword(k, 8, 4 * u16::from(k))));
+            code.push(S_ENDPGM);
+            let code = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+            lower_program(&NativeProgram { code, ..pure_native.clone() }).0
+        };
+        let scalar_x4 = {
+            let mut load = smem_buf(0x0A, 12, 4, 0).to_vec();
+            load.extend((0..4u8).map(|k| vop1(0x001, k, sgpr(12 + k))));
+            pure_reading(&load, 4)
+        };
+        let vector_x4 = pure_reading(&mubuf(0x0E, 0, 0, 4, false, 0), 4);
+        let narrow = pure_reading(&[mubuf(0x08, 0, 0, 4, false, 0), mubuf(0x0A, 1, 0, 4, false, 2)].concat(), 2);
+
         // 2. Mixed Table + ResourceHeap `Source::Phi` (`!through_tables(src, true)`):
         //    MUST fall back cleanly to `t253` (`SLOT_SHIFTS`) with `index & 0xCFFF_FFFF`.
         let mut mixed_words: Vec<u32> = vec![s_mov_b32(3, 0x80), s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
@@ -6305,6 +6703,18 @@ pub(super) mod gpu {
         //    - A raw SRV list word past the heap reads the null view (slot 15 a null SRV
         //      while `null_srv_at_limit` is set, else a null UAV)
         let null_srv_at_limit = std::cell::Cell::new(false);
+        // Dword `b / 4` of the SRVs' buffer holds `b` in its low half; the rest is zero.
+        const SRC_DATA: [u32; 8] = [
+            0x1111_0000,
+            0x2222_0004,
+            0x3333_0008,
+            0x4444_000C,
+            0x5555_0010,
+            0x6666_0014,
+            0x7777_0018,
+            0x8888_001C,
+        ];
+        let src_dword = |byte: u32| SRC_DATA.get(byte as usize / 4).copied().unwrap_or(0);
         let run_p3c1 = |host: &Host,
                         shader: &HostShader,
                         t252_words: &[u32],
@@ -6332,16 +6742,7 @@ pub(super) mod gpu {
                 let src_buf = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                 let mut p = std::ptr::null_mut();
                 src_buf.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-                let src_data: [u32; 8] = [
-                    0x1111_0000,
-                    0x2222_0004,
-                    0x3333_0008,
-                    0x4444_000C,
-                    0x5555_0010,
-                    0x6666_0014,
-                    0x7777_0018,
-                    0x8888_001C,
-                ];
+                let src_data = SRC_DATA;
                 std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
                 std::ptr::copy_nonoverlapping(src_data.as_ptr(), p.cast::<u32>(), src_data.len());
                 src_buf.Unmap(0, None);
@@ -6587,6 +6988,27 @@ pub(super) mod gpu {
             assert_eq!(out[0], 0x5555_0010, "{label}: BYTES_IN_HEAP offset 16 mismatch");
             assert_eq!(sentinel, 0xDEAD_BEEF);
 
+            // Bits 28..29 (`BYTES_PLACE`) start the bytes 4, 8 or 12 bytes into their unit,
+            // for every width of read.
+            for (units, place) in [(0u32, 1u32), (0, 2), (0, 3), (1, 1), (1, 3)] {
+                let word = super::super::BYTES_IN_HEAP | place << 28 | units;
+                let byte = 16 * units + 4 * place;
+                let case = format!("{label} BYTES_IN_HEAP units {units} place {place}");
+                let run = |shader: &HostShader| {
+                    let (out, sentinel) = run_p3c1(&host, shader, &[word, 1], &poison_t253, 0, 0)
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert_eq!(sentinel, 0xDEAD_BEEF, "{case}: sentinel corrupted");
+                    out
+                };
+                assert_eq!(run(&pure_shader)[0], src_dword(byte), "{case}: scalar dword");
+                let want4: Vec<u32> = (0..4).map(|k| src_dword(byte + 4 * k)).collect();
+                assert_eq!(run(&scalar_x4)[..4], want4[..], "{case}: scalar dwordx4");
+                assert_eq!(run(&vector_x4)[..4], want4[..], "{case}: vector dwordx4");
+                let out = run(&narrow);
+                assert_eq!(out[0], src_dword(byte) & 0xFF, "{case}: ubyte at byte 0");
+                assert_eq!(out[1], src_dword(byte) >> 16, "{case}: ushort at byte 2");
+            }
+
             // Pure-table raw UAV t253 shift = 8 under a stale packed 4 (writes byte 8 -> out[2],
             // leaves out[0] and out[1] == 0).
             let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, (1 << 28) | 1], &[0, 8, 12, 12], 0, 0)
@@ -6648,6 +7070,16 @@ pub(super) mod gpu {
             )
             .unwrap_or_else(|e| panic!("{label} mixed BYTES_IN_HEAP arm: {e}"));
             assert_eq!(out_inheap[0], 0x5555_0010, "{label}: mixed Phi BYTES_IN_HEAP arm mismatch");
+            let (out_placed, _) = run_p3c1(
+                &host,
+                &mixed_shader,
+                &[super::super::BYTES_IN_HEAP | 2 << 28 | 1, 1],
+                &mixed_t253,
+                1,      // s0 != 0 -> Table arm, units 1 place 2 -> slot 14 byte 24
+                3 * 32,
+            )
+            .unwrap_or_else(|e| panic!("{label} mixed placed BYTES_IN_HEAP arm: {e}"));
+            assert_eq!(out_placed[0], src_dword(24), "{label}: mixed Phi BYTES_IN_HEAP place 2 mismatch");
 
             // A raw SRV list word whose slot lies past the heap (a read one entry past a
             // list finds whatever the title keeps there) reads the null view at

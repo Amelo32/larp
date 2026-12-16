@@ -3155,12 +3155,12 @@ fn first_other_code<'a>(base: usize, fs: &[&'a larp_game::hooks::Function]) -> O
     })
 }
 
-/// Whether [`own_upscaler_sizes`] places its detours. Not placed: with the
-/// upscaler off and the render scale at 1/1, the title rendering and
-/// resolving at the whole output (2560x1440 of a 2560x1440 output, RTX
-/// 5080, build 1.0.2.1) read address 0xc at title+0xbfb84c about two seconds
-/// after start, on every start, since the setting is kept. The title's own
-/// two thirds started every time before the detours.
+/// Whether [`own_upscaler_sizes`] places its detours. Not placed: the title
+/// sizes its own upscaler's resources for two thirds of the output, and
+/// rendering and resolving at the whole output (render scale 1/1 with the
+/// upscaler off) makes it read through a null pointer at title+0xbfb84c
+/// right after start; the setting is kept, so every later start does too.
+/// Placed again once a size the title has room for is known.
 const PLACE_OWN_SIZES: bool = false;
 
 /// Detours the title's own upscaler's render and resolve sizes in the

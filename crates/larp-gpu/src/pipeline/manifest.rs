@@ -68,6 +68,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PIPELINE_WAIT_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
+    // Host-only pipeline compile scheduling and post-warmup DXIL memory
+    // release: neither alters shader translations or PSO descriptions, so A/B
+    // toggling either keeps the warm manifest.
+    "LARP_RELEASE_SHADER_CODE",
+    "LARP_TITLE_COMPILE_LIMIT",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
@@ -78,6 +83,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_TEXTURES_IN_HEAPS",
     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
     "LARP_ALIAS_SHARE",
+    // Copy-list submission strategy only; it changes no pipeline description or translation.
+    "LARP_COPY_ENHANCED_BARRIER",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
@@ -86,13 +93,20 @@ const RUNTIME_ONLY: &[&str] = &[
     // single graphics queue. Present timing only; no pipeline's description
     // or translation follows from it.
     "LARP_FG_MIDFRAME",
+    // Whether Streamline's swap chain presents on its own direct queue
+    // (`slfg` `own_present_queue`): queue and present synchronization only;
+    // no pipeline's description or translation follows from it.
+    "LARP_SL_PRESENT_QUEUE",
     "LARP_SWEEP_SETTLE",
     "LARP_INLINE_SMALL_COPIES",
     "LARP_UMA_SINGLE_COPY",
-    // How many unused mip levels are kept (`mips` `kept_cap`): a residency
-    // ceiling. A texture is made with the same description at any ceiling,
-    // so no pipeline's description or translation follows from it.
+    // How many unused mip levels are kept (`mips` `kept_cap`) and whether low
+    // Windows commit headroom trims them and empty texture heaps
+    // (`commit_pressure`): residency ceilings only. A texture is made with the
+    // same description at any ceiling, so no pipeline's description or
+    // translation follows from either.
     "LARP_KEPT_MIPS_MB",
+    "LARP_COMMIT_PRESSURE",
     "LARP_FSR_VERSION",
     "LARP_STALL_S",
     "LARP_STACKS",
@@ -130,6 +144,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
     "LARP_SMOOTH_STEERING",
+    // The water disturbers' order (`larp_hle::water_order`): hooks on the
+    // title's CPU code that order its disturber records and count reads. It
+    // reaches no pipeline's description, and its off and on runs must start
+    // from the same warm manifest to be compared at all.
+    "LARP_WATER_DISTURBER_ORDER",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
@@ -139,6 +158,61 @@ const RUNTIME_ONLY: &[&str] = &[
     // a fixed flight over the city and changes no pipeline description or
     // shader translation, so benchmark runs keep the warm manifest.
     "LARP_BENCH_ROUTE",
+    // Host-runtime knobs, none reaching a pipeline's description or a
+    // translation's settings: `LARP_DESCRIPTOR_STRIPES` picks the descriptor
+    // slot locks (`descriptor::host`), `LARP_COPY_MEMO` memoizes a list's
+    // shadow lookups (`descriptor::host`), and
+    // `LARP_OPT_SKIP_UNTOUCHED_LISTS` skips submitting a title list given
+    // back with nothing recorded (`host`). An A/B of any of them keeps the
+    // warm manifest.
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_COPY_MEMO",
+    "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+    // Start options of the settings menu that `larp run` sets from the
+    // menu's file: the performance panel and its look (`overlay`), the
+    // advisor, the picture's stretch (`planes`), the window's display mode
+    // (the presenter; Alt+Enter keeps it for the next start), and the
+    // DualSense and haptics options (`larp_hle`'s input module). The overlay
+    // and the planes make their own pipelines on the device, apart from the
+    // title's pipelines and their blobs, so none of these reaches a title
+    // pipeline's description or a translation's settings. In the identity,
+    // each change of one of them in the menu threw the warm manifest away at
+    // the next start. The menu's frame-generation options stay in it.
+    "LARP_PERF_OVERLAY",
+    "LARP_PANEL_SCALE",
+    "LARP_PANEL_CORNER",
+    "LARP_PANEL_OPACITY",
+    "LARP_PANEL_COLOR",
+    "LARP_PANEL_SMALL_DETAIL",
+    "LARP_NO_ADVISOR",
+    "LARP_STRETCH",
+    "LARP_DISPLAY_MODE",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_DS_HAPTICS",
+    "LARP_HAPTICS_GAIN_DB",
+    // Host-runtime fast-path optimizations and fence-wait detours (`perf_flags`):
+    // they alter host list scheduling, view mirroring, copy batching and heap
+    // table lookup caching, never a pipeline's description or translation.
+    "LARP_OPT_COPY_BATCH",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_OPT_LIST_REUSE",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_FENCE_WAIT",
+    "LARP_FAST_HEAP_TABLES",
+    // Telemetry counters and periodic diagnostics (`shadow`, `sessionwatch`).
+    "LARP_OWNED_COPY_STATS",
+    "LARP_SESSION_WATCH",
+    // WDDM residency priority tagging (`residency`): only selects priority
+    // tiers on existing allocations; resource and PSO descriptions stay equal.
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_RESIDENCY_ALIAS_POOL",
+    // HLE working-set accounting (`xmem`) and movie-skip hooks (`bink`): never
+    // reach GPU pipeline creation or shader translation.
+    "LARP_TITLE_MEMORY",
+    "LARP_SKIP_INTRO",
+    "LARP_SKIP_BINK",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1023,7 +1097,7 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
-fn affects_blobs(key: &OsStr) -> bool {
+pub(super) fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
@@ -1145,7 +1219,8 @@ mod tests {
         let vars = [
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
-            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
+            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_RELEASE_SHADER_CODE",
+            "LARP_TITLE_COMPILE_LIMIT", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
             "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
@@ -1169,18 +1244,64 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "0"),
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
+            ("LARP_COPY_ENHANCED_BARRIER", "0"),
+            ("LARP_RELEASE_SHADER_CODE", "0"),
+            ("LARP_TITLE_COMPILE_LIMIT", "0"),
+            ("LARP_COPY_ENHANCED_BARRIER", "1"),
             ("LARP_FG_MIDFRAME", "1"),
             ("LARP_FG_MIDFRAME", "0"),
+            ("LARP_SL_PRESENT_QUEUE", "1"),
+            ("LARP_SL_PRESENT_QUEUE", "0"),
             ("LARP_KEPT_MIPS_MB", "512"),
             ("LARP_KEPT_MIPS_MB", "0"),
             ("LARP_BENCH_ROUTE", "downtown"),
             ("LARP_BENCH_ROUTE", "0"),
+            ("LARP_COMMIT_PRESSURE", "0"),
+            ("LARP_COMMIT_PRESSURE", "1"),
+            ("LARP_DESCRIPTOR_STRIPES", "0"),
+            ("LARP_DESCRIPTOR_STRIPES", "1"),
+            ("LARP_COPY_MEMO", "0"),
+            ("LARP_COPY_MEMO", "1"),
+            ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
+            ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
+            ("LARP_OPT_COPY_BATCH", "0"),
+            ("Larp_Opt_Copy_Batch", "1"),
+            ("LARP_OPT_VIEW_MIRROR", "0"),
+            ("LARP_OPT_VIEW_MIRROR", "1"),
+            ("LARP_OPT_LIST_REUSE", "0"),
+            ("LARP_OPT_LIST_REUSE", "1"),
+            ("LARP_OPT_RELEASE_HELD", "0"),
+            ("LARP_OPT_RELEASE_HELD", "1"),
+            ("LARP_OPT_FENCE_WAIT", "0"),
+            ("LARP_OPT_FENCE_WAIT", "1"),
+            ("LARP_FAST_HEAP_TABLES", "0"),
+            ("LARP_FAST_HEAP_TABLES", "1"),
+            ("LARP_OWNED_COPY_STATS", "0"),
+            ("LARP_OWNED_COPY_STATS", "1"),
+            ("LARP_SESSION_WATCH", "0"),
+            ("LARP_SESSION_WATCH", "1"),
+            ("LARP_RESIDENCY_PRIORITY", "0"),
+            ("LARP_RESIDENCY_PRIORITY", "1"),
+            ("LARP_RESIDENCY_ALIAS_POOL", "0"),
+            ("LARP_RESIDENCY_ALIAS_POOL", "1"),
+            ("LARP_TITLE_MEMORY", "process"),
+            ("LARP_TITLE_MEMORY", "title"),
+            ("LARP_SKIP_INTRO", "0"),
+            ("LARP_SKIP_INTRO", "1"),
+            ("LARP_SKIP_BINK", "0"),
+            ("LARP_SKIP_BINK", "all"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
+        // Boundary check: longer prefix-sharing names and description switches still invalidate.
+        for longer in ["LARP_OPT_COPY_BATCH_2", "LARP_SESSION_WATCH_2", "LARP_SKIP_INTRO_2", "LARP_SAFE_MODE"] {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(longer), OsString::from("1"))].into_iter()));
+            assert!(decode(&bytes, &changed.identity()).is_none(), "{longer} should change the identity");
         }
     }
 
@@ -1238,6 +1359,45 @@ mod tests {
         assert!(decode(&bytes, &changed.identity()).is_none());
     }
 
+    /// The settings menu's start options (the values `larp run` sets from
+    /// the menu's file) change only the overlay, the presenter's window and
+    /// input, so changing one in the menu keeps the warm manifest at the
+    /// next start. A description input still changes the identity.
+    #[test]
+    fn settings_menu_start_options_keep_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for (key, value) in [
+            ("LARP_PERF_OVERLAY", "mini"),
+            ("LARP_PERF_OVERLAY", "medium"),
+            ("LARP_PANEL_SCALE", "150"),
+            ("LARP_PANEL_CORNER", "bottom-right"),
+            ("LARP_PANEL_OPACITY", "0"),
+            ("LARP_PANEL_COLOR", "navy"),
+            ("LARP_PANEL_SMALL_DETAIL", "0"),
+            ("LARP_NO_ADVISOR", "1"),
+            ("LARP_STRETCH", "1"),
+            ("LARP_DISPLAY_MODE", "borderless"),
+            ("LARP_DS_TRIGGERS", "0"),
+            ("LARP_DS_TRIGGER_STRENGTH", "weak"),
+            ("LARP_DS_LIGHTBAR", "red"),
+            ("LARP_DS_HAPTICS", "0"),
+            ("LARP_HAPTICS_GAIN_DB", "10"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(recording.identity(), base.identity(), "{key}={value} changed the identity");
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
+        let mut changed = base.clone();
+        changed.env.extend(blob_env(
+            [("LARP_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        assert!(decode(&bytes, &changed.identity()).is_none());
+    }
+
     /// The stall, stack-dump and watchdog switches only change what a run
     /// reports or whether the title's watchdog may end it, so turning one on
     /// for a diagnostic run keeps the normal run's manifest, and the other
@@ -1266,6 +1426,24 @@ mod tests {
             ("LARP_FSR_VERSION", "3.1"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// The water disturbers' order switch hooks title CPU code only, so its
+    /// off, on and probe runs share one warm manifest and can be compared. A
+    /// description input still changes the identity.
+    #[test]
+    fn water_order_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0", "probe"] {
+            assert_eq!(with(Some(("LARP_WATER_DISTURBER_ORDER", value))), base, "LARP_WATER_DISTURBER_ORDER={value}");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
@@ -1427,8 +1605,8 @@ mod tests {
         let scope = [15u8; SCOPE];
         let entries = vec![(name(1), scope, name(2)), (name(3), scope, name(4))];
         let f0 = larp_shader::emit::ProgramFacts::from_bits(0).unwrap();
-        let f_all = larp_shader::emit::ProgramFacts::from_bits(0b11_1111).unwrap();
-        let f_mix = larp_shader::emit::ProgramFacts::from_bits(0b10_1010).unwrap();
+        let f_all = larp_shader::emit::ProgramFacts::from_bits(0b111_1111).unwrap();
+        let f_mix = larp_shader::emit::ProgramFacts::from_bits(0b101_1010).unwrap();
         let facts = vec![
             ([0x33u8; 32], None, f0),
             ([0x11u8; 32], Some((128u32, 0xDEAD_BEEF_CAFE_BABE)), f_all),
@@ -1484,7 +1662,7 @@ mod tests {
         assert_eq!(decode_full(&bad_has_code, &identity), None);
 
         let mut bad_facts_bits = bytes.clone();
-        bad_facts_bits[first_fact + 45] = 1 << 6;
+        bad_facts_bits[first_fact + 45] = 1 << 7;
         assert_eq!(decode_full(&bad_facts_bits, &identity), None);
     }
 

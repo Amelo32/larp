@@ -408,8 +408,9 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for. `built` lists the build's base DXIL
-/// filenames, one per line, for diagnosing an incomplete default folder.
+/// which names the folders looked for. `built` lists the build's base replacement
+/// filenames (`.dxil`, `.views`, and `.interface`), one per line, for diagnosing
+/// an incomplete default folder.
 pub fn open(built: &str) -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
@@ -426,7 +427,7 @@ pub fn open(built: &str) -> Result<(), String> {
                     let packaged = std::env::current_exe().is_ok_and(|exe| is_packaged_folder(&dir, &exe));
                     (dir, if packaged { built } else { "" })
                 }
-                None => (folder()?, built),
+                None => (folder(built)?, built),
             };
             read(&dir, expected).map(compact)
         })
@@ -473,13 +474,13 @@ fn is_packaged_folder(dir: &Path, exe: &Path) -> bool {
     dir == beside || matches!((dir.canonicalize(), beside.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// The first default replacement folder that exists.
-fn folder() -> Result<PathBuf, String> {
+/// Pick a default replacement folder for this build.
+fn folder(built: &str) -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked = candidates(at);
-    let taken = first_folder(&looked).ok_or_else(|| {
+    let taken = first_folder(&looked, built).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
             "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
@@ -518,9 +519,50 @@ fn candidates(at: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The first of `looked` that is a folder.
-fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
-    looked.iter().find(|d| d.is_dir()).cloned()
+/// A copy of shaders/replace beside a Cargo executable can hide the compiled
+/// set and leave ray traced shadows and reflections missing. Only step past
+/// sources to a complete target/shader-replace, never past a compiled override.
+fn first_folder(looked: &[PathBuf], built: &str) -> Option<PathBuf> {
+    let first = looked.iter().find(|d| d.is_dir())?;
+    if let [beside, output, ..] = looked
+        && first == beside
+        && output.parent()?.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target"))
+        && built.lines().any(|name| name.ends_with(".dxil"))
+        && sources_only(beside)
+        && output_has_all(output, built)
+    {
+        return Some(output.clone());
+    }
+    Some(first.clone())
+}
+
+fn output_has_all(output: &Path, built: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(output) else { return false };
+    let mut files = std::collections::HashSet::new();
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        if std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) {
+            files.insert(entry.file_name());
+        }
+    }
+    built.lines().all(|name| files.contains(std::ffi::OsStr::new(name)))
+}
+
+fn sources_only(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let mut source = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let Ok(meta) = std::fs::metadata(entry.path()) else { return false };
+        if !meta.is_file() {
+            continue;
+        }
+        if entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil")) {
+            return false;
+        }
+        source |= entry.file_name().to_str().is_some_and(is_hlsl);
+    }
+    source
 }
 
 /// The sets that exist and are not `taken`: the candidates after it, and the
@@ -578,8 +620,9 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let bundled = !expected.is_empty();
     for path in paths {
-        match load(&path) {
+        match load(&path, bundled) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
@@ -640,7 +683,9 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants_with(dir, &mut files, &mut refused, cfg!(feature = "diagnostics"), |path, base, label, refused| {
+        load_variant(path, base, label, refused, bundled)
+    });
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -658,11 +703,11 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
     Ok(files)
 }
 
-fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64, bundled: bool) -> Option<File> {
     if !path.is_file() {
         return None;
     }
-    match load(path) {
+    match load(path, bundled) {
         Ok((_, mut variant)) => {
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
@@ -692,12 +737,6 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
-    attach_variants_with(dir, files, refused, cfg!(feature = "diagnostics"), load_variant);
-}
-
-/// [`attach_variants`] for a build known to be a diagnostics build or not,
-/// reading each variant file through `load_variant`.
 fn attach_variants_with(
     dir: &Path,
     files: &mut HashMap<(String, &'static str), File>,
@@ -771,6 +810,27 @@ fn an_older_package_reports_only_the_missing_built_shaders() {
     assert_eq!(missing_built_replacements(&built, &paths), [second]);
     paths.push(PathBuf::from("bin").join(second));
     assert!(missing_built_replacements(&built, &paths).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn missing_built_replacements_reports_missing_sidecars() {
+    let dxil = "1aa247ed3653b616.compute.dxil";
+    let views = "1aa247ed3653b616.compute.views";
+    let iface = "e4a9f58e3acfcf7b.compute.interface";
+    let iface_dxil = "e4a9f58e3acfcf7b.compute.dxil";
+    let built = format!("{dxil}\n{views}\n{iface_dxil}\n{iface}");
+
+    let only_dxil = vec![PathBuf::from("bin").join(dxil), PathBuf::from("bin").join(iface_dxil)];
+    assert_eq!(missing_built_replacements(&built, &only_dxil), [views, iface]);
+
+    let complete = vec![
+        PathBuf::from("bin").join(dxil),
+        PathBuf::from("bin").join(views),
+        PathBuf::from("bin").join(iface_dxil),
+        PathBuf::from("bin").join(iface),
+    ];
+    assert!(missing_built_replacements(&built, &complete).is_empty());
 }
 
 /// Whether `name` is an HLSL source, by its extension in any case.
@@ -940,9 +1000,23 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// Returns whether a custom file needed an in-memory digest repair.
+fn check_digest(bytes: &mut [u8], bundled: bool) -> Result<bool, String> {
+    let digest = larp_shader::emit::container_digest(bytes);
+    let stored = bytes.get_mut(4..20).ok_or("missing DXIL digest")?;
+    if stored == digest {
+        return Ok(false);
+    }
+    if bundled {
+        return Err("invalid DXIL digest, restore shader-replace from the matching release".to_owned());
+    }
+    stored.copy_from_slice(&digest);
+    Ok(true)
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -964,11 +1038,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     }
     let bindings = bindings(&c)?;
     let native_16bit = uses_native_16bit(&c);
-    let digest = larp_shader::emit::container_digest(&bytes);
-    let digest_set = bytes[4..20] != digest;
-    if digest_set {
-        bytes[4..20].copy_from_slice(&digest);
-    }
+    let digest_set = check_digest(&mut bytes, bundled)?;
     let file = File {
         path: path.to_owned(),
         bytes,
@@ -1017,6 +1087,10 @@ fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
 /// version 1 (24-byte records) then the resource kind and flags).
 fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
+    psv_bindings(psv)
+}
+
+fn psv_bindings(psv: &[u8]) -> Result<Vec<Binding>, String> {
     let word = |at: usize| {
         psv.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -1030,6 +1104,10 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let stride = word(8 + info)? as usize;
     if stride < 16 {
         return Err(format!("PSV0 resource records of {stride} bytes"));
+    }
+    // The last record must include even the fields the host does not read.
+    if count > psv.len().saturating_sub(12 + info) / stride {
+        return Err("PSV0 resource table extends past the part".to_owned());
     }
     (0..count)
         .map(|i| {
@@ -1633,6 +1711,30 @@ mod tests {
 
     const NAME: &str = "191ecaed66eea3b1.compute.dxil";
 
+    #[test]
+    fn corrupt_bundled_shader_is_rejected_without_rewriting_its_digest() {
+        let mut bytes = [0u8; 32];
+        let digest = larp_shader::emit::container_digest(&bytes);
+        bytes[4..20].copy_from_slice(&digest);
+        assert_eq!(super::check_digest(&mut bytes, true), Ok(false));
+        bytes[31] ^= 1;
+        assert!(super::check_digest(&mut bytes, true).is_err());
+        assert_eq!(&bytes[4..20], &digest);
+        assert_eq!(super::check_digest(&mut bytes, false), Ok(true));
+        assert_eq!(super::check_digest(&mut bytes, true), Ok(false));
+    }
+
+    #[test]
+    fn psv_requires_the_entire_declared_record_including_flags() {
+        let mut bytes = [0u8; 36];
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(super::psv_bindings(&bytes).unwrap().len(), 1);
+        assert!(super::psv_bindings(&bytes[..35]).is_err());
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(super::psv_bindings(&bytes).is_err());
+    }
+
     /// Attaches the variants of one replacement whose folder holds the files
     /// `present` (paths relative to the folder). Returns the file with its
     /// variants and every path the attach tried to read.
@@ -1735,6 +1837,78 @@ mod tests {
     }
 
     #[test]
+    fn sources_beside_the_executable_do_not_hide_a_complete_build() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-sources-{}-{unique}", std::process::id()));
+        let target = root.join("target");
+        let output = target.join("shader-replace");
+        let dxil = "002e93a6cc2aa355.compute.dxil";
+        let views = "002e93a6cc2aa355.compute.views";
+        let built = format!("{dxil}\n{views}");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join(dxil), []).unwrap();
+        for profile in ["release", "triple/debug"] {
+            let looked = super::candidates(&target.join(profile));
+            let beside = &looked[0];
+            let pick = || super::first_folder(&looked, &built).unwrap();
+            std::fs::create_dir_all(beside).unwrap();
+            std::fs::write(beside.join("shader.HLSL"), []).unwrap();
+            assert_eq!(&pick(), beside); // Missing sidecar.
+            std::fs::write(output.join(views), []).unwrap();
+            assert_eq!(pick(), output);
+            std::fs::write(beside.join("custom.dxil"), []).unwrap();
+            assert_eq!(&pick(), beside);
+            std::fs::remove_file(output.join(views)).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fallback_requires_exact_case_outputs_and_ignores_directories() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-sources-case-{}-{unique}", std::process::id()));
+        let target = root.join("target");
+        let output = target.join("shader-replace");
+        let dxil = "002e93a6cc2aa355.compute.dxil";
+        let views = "002e93a6cc2aa355.compute.views";
+        let iface = "002e93a6cc2aa355.compute.interface";
+        let built = format!("{dxil}\n{views}\n{iface}");
+        std::fs::create_dir_all(&output).unwrap();
+
+        let looked = super::candidates(&target.join("release"));
+        let beside = &looked[0];
+        let pick = || super::first_folder(&looked, &built).unwrap();
+
+        // Lone archive.HLSL directory with no source files keeps `beside`.
+        std::fs::create_dir_all(beside.join("archive.HLSL")).unwrap();
+        std::fs::write(output.join(dxil), []).unwrap();
+        std::fs::write(output.join(views), []).unwrap();
+        std::fs::write(output.join(iface), []).unwrap();
+        assert_eq!(&pick(), beside);
+
+        // Real HLSL source + empty archive.DXIL directory falls back to `output`.
+        std::fs::write(beside.join("shader.HLSL"), []).unwrap();
+        std::fs::create_dir_all(beside.join("archive.DXIL")).unwrap();
+        assert_eq!(pick(), output);
+
+        // Case-only rename on DXIL or either sidecar must fail completeness.
+        for (lower, upper) in [
+            (dxil, "002e93a6cc2aa355.compute.DXIL"),
+            (views, "002e93a6cc2aa355.compute.VIEWS"),
+            (iface, "002e93a6cc2aa355.compute.INTERFACE"),
+        ] {
+            std::fs::remove_file(output.join(lower)).unwrap();
+            std::fs::write(output.join(upper), []).unwrap();
+            assert_eq!(&pick(), beside, "case-only rename {upper} must not count as complete");
+            std::fs::remove_file(output.join(upper)).unwrap();
+            std::fs::write(output.join(lower), []).unwrap();
+            assert_eq!(pick(), output);
+        }
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_stale_target_triple_shader_replace_does_not_win_over_the_build_output() {
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let repo = std::env::temp_dir().join(format!("larp-shader-replace-order-{}-{unique}", std::process::id()));
@@ -1743,7 +1917,7 @@ mod tests {
         std::fs::create_dir_all(triple.join("shader-replace")).unwrap();
         std::fs::create_dir_all(triple.join("release")).unwrap();
         std::fs::create_dir_all(&built).unwrap();
-        let found = super::first_folder(&super::candidates(&triple.join("release")));
+        let found = super::first_folder(&super::candidates(&triple.join("release")), "");
         std::fs::remove_dir_all(&repo).unwrap();
         assert_eq!(found, Some(built));
     }
@@ -1786,7 +1960,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("larp-shader-replace-none-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let looked = vec![root.join("bin").join("shader-replace"), root.join("target").join("shader-replace")];
-        let taken = super::first_folder(&looked);
+        let taken = super::first_folder(&looked, "");
         let others = super::other_sets(&root, &looked, Some(&root));
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(taken, None);
