@@ -214,13 +214,15 @@ jobs:
       # runners on one machine never share it): builds are incremental instead of
       # cold, which keeps merge-queue runs inside the queue's check timeout.
       # actions/checkout cleans the workspace, so the folder sits outside it.
+      # bash, as the step above: the runners have Git's bash but not pwsh, and
+      # Windows PowerShell 5.1 would write a byte-order mark into GITHUB_ENV.
       - name: Use a per-runner build folder outside the workspace
         if: steps.filter.outputs.code_changed == 'true'
-        shell: pwsh
+        shell: bash
         run: |
-          $dir = Join-Path 'C:\cargo-target' $env:RUNNER_NAME
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          "CARGO_TARGET_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          dir="C:/cargo-target/${RUNNER_NAME:?}"
+          mkdir -p "$dir"
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
 
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
