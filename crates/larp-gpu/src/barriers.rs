@@ -291,19 +291,47 @@ fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> ((u
 /// the *previous* lists before adding any of its own accesses. Texture uses
 /// need not specify a subresource, so the cut is conservative per host copy.
 /// The new scope remembers every access, including a read with no barrier.
+///
+/// `named` names each host copy once (a list's uses are keyed by it, the
+/// copy back's sources are listed once each): an entry found in the scope is
+/// then a previous list's, so one pass can look and add together. One named
+/// twice could only end a scope early, never miss an end.
 pub(crate) fn scope_cut(
     scope: &mut std::collections::HashMap<usize, bool, impl std::hash::BuildHasher>,
     named: impl IntoIterator<Item = (usize, bool, bool), IntoIter: Clone>,
 ) -> bool {
+    use std::collections::hash_map::Entry;
     let named = named.into_iter();
-    let cut = named.clone().any(|(t, before_none, _)| scope.get(&t).is_some_and(|after_none| *after_none || before_none));
-    if cut {
-        scope.clear();
+    debug_assert!(
+        {
+            let mut seen = std::collections::HashSet::new();
+            named.clone().all(|(t, ..)| seen.insert(t))
+        },
+        "a list names a host copy twice"
+    );
+    for (t, before_none, after_none) in named.clone() {
+        let ends = match scope.entry(t) {
+            Entry::Occupied(mut previous) => {
+                let ends = *previous.get() || before_none;
+                *previous.get_mut() |= after_none;
+                ends
+            }
+            Entry::Vacant(new) => {
+                new.insert(after_none);
+                false
+            }
+        };
+        if ends {
+            // The new scope holds this list's accesses alone: what this
+            // pass added so far goes with the old one.
+            scope.clear();
+            for (t, _, after_none) in named {
+                *scope.entry(t).or_insert(false) |= after_none;
+            }
+            return true;
+        }
     }
-    for (t, _, after_none) in named {
-        *scope.entry(t).or_insert(false) |= after_none;
-    }
-    cut
+    false
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -3112,6 +3140,61 @@ mod tests {
         // But a use after a SyncAfter NONE does.
         assert!(!scope_cut(&mut scope, [(2, false, true)]));
         assert!(scope_cut(&mut scope, [(2, false, false)]));
+    }
+
+    /// The rule of [`scope_cut`] in two passes: the whole list against the
+    /// previous lists, then its own accesses added.
+    fn scope_cut_in_two_passes(scope: &mut std::collections::HashMap<usize, bool>, named: &[(usize, bool, bool)]) -> bool {
+        let cut = named.iter().any(|(t, before_none, _)| scope.get(t).is_some_and(|after_none| *after_none || *before_none));
+        if cut {
+            scope.clear();
+        }
+        for &(t, _, after_none) in named {
+            *scope.entry(t).or_insert(false) |= after_none;
+        }
+        cut
+    }
+
+    #[test]
+    fn scope_cut_matches_the_two_pass_rule_over_random_lists() {
+        // xorshift64: the same lists on every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % below
+        };
+        let (mut cuts, mut kept) = (0, 0);
+        for _ in 0..200 {
+            let mut one = std::collections::HashMap::new();
+            let mut two = std::collections::HashMap::new();
+            for _ in 0..40 {
+                // Up to 12 of 48 textures, each once, in a random order.
+                let mut textures: Vec<usize> = (0..48).collect();
+                let named: Vec<(usize, bool, bool)> = (0..next(13))
+                    .map(|_| {
+                        let t = textures.swap_remove(next(textures.len() as u64) as usize);
+                        (t, next(12) == 0, next(12) == 0)
+                    })
+                    .collect();
+                let cut = scope_cut(&mut one, named.iter().copied());
+                assert_eq!(cut, scope_cut_in_two_passes(&mut two, &named), "{named:?}");
+                assert_eq!(one, two, "{named:?}");
+                if cut { cuts += 1 } else { kept += 1 }
+            }
+        }
+        assert!(cuts > 100 && kept > 100, "both outcomes must be tried: {cuts} cuts, {kept} without");
+    }
+
+    #[test]
+    fn a_cut_found_at_the_last_texture_keeps_only_this_lists_accesses() {
+        let mut scope = std::collections::HashMap::new();
+        assert!(!scope_cut(&mut scope, [(1, false, false), (2, false, true)]));
+        // 1 and 3 are added before 2 shows the cut; 1's entry of the old
+        // scope must not leak its state, nor 2's its SyncAfter NONE.
+        assert!(scope_cut(&mut scope, [(1, false, true), (3, false, false), (2, false, false)]));
+        assert_eq!(scope, std::collections::HashMap::from([(1, true), (3, false), (2, false)]));
     }
 
     fn tex(resource: usize, sub: u32, from: u32, to: u32, flags: u32) -> Texture {
