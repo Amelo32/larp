@@ -1610,7 +1610,7 @@ fn taken(
         Taken::Written
     } else if samples > 1 {
         Taken::Samples
-    } else if target && !typeless(format) {
+    } else if zeroed_by_clear(target, format, samples) {
         Taken::Cleared
     } else if !target && made.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
         Taken::Copied
@@ -1655,9 +1655,13 @@ fn typeless(format: u32) -> bool {
     matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
 }
 
-/// Whether a host format needs a typed view before it can supply a colour clear.
-pub(crate) fn is_typeless_format(format: u32) -> bool {
-    typeless(format)
+/// Whether a pooled texture of host `format` and `samples`, made as a render
+/// target or not (`target`), is given its zeros by a clear in its own format
+/// ([`Taken::Cleared`], [`clear_range`]): the one rule for the route
+/// ([`taken`]), for the textures made to take it ([`clearable_with`]) and for
+/// the clear value they are made with (`crate::resource::pool_clear_value`).
+pub(crate) fn zeroed_by_clear(target: bool, format: u32, samples: u32) -> bool {
+    target && samples == 1 && !typeless(format)
 }
 
 /// Whether a pooled texture of host resource `flags` (the title's `0x1`
@@ -1675,7 +1679,7 @@ fn clearable_with(flags: u32, format: u32, samples: u32, renders: impl Fn(u32) -
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
-    flags & UNORDERED != 0 && flags & (TARGET | DEPTH) == 0 && samples == 1 && !typeless(format) && renders(format)
+    flags & UNORDERED != 0 && flags & (TARGET | DEPTH) == 0 && zeroed_by_clear(true, format, samples) && renders(format)
 }
 
 /// [`clearable_with`] for the host in use: false while there is none.

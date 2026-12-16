@@ -2609,19 +2609,18 @@ fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
     clearable_desc_with(d, crate::barriers::clearable)
 }
 
-/// Match the zero clear recorded on discard for a pooled colour target
-/// unless the title supplied its own optimized clear value.
-fn pool_clear_value(
-    clear_value: Option<[u32; 5]>,
-    pool_flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
-    host_format: u32,
-) -> Option<[u32; 5]> {
-    use windows::Win32::Graphics::Direct3D12::*;
-    clear_value.or_else(|| {
-        (pool_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-            && !pool_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-            && !crate::barriers::is_typeless_format(host_format))
-        .then_some([host_format, 0, 0, 0, 0])
+/// The clear value (format, then colour: [`host_texture`]) of a texture placed
+/// in the alias pool with host description `d`, flags as it is placed with:
+/// the title's own (`title`) where it gave one; else zero in the texture's
+/// format where the layer's clear gives it its zeros
+/// ([`crate::barriers::zeroed_by_clear`]), so that clear is the one the host
+/// made the texture for. None for any other: D3D12 refuses a clear value on a
+/// texture that is no target, and one of a typeless format.
+fn pool_clear_value(title: Option<[u32; 5]>, d: &ResourceDesc) -> Option<[u32; 5]> {
+    const TARGET: u32 = 1;
+    title.or_else(|| {
+        crate::barriers::zeroed_by_clear(d.flags & TARGET != 0, d.format, d.sample_count)
+            .then_some([d.format, 0, 0, 0, 0])
     })
 }
 
@@ -2731,12 +2730,11 @@ fn host_texture(
     // the pool gives it no place, the copy is made as ever, without the
     // flag, and is given its zeros by a copy; so is one the pool's heap
     // refuses below.
-    let flagged = at != 0 && clearable_desc(d).flags != d.flags;
-    let pool_plain = if flagged {
-        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0), ..plain }
-    } else {
-        plain
-    };
+    let pool_d = if at != 0 { clearable_desc(d) } else { d };
+    let pool_plain = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(pool_d.flags as i32), ..plain };
+    // (For the pool's placement alone: the fallbacks below make the texture
+    // without the added flag, where D3D12 refuses a clear value.)
+    let pool_clear = pool_clear_value(clear_value, &pool_d);
     let pool_desc1 = D3D12_RESOURCE_DESC1 { Flags: pool_plain.Flags, ..desc1 };
     let in_pool = if at != 0 { crate::poolheap::texture(at, &pool_plain) } else { None };
     let make = |casts: &[u32]| {
@@ -2745,7 +2743,6 @@ fn host_texture(
         let mut texture: Option<ID3D12Resource> = None;
         if let Some((pool_heap, offset)) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
-            let pool_clear = pool_clear_value(clear_value, pool_desc1.Flags, d.format);
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
@@ -5377,28 +5374,6 @@ mod clearable_desc_tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D12::*;
 
-    #[test]
-    fn a_pooled_uav_gets_a_zero_clear_only_as_a_typed_colour_target() {
-        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        let depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        // R8G8B8A8_UNORM and its typeless family.
-        assert_eq!(pool_clear_value(None, target | uav, 28), Some([28, 0, 0, 0, 0]));
-        assert_eq!(pool_clear_value(None, target, 28), Some([28, 0, 0, 0, 0]));
-        assert_eq!(pool_clear_value(None, uav, 28), None);
-        assert_eq!(pool_clear_value(None, target, 27), None);
-        assert_eq!(pool_clear_value(None, depth, 40), None);
-        assert_eq!(pool_clear_value(None, target | depth, 40), None);
-    }
-
-    #[test]
-    fn the_titles_clear_value_wins_even_for_a_typeless_pool_resource() {
-        let clear = Some([28, 1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()]);
-        for format in [28, 27] {
-            assert_eq!(pool_clear_value(clear, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, format), clear);
-        }
-    }
-
     fn desc(flags: u32) -> ResourceDesc {
         ResourceDesc {
             dimension: 3,
@@ -5434,5 +5409,44 @@ mod clearable_desc_tests {
             false
         });
         assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
+    }
+
+    /// The pool gives a texture the layer clears to zero that clear value in
+    /// the texture's own format, whether the flag was added or the title's.
+    #[test]
+    fn a_pooled_target_with_no_clear_value_is_made_for_the_zero_clear() {
+        const TARGET: u32 = 1;
+        const UNORDERED: u32 = 4;
+        let added = clearable_desc_with(desc(UNORDERED), |_, _, _| true);
+        assert_eq!(pool_clear_value(None, &added), Some([26, 0, 0, 0, 0]));
+        assert_eq!(pool_clear_value(None, &desc(TARGET)), Some([26, 0, 0, 0, 0]));
+        // The texture's format, not a fixed one.
+        assert_eq!(pool_clear_value(None, &ResourceDesc { format: 10, ..added }), Some([10, 0, 0, 0, 0]));
+    }
+
+    /// The title's clear value stands, whatever its format and colour.
+    #[test]
+    fn a_clear_value_of_the_titles_is_never_replaced() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        let colour = [26, 1.0f32.to_bits(), 0.5f32.to_bits(), 0, 1.0f32.to_bits()];
+        assert_eq!(pool_clear_value(Some(colour), &desc(TARGET)), Some(colour));
+        let depth = [40, 1.0f32.to_bits(), 0, 0, 0];
+        assert_eq!(pool_clear_value(Some(depth), &ResourceDesc { format: 39, ..desc(DEPTH) }), Some(depth));
+    }
+
+    /// D3D12 refuses a clear value on a texture that is no target and one of
+    /// a typeless format, and no clear of the layer's zeroes these.
+    #[test]
+    fn a_pooled_texture_the_layer_does_not_clear_gets_no_clear_value() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        const UNORDERED: u32 = 4;
+        let none = |what: &str, d: ResourceDesc| assert_eq!(pool_clear_value(None, &d), None, "{what}");
+        none("no target", desc(UNORDERED));
+        none("no flags", desc(0));
+        none("depth", ResourceDesc { format: 40, ..desc(DEPTH) });
+        none("typeless", ResourceDesc { format: 27, ..desc(TARGET | UNORDERED) });
+        none("several samples", ResourceDesc { sample_count: 4, ..desc(TARGET) });
     }
 }
