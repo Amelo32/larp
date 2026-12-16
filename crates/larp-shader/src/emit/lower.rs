@@ -1171,6 +1171,14 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// Whether one raw read of `n` dwords at a byte offset of at most `off_max`
+/// gives what `n` reads of one dword do: true when the last dword's offset,
+/// `off_max + 4 * (n - 1)`, does not pass 2^32 - 1. Past it the per-dword
+/// offsets wrap; a wide read's components do not.
+fn wide_read_fits(off_max: u32, n: u32) -> bool {
+    u64::from(off_max) + 4 * u64::from(n.saturating_sub(1)) <= u64::from(u32::MAX)
+}
+
 /// Who reads each value of a program, and which descriptors each load's dwords make; built once
 /// per lowering for [`Lower::read_as_numbers`], which asks it at every descriptor load. Walking
 /// the whole program there instead (every phi until nothing changes, then every descriptor and
@@ -5015,16 +5023,60 @@ pub(super) fn push_need_for_test(block: usize) {
     need(block);
 }
 
+/// Scalars that derive from a per-lane or per-host-wave scalar (`per_lane`: a waterfall
+/// loop's first-lane reads and [`super::own_bits`]), through scalar joins and scalar
+/// instructions: what a VGPR or a lane mask gives back to a scalar is a first lane, a lane or
+/// a ballot.
+fn tainted_scalars(p: &Program, per_lane: &[Value]) -> HashSet<Value> {
+    let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
+    let mut tainted: HashSet<Value> = per_lane.iter().copied().collect();
+    let mut changed = !tainted.is_empty();
+    while changed {
+        changed = false;
+        for block in &p.blocks {
+            for phi in &block.phis {
+                if scalar(phi.reg) && phi.args.iter().any(|a| tainted.contains(a)) {
+                    changed |= tainted.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                if inst.reads.iter().any(|r| scalar(r.0) && tainted.contains(&r.1)) {
+                    for w in inst.writes.iter().filter(|w| scalar(w.0)) {
+                        changed |= tainted.insert(w.1);
+                    }
+                }
+            }
+        }
+    }
+    tainted
+}
+
 /// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
 /// written by an instruction every arriving lane runs (no guard), lane by lane, from scalars,
 /// constants and such values; or loaded from an address made of them. The compiler keeps
 /// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
 /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
-pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
+///
+/// `strict` ([`super::w32_barrier_opt`], whose first-lane read takes such a value as the
+/// lane's own): only in blocks every lane runs, not from scalars derived from `per_lane`
+/// ([`tainted_scalars`]), not from an instruction that keeps part of its destination or reads
+/// it, or moves values between lanes, and a `v_cndmask_b32` only on a mask whose bits are
+/// known and alike.
+pub(super) fn lane_uniform(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    per_lane: &[Value],
+    strict: bool,
+) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let tainted = if strict { tainted_scalars(p, per_lane) } else { HashSet::new() };
     let mut same: HashSet<Value> = HashSet::new();
     for b in crate::ir::reverse_postorder(&p.blocks) {
+        if strict && !all.get(b).copied().unwrap_or(false) {
+            continue;
+        }
         let block = &p.blocks[b];
         let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
         for phi in &block.phis {
@@ -5043,10 +5095,39 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
+                    // (the whole dword must be alike, bits the instruction keeps included)
+                    if strict
+                        && (name.starts_with("v_interp_")
+                            || name.contains("movrel")
+                            || name.contains("swaprel")
+                            || name.contains("swizzle")
+                            || name.contains("permute"))
+                    {
+                        continue;
+                    }
+                    // A lane mask is one number, but `v_cndmask_b32` reads its own bit of
+                    // it: the pair's bits must be known and alike, not only the low half.
+                    if strict && name == "v_cndmask_b32" {
+                        let Some(&Operand::Scalar { code, .. }) = v.src.get(2) else { continue };
+                        let Some(lo) = inst.read(Reg::S(code)) else { continue };
+                        let hi = if p.wave64 {
+                            let Some(hi) = inst.read(Reg::S(code + 1)) else { continue };
+                            Some(hi)
+                        } else {
+                            None
+                        };
+                        if st.mask_bits(lo, hi).is_none()
+                            || !same.contains(&lo)
+                            || hi.is_some_and(|h| !same.contains(&h))
+                        {
+                            continue;
+                        }
+                    }
                     let reads_dst = matches!(
                         name,
                         "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
-                    ) || name.starts_with("v_dot");
+                    ) || name.starts_with("v_dot")
+                        || strict && (super::made::partial(name) || name.contains("mac_"));
                     let mut ops = v.src.to_vec();
                     if reads_dst && let Some(dst) = v.dst {
                         ops.push(dst);
@@ -5072,7 +5153,9 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                     // a scalar is one value; a lane mask is not, unless a compare of such values made it
                     Operand::Scalar { code, dwords } if code != NULL => {
                         (code..code.saturating_add(dwords)).all(|c| {
-                            inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                            inst.read(Reg::S(c)).is_none_or(|x| {
+                                !tainted.contains(&x) && (!is_mask(x) || same.contains(&x))
+                            })
                         })
                     }
                     // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
@@ -5131,32 +5214,12 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
     ];
     let n = p.blocks.len();
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    // scalars that derive from a per-lane or per-host-wave scalar (through scalars: what a
-    // VGPR or a lane mask gives back to a scalar is a first lane, a lane or a ballot)
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
-    let mut tainted: HashSet<Value> = per_lane.iter().copied().collect();
+    let tainted = tainted_scalars(p, per_lane);
     let mut def: HashMap<Value, usize> = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
         def.extend(block.phis.iter().map(|phi| (phi.value, b)));
         def.extend(block.insts.iter().flat_map(|i| i.writes.iter().map(move |w| (w.1, b))));
-    }
-    let mut changed = !tainted.is_empty();
-    while changed {
-        changed = false;
-        for block in &p.blocks {
-            for phi in &block.phis {
-                if scalar(phi.reg) && phi.args.iter().any(|a| tainted.contains(a)) {
-                    changed |= tainted.insert(phi.value);
-                }
-            }
-            for inst in &block.insts {
-                if inst.reads.iter().any(|r| scalar(r.0) && tainted.contains(&r.1)) {
-                    for w in inst.writes.iter().filter(|w| scalar(w.0)) {
-                        changed |= tainted.insert(w.1);
-                    }
-                }
-            }
-        }
     }
     // The blocks that can run after block `from` before one of `walls` runs again (the walls
     // themselves where reached).
@@ -5801,11 +5864,122 @@ struct Meetings {
 /// ([`lds_left_out`]).
 #[derive(Default)]
 struct LdsLeft {
-    /// LDS reads in blocks every lane runs, by (IR block, instruction).
+    /// LDS accesses in blocks every lane runs whose meeting is left out, by (IR block,
+    /// instruction): reads where no write lies since the last meeting, and (with
+    /// [`super::w32_barrier_opt`]) the second and later of a run of same-constant full-dword
+    /// writes or of the same return-less commutative atomic.
     reads: HashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
     start: Vec<bool>,
     exit: Vec<bool>,
+}
+
+/// A constant 32-bit word in a register, and where it holds: `None`, in every lane (written
+/// without a guard); `Some((block, guard))`, in the lanes that run under that guard in that
+/// block.
+type ConstWord = (u32, Option<(usize, Bool)>);
+
+/// The registers holding a constant word ([`ConstWord`]): `s_mov_b32` and plain `v_mov_b32` of
+/// an inline constant, a literal, or such a register.
+fn constant_word_values(p: &Program, st: &Structured) -> HashMap<Value, ConstWord> {
+    let mut vals: HashMap<Value, ConstWord> = HashMap::new();
+    let imm = |op: &Operand, inst: &Inst, at: Option<(usize, Bool)>, vals: &HashMap<Value, ConstWord>| {
+        let copied = |v: Option<Value>| {
+            let (k, from) = v.and_then(|v| vals.get(&v).copied())?;
+            (from.is_none() || from == at).then_some((k, at))
+        };
+        match *op {
+            Operand::Const(c) => crate::resource::inline(c).map(|k| (k, at)),
+            Operand::Literal(k) => Some((k, at)),
+            Operand::Scalar { code, dwords: 1 } if code != NULL => copied(inst.read(Reg::S(code))),
+            Operand::Vector { reg, dwords: 1 } => copied(inst.read(Reg::V(reg))),
+            _ => None,
+        }
+    };
+    for b in crate::ir::reverse_postorder(&p.blocks) {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let at = st.guards[b][i].map(|g| (b, g));
+            let entry = match &inst.fields {
+                Fields::Sop { src, .. } if inst.name() == "s_mov_b32" => {
+                    src.first().and_then(|op| imm(op, inst, at, &vals))
+                }
+                Fields::Valu(v)
+                    if inst.name() == "v_mov_b32"
+                        && v.dpp.is_none()
+                        && v.sdwa.is_none()
+                        && v.abs == 0
+                        && v.neg == 0
+                        && !v.clamp
+                        && v.omod == 0 =>
+                {
+                    v.src.first().and_then(|op| imm(op, inst, at, &vals))
+                }
+                _ => None,
+            };
+            if let Some(val) = entry {
+                for &(r, w) in &inst.writes {
+                    if matches!(r, Reg::S(_) | Reg::V(_)) {
+                        vals.insert(w, val);
+                    }
+                }
+            }
+        }
+    }
+    vals
+}
+
+/// The word `k` a full-dword `ds_write*` (not `b8`/`b16`/`d16`) of block `block` under
+/// `guard` writes to every dword, where every lane that runs it writes `k` (its registers hold
+/// it in every lane, or in the lanes under the same guard of the same block). Two such writes
+/// of the same word in a row give the same LDS whichever host wave writes first, whatever
+/// their addresses.
+fn same_const_full_ds_write(
+    block: usize,
+    inst: &Inst,
+    guard: Option<Bool>,
+    consts: &HashMap<Value, ConstWord>,
+) -> Option<u32> {
+    if !matches!(
+        inst.name(),
+        "ds_write_b32" | "ds_write2_b32" | "ds_write_b64" | "ds_write2_b64" | "ds_write_b96" | "ds_write_b128"
+    ) {
+        return None;
+    }
+    let Fields::Ds { gds: false, ref data, .. } = inst.fields else {
+        return None;
+    };
+    let at = guard.map(|g| (block, g));
+    let mut common: Option<u32> = None;
+    for op in data {
+        let Operand::Vector { reg, dwords } = *op else {
+            return None;
+        };
+        for k in 0..dwords {
+            let (word, from) = *consts.get(&inst.read(Reg::V(reg + k))?)?;
+            if from.is_some() && from != at {
+                return None;
+            }
+            if common.is_some_and(|c| c != word) {
+                return None;
+            }
+            common = Some(word);
+        }
+    }
+    common
+}
+
+/// The name of a return-less commutative and associative 32-bit LDS atomic: two of the same
+/// operation in a row give the same LDS in either order of the host waves (a different
+/// operation does not commute with it).
+fn returnless_comm_lds_atomic(inst: &Inst) -> Option<&'static str> {
+    if !matches!(inst.fields, Fields::Ds { gds: false, dst: None, .. }) || !inst.writes.is_empty() {
+        return None;
+    }
+    match inst.name() {
+        op @ ("ds_add_u32" | "ds_min_i32" | "ds_max_i32" | "ds_min_u32" | "ds_max_u32" | "ds_and_b32"
+        | "ds_or_b32" | "ds_xor_b32") => Some(op),
+        _ => None,
+    }
 }
 
 /// What an instruction is to the order of LDS accesses ([`lds_left_out`]).
@@ -5843,18 +6017,26 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
 /// own dwords (`group_sync`) do not count.
+///
+/// `w32_opt` ([`super::w32_barrier_opt`]): also left out, the meeting of a write that follows,
+/// with no other LDS access or meeting between, a same-constant full-dword write of the same
+/// word ([`same_const_full_ds_write`]) or the same return-less commutative atomic
+/// ([`returnless_comm_lds_atomic`]). Such a write still counts as a write: a read after it
+/// keeps its meeting.
 fn lds_left_out(
     p: &Program,
     st: &Structured,
     all: &[bool],
     meet: Option<&[Meetings]>,
     fence_only: &HashSet<usize>,
+    w32_opt: bool,
 ) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
     // each access in such a block gets its own meeting ([`Lower::inst`], `lds_barrier`)
     let own = |b: usize| meet.is_none() || all[b];
+    let consts = if w32_opt { constant_word_values(p, st) } else { HashMap::new() };
     // the instructions of a whole-wave section past its first, which `Lower::inst` does not
     // lower (no meeting is made for them)
     let inside: Vec<HashSet<usize>> = (0..n)
@@ -5879,19 +6061,43 @@ fn lds_left_out(
             }
             dirty = false;
         }
+        // (`w32_opt`) the write right before, with no other LDS access or meeting between: the
+        // word of a same-constant full-dword write, or the name of a return-less atomic
+        let mut last_word: Option<u32> = None;
+        let mut last_atomic: Option<&'static str> = None;
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
-            match lds_use(inst) {
-                LdsUse::Write => dirty = true,
+            let (word, atomic) = match lds_use(inst) {
+                LdsUse::Write if w32_opt && lowered && own(b) => {
+                    let word = same_const_full_ds_write(b, inst, st.guards[b][i], &consts);
+                    let atomic = word.is_none().then(|| returnless_comm_lds_atomic(inst)).flatten();
+                    let repeated = word.is_some_and(|w| last_word == Some(w))
+                        || atomic.is_some_and(|a| last_atomic == Some(a));
+                    if repeated && let Some(l) = left.as_deref_mut() {
+                        l.reads.insert((b, i));
+                    }
+                    dirty = true;
+                    (word, atomic)
+                }
+                LdsUse::Write => {
+                    dirty = true;
+                    (None, None)
+                }
                 LdsUse::Read if lowered && own(b) => {
                     if !dirty && let Some(l) = left.as_deref_mut() {
                         l.reads.insert((b, i));
                     }
                     dirty = false;
+                    (None, None)
                 }
-                LdsUse::Barrier if lowered && all[b] && !fence_only.contains(&b) => dirty = false,
-                _ => {}
-            }
+                LdsUse::Barrier if lowered && all[b] && !fence_only.contains(&b) => {
+                    dirty = false;
+                    (None, None)
+                }
+                LdsUse::Read | LdsUse::Barrier => (None, None),
+                LdsUse::None => (last_word, last_atomic),
+            };
+            (last_word, last_atomic) = (word, atomic);
         }
         if m.exit {
             if !dirty && !m.exit_writes && let Some(l) = left.as_deref_mut() {
@@ -6704,7 +6910,13 @@ pub fn host_uses_wave32() -> bool {
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
-    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    retrying_as_wave32() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+/// Whether this thread is translating a program with the forms for 32 lanes on a host whose
+/// widest waves are 64 ([`with_forced_wave32`]).
+pub(super) fn retrying_as_wave32() -> bool {
+    FORCED_WAVE32.get()
 }
 
 thread_local! {
@@ -7169,7 +7381,7 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet, &fence_only);
+                                lds_left = lds_left_out(p, x.st, blocks, meet, &fence_only, super::w32_barrier_opt());
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -7299,10 +7511,10 @@ impl<'a> Lower<'a> {
             }
             _ => Default::default(),
         };
+        let mut per_lane = x.res.waterfall.reads.clone();
+        per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
         let made_of = match &exchange {
             Some((_, false, all)) if CONSOLE_BRANCHES.get() && !LOCAL_WAVES.get() => {
-                let mut per_lane = x.res.waterfall.reads.clone();
-                per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
                 scalar_made(p, x.st, all, &per_lane)
             }
             _ => Made::default(),
@@ -7395,7 +7607,9 @@ impl<'a> Lower<'a> {
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
+                Some((_, false, all)) if !LOCAL_WAVES.get() => {
+                    lane_uniform(p, x.st, all, &per_lane, super::w32_barrier_opt())
+                }
                 _ => HashSet::new(),
             },
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
@@ -7631,6 +7845,23 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        // One read of all `n` dwords (`LARP_SMEM_VEC`). Past 2^32 the
+        // per-dword offsets wrap to the buffer's start, as the console's
+        // 64-bit address does for a negative offset; one wide read at `off`
+        // would give zeros there instead, so such loads stay per dword.
+        if let (None, Some(h)) = (sub, h)
+            && n > 1
+            && super::smem_vec()
+            && wide_read_fits(self.s.m.known_u32_max(off, 12), n)
+        {
+            let c = self.cur;
+            let r = self.s.raw_buffer_load_i32(c, h, off, (1u8 << n) - 1, 4, proven);
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, k);
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         for k in 0..n {
             let x = match sub {
                 None => {
@@ -17827,10 +18058,18 @@ impl<'a> Lower<'a> {
                     }),
                     _ => true,
                 };
-                if alike && self.alike.is_some() {
-                    // Every lane of the console wave holds the same there (`alike`), inside
-                    // EXEC or not: the first lane's value is this lane's own. No other lane
-                    // is asked, so it does not matter which lanes the host runs together.
+                // Every lane of the console wave holds the same there (`alike`), inside EXEC
+                // or not: the first lane's value is this lane's own. No other lane is asked,
+                // so it does not matter which lanes the host runs together. (With
+                // `LARP_W32_BARRIER_OPT`, `uniform` is the strict [`lane_uniform`], which holds
+                // for every lane of a block all lanes run without a guard.)
+                if alike
+                    && (self.alike.is_some()
+                        || (super::w32_barrier_opt()
+                            && guard.is_none()
+                            && self.all_lanes(self.cur_ir)
+                            && matches!(v.src.first(), Some(Operand::Vector { .. }))))
+                {
                     return int(self, a);
                 }
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1)
@@ -24584,6 +24823,58 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     #[test]
+    fn lane_uniform_checks_the_actual_cndmask_bits() {
+        // Two uniform inputs still yield different values for a raw 0101... selector.
+        for wide in [false, true] {
+            let mut words = vec![s_mov_b32(4, 255), 0x5555_5555, s_mov_b32(5, 128)];
+            words.extend(vop3(0x101, 2, 128, 129, 4)); // v2 = bit(lane, s[4:5]) ? 1 : 0
+            words.extend(vop3(0x0c2, 6, 128, 128, 0)); // v_cmp_eq_u32 s[6:7], 0, 0
+            words.extend(vop3(0x101, 3, 128, 129, 6)); // same inputs, uniform comparison
+            if wide {
+                // Keep the positive control separate: structure drops a low
+                // dword entirely if it is paired with two different highs.
+                words.extend(vop3(0x0c2, 8, 128, 128, 0));
+                words.push(s_mov_b32(9, 128));
+                words.extend(vop3(0x101, 4, 128, 129, 8)); // low half true, high half false
+            }
+            words.push(S_ENDPGM);
+            let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = ir::build(&bytes, wide, 8).expect("mask program");
+            let st = structure::structure(&p).expect("straight-line selects");
+            let results = |strict| {
+                let same = super::lane_uniform(&p, &st, &[true], &[], strict);
+                p.blocks[0].insts.iter().filter(|i| i.name() == "v_cndmask_b32")
+                    .map(|i| same.contains(&i.writes[0].1)).collect::<Vec<_>>()
+            };
+            assert!(results(false)[0], "the legacy shortcut is unchanged");
+            let expected = if wide { vec![false, true, false] } else { vec![false, true] };
+            assert_eq!(results(true), expected, "wave64={wide}");
+        }
+    }
+
+    #[test]
+    fn lane_uniform_checks_preserved_half_and_legacy_accumulator() {
+        let words = [
+            vop2(0x1a, 0, 0, 128 + 16), // put the lane ID in the high half of v0
+            vop1(0x001, 1, 242),        // v1 = 1.0
+            vop1(0x00a, 0, 242),        // v_cvt_f16_f32 v0, 1.0 keeps the lane ID
+            vop1(0x00a, 1, 242),        // same conversion, uniform old high half
+            vop2(0x006, 0, 1, 128),     // v_mac_legacy_f32 v0, 0, v1 reads v0
+            vop2(0x006, 1, 1, 242),     // uniform accumulator
+            S_ENDPGM,
+        ];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = ir::build(&bytes, true, 8).expect("VALU program");
+        let st = structure::structure(&p).expect("straight-line block");
+        let same = super::lane_uniform(&p, &st, &[true], &[], true);
+        let uniform = |i: usize| same.contains(&p.blocks[0].insts[i].writes[0].1);
+        assert!(uniform(3), "conversion over a uniform high half");
+        assert!(!uniform(2), "conversion over a lane-dependent high half");
+        assert!(uniform(5), "uniform legacy accumulator");
+        assert!(!uniform(4), "legacy MAC depends on the old destination");
+    }
+
+    #[test]
     fn lane_uniform_rejects_v_fmac_with_per_lane_accumulator() {
         // v_fmac_f32 v0, s0, v1 (VOP2 opcode 0x2b): v0 is an implicit VGPR read
         // (initial per-lane thread ID). Even if src0/src1 were uniform, v0 is
@@ -24600,7 +24891,7 @@ pub(in crate::emit) mod int_image_load_tests {
         let program = crate::ir::build(&bytes, true, 8).expect("ir");
         let st = crate::structure::structure(&program).expect("structure");
         let all = vec![true; program.blocks.len()];
-        let uniform = super::lane_uniform(&program, &st, &all);
+        let uniform = super::lane_uniform(&program, &st, &all, &[], true);
         let mov_val = program.blocks[0].insts[0].writes[0].1;
         let fmac_val = program.blocks[0].insts[1].writes[0].1;
         assert!(uniform.contains(&mov_val), "v_mov_b32 of constant should be uniform");
@@ -24615,6 +24906,272 @@ pub(in crate::emit) mod int_image_load_tests {
 #[allow(dead_code)]
 pub(super) fn dxil_ret_count(dxil: &[u8]) -> usize {
     int_image_load_tests::dxil_rets(dxil)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn dxil_barrier_modes(dxil: &[u8]) -> Vec<u64> {
+    use std::collections::HashMap;
+    let mut ty_count = 0u64;
+    let mut void_ty: Option<u64> = None;
+    let mut func_ret_is_void: HashMap<u64, bool> = HashMap::new();
+    let mut const_base = 0u64;
+    let mut next_const_id = 0u64;
+    let mut in_consts = false;
+    let mut int_consts: HashMap<u64, u64> = HashMap::new();
+    let mut barrier_fn_id: Option<u64> = None;
+    let mut in_func = false;
+    let mut inst_id = 0u64;
+    let mut modes = Vec::new();
+    int_image_load_tests::dxil_records(dxil, |blk, code, ops| match blk {
+        Some(17) => match code {
+            1 | 19 => {}
+            2 => {
+                void_ty = Some(ty_count);
+                ty_count += 1;
+            }
+            21 => {
+                func_ret_is_void.insert(ty_count, void_ty == ops.get(1).copied());
+                ty_count += 1;
+            }
+            _ => ty_count += 1,
+        },
+        Some(8) if matches!(code, 7 | 8) => const_base += 1,
+        Some(11) => {
+            if !in_consts {
+                in_consts = true;
+                next_const_id = const_base;
+            }
+            match code {
+                1 => {}
+                4 if !ops.is_empty() => {
+                    let raw = ops[0];
+                    let decoded = if raw & 1 != 0 {
+                        !((raw >> 1) as i64) + 1
+                    } else {
+                        (raw >> 1) as i64
+                    };
+                    int_consts.insert(next_const_id, decoded as u64);
+                    next_const_id += 1;
+                }
+                _ => next_const_id += 1,
+            }
+        }
+        Some(14) if code == 1 && ops.len() > 1 => {
+            let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+            if name == "dx.op.barrier" {
+                barrier_fn_id = Some(ops[0]);
+            }
+        }
+        Some(12) => {
+            if !in_func {
+                in_func = true;
+                inst_id = if in_consts { next_const_id } else { const_base };
+            }
+            match code {
+                1 | 10 | 11 | 15 | 44 => {}
+                34 if ops.len() >= 4 => {
+                    let callee = inst_id.checked_sub(ops[3]);
+                    if callee.is_some() && callee == barrier_fn_id && ops.len() >= 6 {
+                        if let Some(mode_id) = inst_id.checked_sub(ops[5]) {
+                            if let Some(&mode) = int_consts.get(&mode_id) {
+                                modes.push(mode);
+                            }
+                        }
+                    }
+                    if !func_ret_is_void.get(&ops[2]).copied().unwrap_or(false) {
+                        inst_id += 1;
+                    }
+                }
+                _ => inst_id += 1,
+            }
+        }
+        _ => {}
+    });
+    modes
+}
+
+#[cfg(test)]
+mod w32_barrier_opt_tests {
+    use super::*;
+
+    #[test]
+    fn w32_barrier_opt_coalesces_same_const_ds_writes_and_returnless_atomics_while_guarding_reads() {
+        use crate::ir;
+        use crate::structure;
+
+        // 1. Consecutive unguarded full-word ds_write2_b32 of the same compile-time constant 0:
+        //    Expected with w32_opt=true: 1st ds_write keeps barrier; 2nd & 3rd ds_write drop
+        //    barrier; subsequent ds_read must keep RAW barrier (dirty=true).
+        //    Expected with w32_opt=false: none of the 3 ds_writes or the read drop barrier.
+        let same_const_words = [
+            0x7E08_0280u32, // v_mov_b32 v4, 0
+            0x7E0A_0280,    // v_mov_b32 v5, 0
+            0xD838_0100,
+            0x0005_0504, // ds_write2_b32 v4, v5, v5 offset0:0 offset1:1
+            0xD838_0302,
+            0x0005_0504, // ds_write2_b32 v4, v5, v5 offset0:2 offset1:3
+            0xD838_0504,
+            0x0005_0504, // ds_write2_b32 v4, v5, v5 offset0:4 offset1:5
+            0xD8D8_0000,
+            0x0600_0004, // ds_read_b32 v6, v4
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = same_const_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 8).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let all = vec![true; p.blocks.len()];
+
+        let left_off = lds_left_out(&p, &st, &all, None, &HashSet::new(), false);
+        assert!(left_off.reads.is_empty(), "w32_opt=false must keep every barrier");
+
+        let left_on = lds_left_out(&p, &st, &all, None, &HashSet::new(), true);
+        assert!(!left_on.reads.contains(&(0, 2)), "1st ds_write must keep barrier (WAR)");
+        assert!(left_on.reads.contains(&(0, 3)), "2nd same-const ds_write drops redundant WAW barrier");
+        assert!(left_on.reads.contains(&(0, 4)), "3rd same-const ds_write drops redundant WAW barrier");
+        assert!(!left_on.reads.contains(&(0, 5)), "subsequent ds_read must keep RAW barrier");
+
+        // 2. Different constants (0 then 1) must NOT coalesce WAW barrier.
+        let diff_const_words = [
+            0x7E08_0280u32, // v_mov_b32 v4, 0
+            0x7E0A_0280,    // v_mov_b32 v5, 0
+            0x7E0C_0281,    // v_mov_b32 v6, 1
+            0xD834_0000,
+            0x0000_0504, // ds_write_b32 v4, v5 (0)
+            0xD834_0004,
+            0x0000_0604, // ds_write_b32 v4, v6 (1)
+            0xBF81_0000,
+        ];
+        let code_diff: Vec<u8> = diff_const_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_diff = ir::build(&code_diff, true, 8).expect("ir::build");
+        let st_diff = structure::structure(&p_diff).expect("structure");
+        let all_diff = vec![true; p_diff.blocks.len()];
+        let left_diff = lds_left_out(&p_diff, &st_diff, &all_diff, None, &HashSet::new(), true);
+        assert!(left_diff.reads.is_empty(), "differing constant writes must NOT coalesce WAW barrier");
+
+        // 3. Sub-dword ds_write_b8 must NEVER coalesce even for the same constant.
+        let sub_dword_words = [
+            0x7E08_0280u32, // v_mov_b32 v4, 0
+            0x7E0A_0280,    // v_mov_b32 v5, 0
+            0xD878_0000,
+            0x0000_0504, // ds_write_b8 v4, v5
+            0xD878_0001,
+            0x0000_0504, // ds_write_b8 v4, v5 offset:1
+            0xBF81_0000,
+        ];
+        let code_sub: Vec<u8> = sub_dword_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_sub = ir::build(&code_sub, true, 8).expect("ir::build");
+        let st_sub = structure::structure(&p_sub).expect("structure");
+        let all_sub = vec![true; p_sub.blocks.len()];
+        let left_sub = lds_left_out(&p_sub, &st_sub, &all_sub, None, &HashSet::new(), true);
+        assert!(left_sub.reads.is_empty(), "sub-dword ds_write_b8 must never coalesce");
+
+        // 4. Consecutive identical returnless commutative atomics coalesce between themselves,
+        //    while a subsequent ds_read must keep its RAW barrier.
+        let atomic_words = [
+            0x7E08_0280u32, // v_mov_b32 v4, 0
+            0x7E0A_0281,    // v_mov_b32 v5, 1
+            0xD800_0000,
+            0x0000_0504, // ds_add_u32 v4, v5
+            0xD800_0004,
+            0x0000_0504, // ds_add_u32 v4, v5 offset:4
+            0xD8D8_0000,
+            0x0600_0004, // ds_read_b32 v6, v4
+            0xBF81_0000,
+        ];
+        let code_at: Vec<u8> = atomic_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_at = ir::build(&code_at, true, 8).expect("ir::build");
+        let st_at = structure::structure(&p_at).expect("structure");
+        let all_at = vec![true; p_at.blocks.len()];
+        let left_at = lds_left_out(&p_at, &st_at, &all_at, None, &HashSet::new(), true);
+        assert!(!left_at.reads.contains(&(0, 2)), "1st ds_add_u32 keeps entry barrier");
+        assert!(left_at.reads.contains(&(0, 3)), "2nd consecutive returnless ds_add_u32 drops middle barrier");
+        assert!(!left_at.reads.contains(&(0, 4)), "ds_read after ds_add_u32 must keep RAW barrier");
+
+        // 5. Same-block same-guard constant def + ds_write2_b32 coalesces, while mismatched
+        //    def vs use guards are strictly rejected.
+        let mut st_same_guard = st.clone();
+        let g1 = Bool::TRUE;
+        let g2 = Bool::FALSE;
+        for slot in &mut st_same_guard.guards[0] {
+            *slot = Some(g1);
+        }
+        let left_guarded = lds_left_out(&p, &st_same_guard, &all, None, &HashSet::new(), true);
+        assert!(!left_guarded.reads.contains(&(0, 2)), "1st guarded ds_write keeps WAR barrier");
+        assert!(left_guarded.reads.contains(&(0, 3)), "2nd same-guard same-const ds_write coalesces");
+        assert!(left_guarded.reads.contains(&(0, 4)), "3rd same-guard same-const ds_write coalesces");
+        assert!(!left_guarded.reads.contains(&(0, 5)), "subsequent guarded ds_read keeps RAW barrier");
+
+        let mut st_mismatch = st_same_guard;
+        st_mismatch.guards[0][3] = Some(g2);
+        let left_mismatch = lds_left_out(&p, &st_mismatch, &all, None, &HashSet::new(), true);
+        assert!(!left_mismatch.reads.contains(&(0, 3)), "mismatched def/use guard must NOT coalesce");
+
+        // 6. Different returnless commutative atomic ops (ds_add_u32 -> ds_max_u32) do NOT
+        //    commute with each other and must preserve the barrier between them.
+        let mixed_atomic_words = [
+            0x7E08_0280u32, // v_mov_b32 v4, 0
+            0x7E0A_0281,    // v_mov_b32 v5, 1
+            0xD800_0000,
+            0x0000_0504, // ds_add_u32 v4, v5
+            0xD820_0000,
+            0x0000_0504, // ds_max_u32 v4, v5 (op 0x008 != ds_add_u32)
+            0xD820_0004,
+            0x0000_0504, // ds_max_u32 v4, v5 offset:4 (same op as preceding ds_max_u32)
+            0xBF81_0000,
+        ];
+        let code_mixed: Vec<u8> = mixed_atomic_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_mixed = ir::build(&code_mixed, true, 8).expect("ir::build");
+        let st_mixed = structure::structure(&p_mixed).expect("structure");
+        let all_mixed = vec![true; p_mixed.blocks.len()];
+        assert_eq!(p_mixed.blocks[0].insts[2].name(), "ds_add_u32");
+        assert_eq!(p_mixed.blocks[0].insts[3].name(), "ds_max_u32");
+        assert_eq!(p_mixed.blocks[0].insts[4].name(), "ds_max_u32");
+        let left_mixed = lds_left_out(&p_mixed, &st_mixed, &all_mixed, None, &HashSet::new(), true);
+        assert!(!left_mixed.reads.contains(&(0, 2)), "1st ds_add_u32 keeps entry barrier");
+        assert!(
+            !left_mixed.reads.contains(&(0, 3)),
+            "ds_add_u32 -> ds_max_u32 do NOT commute and must keep barrier"
+        );
+        assert!(
+            left_mixed.reads.contains(&(0, 4)),
+            "consecutive identical ds_max_u32 -> ds_max_u32 may drop middle barrier"
+        );
+
+        // 7. lane_uniform must reject scalars tainted by waterfall/own_bits per-lane values
+        //    (and values derived from them) as well as definitions in non-all-lane blocks.
+        let uniform_words = [
+            0xBE84_0381u32, // s_mov_b32 s4, 1 (SOP1 op 0x03)
+            0x8005_8104,    // s_add_u32 s5, s4, 1 (SOP2 op 0x00, derived from s4)
+            0x7E02_0205,    // v_mov_b32 v1, s5 (VOP1 op 0x01, from tainted s5)
+            0x7E04_0282,    // v_mov_b32 v2, 2 (clean constant)
+            0xBF81_0000,
+        ];
+        let code_uni: Vec<u8> = uniform_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_uni = ir::build(&code_uni, true, 8).expect("ir::build");
+        let st_uni = structure::structure(&p_uni).expect("structure");
+        let s4_val = p_uni.blocks[0].insts[0].writes[0].1;
+        let v1_val = p_uni.blocks[0].insts[2].writes[0].1;
+        let v2_val = p_uni.blocks[0].insts[3].writes[0].1;
+        let all_true = vec![true; p_uni.blocks.len()];
+        let all_false = vec![false; p_uni.blocks.len()];
+        let uni_clean = lane_uniform(&p_uni, &st_uni, &all_true, &[], true);
+        assert!(uni_clean.contains(&v1_val) && uni_clean.contains(&v2_val));
+        let uni_tainted = lane_uniform(&p_uni, &st_uni, &all_true, &[s4_val], true);
+        assert!(
+            !uni_tainted.contains(&v1_val),
+            "VGPR derived from tainted waterfall/own_bits SGPR must be excluded from lane_uniform"
+        );
+        assert!(uni_tainted.contains(&v2_val), "unrelated constant VGPR remains uniform");
+        let uni_not_all = lane_uniform(&p_uni, &st_uni, &all_false, &[], true);
+        assert!(
+            uni_not_all.is_empty(),
+            "definitions in non-all-lane blocks must be excluded from lane_uniform"
+        );
+        // With `strict = false` (default-off path), upstream behavior is preserved bit-for-bit.
+        let uni_off = lane_uniform(&p_uni, &st_uni, &all_true, &[s4_val], false);
+        assert!(uni_off.contains(&v1_val) && uni_off.contains(&v2_val));
+    }
 }
 
 #[cfg(test)]
@@ -25817,6 +26374,29 @@ mod intel_form_tests {
         TEST_INTEL_FORMS.set(Some(INTEL_COMMITTED_GUARD));
         assert!(committed_guard());
         TEST_INTEL_FORMS.set(was);
+    }
+}
+
+#[cfg(test)]
+mod wide_read_tests {
+    use super::wide_read_fits;
+
+    /// The last dword of `n` read at `off` lies at `off + 4 * (n - 1)`; a
+    /// wide read fits while that byte offset is at most 2^32 - 1.
+    #[test]
+    fn a_wide_read_fits_until_its_last_dword_would_wrap() {
+        assert!(wide_read_fits(0, 4));
+        assert!(wide_read_fits(0x7fff_ffc0, 4));
+        // Last dword at 0xffff_fffc: the highest dword offset there is.
+        assert!(wide_read_fits(0xffff_fff0, 4));
+        assert!(wide_read_fits(0xffff_fff8, 2));
+        assert!(wide_read_fits(0xffff_ffff, 1));
+        // Last dword at 2^32 (wraps to 0): a negative offset of -12.
+        assert!(!wide_read_fits(0xffff_fff4, 4));
+        // `global_load_dwordx2` at offset -4: its second dword is byte 0.
+        assert!(!wide_read_fits(0xffff_fffc, 2));
+        assert!(!wide_read_fits(0xffff_fffc, 3));
+        assert!(!wide_read_fits(u32::MAX, 2));
     }
 }
 

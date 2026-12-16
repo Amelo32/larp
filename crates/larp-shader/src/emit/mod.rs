@@ -315,6 +315,64 @@ pub fn loop_report() -> bool {
     *ON.get_or_init(|| cfg!(feature = "diagnostics") && larp_core::switch::on("LARP_LOOP_REPORT"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`fold_diamonds`], whatever the environment says.
+    pub(crate) static TEST_FOLD_DIAMONDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_FOLD_DIAMONDS` (on unless `0`/`off`; [`larp_core::switch::asked`]): in the module
+/// clean-up, a two-way branch whose arms hold at most six pure instructions and meet at once
+/// is one block that runs both arms and selects each join's value by the branch's condition
+/// ([`bitcode::opt::DIAMONDS`]). The same bits in every lane: each lane selects the value its
+/// branch would have given. Measured by OceanDrive (RTX 5080): +1.0 fps. Goes once measured
+/// here. Part of the translation (`SWITCHES`).
+pub fn fold_diamonds() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FOLD_DIAMONDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_FOLD_DIAMONDS").unwrap_or(true))
+}
+
+/// [`w32_barrier_opt`]'s answer to the variable's value: on unless an off word.
+fn w32_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_W32_BARRIER_OPT", value) != Some(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`w32_barrier_opt`]'s switch, whatever the environment says
+    /// (the host's wave width still decides).
+    pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_W32_BARRIER_OPT` (on unless `0`/`off`; [`larp_core::switch::asked`]), on a host whose
+/// widest waves are 32 lanes only: fewer group barriers and LDS meetings where they order
+/// nothing. In the module clean-up ([`bitcode::opt::W34_BARRIERS`]): a barrier whose modes an
+/// earlier one covers with only pure work between, a TGSM-only group sync between two runs
+/// of LDS reads after a covering one, and a TGSM-only group sync before the return with no
+/// memory access after it. In a console wave64 program run as two host waves
+/// (`lower::lds_left_out`): the meeting of the second and later of a run of full-dword LDS
+/// writes of one constant word, or of one return-less commutative atomic; and a first-lane
+/// read of a value the strict `lower::lane_uniform` finds alike in every lane is the lane's
+/// own. Measured on NVIDIA (LarpRTX): the lighting pass 6.86 -> 6.22 ms, two compute
+/// programs about halved, the same picture. Goes once measured here. A 64-lane host that
+/// translates one program with the forms for 32 lanes (`lower::with_forced_wave32`) keeps it
+/// off: that translation shares the 64-lane cache key. Part of the translation (`SWITCHES`).
+pub fn w32_barrier_opt() -> bool {
+    if !host_uses_wave32() || lower::retrying_as_wave32() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_BARRIER_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| w32_requested(std::env::var_os("LARP_W32_BARRIER_OPT").as_deref()))
+}
+
 /// Whether the translator switches made for AMD's Windows driver alone are on by default
 /// on native Windows: `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES` (every vendor),
 /// `LARP_HEAP_FIRST_LANE` and `LARP_NO_LIVE_QUADS` (AMD cards). Off: they change the
@@ -522,6 +580,30 @@ pub fn list_windows() -> bool {
 pub fn guard_branches() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::asked("LARP_GUARD_BRANCHES").unwrap_or(true))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`smem_vec`], whatever the environment says.
+    pub(crate) static TEST_SMEM_VEC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_SMEM_VEC` (on unless `0`/`off`; [`larp_core::switch::asked`]): a
+/// `global_load_dwordx2/x3/x4` from a raw view is one `rawBufferLoad` of all
+/// its dwords instead of one load per dword, where the dwords' byte offsets
+/// cannot pass 2^32 (`lower::Lower::flat`): D3D bounds each 32-bit component
+/// of a raw load on its own, so the values are the same. A load whose offsets
+/// could pass 2^32 keeps one load per dword, whose offsets wrap as the
+/// console's address does. (`s_buffer_load_dwordx*` already reads in chunks
+/// of four, `lower::Lower::raw_buffer_load_dwords`.) On by default; goes once
+/// measured. Part of the translation (`SWITCHES`).
+pub fn smem_vec() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SMEM_VEC.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_SMEM_VEC").unwrap_or(true))
 }
 
 /// Whether mesh primitive exports strip edge flags from their vertex indices.
@@ -3741,5 +3823,48 @@ mod title_sampler_tests {
         unlisted.mip_lod_bias = 0.25;
         assert_eq!(title_sampler_index(&unlisted), None);
         assert_eq!(canonical_sampler_regs(&[s26, unlisted]), None);
+    }
+}
+
+#[cfg(test)]
+mod w32_switch_tests {
+    use super::*;
+
+    /// On unless an off word; another value warns and keeps the default (on).
+    #[test]
+    fn w32_barrier_opt_defaults_on_and_honors_off_words() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("TRUE"), Some(" yes "), Some("invalid")] {
+            assert!(w32_requested(on.map(std::ffi::OsStr::new)), "{on:?}");
+        }
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!w32_requested(Some(std::ffi::OsStr::new(off))), "{off:?}");
+        }
+
+        struct Reset(Option<bool>, Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_W32_BARRIER_OPT.set(self.0);
+                lower::TEST_HOST_WAVE32.set(self.1);
+            }
+        }
+        let _guard = Reset(TEST_W32_BARRIER_OPT.get(), lower::TEST_HOST_WAVE32.get());
+
+        // A 32-lane host follows the switch.
+        lower::TEST_HOST_WAVE32.set(Some(true));
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        assert!(!w32_barrier_opt());
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(w32_barrier_opt());
+
+        // A 64-lane host keeps it off whatever the switch says.
+        lower::TEST_HOST_WAVE32.set(Some(false));
+        assert!(!w32_barrier_opt());
+
+        // A 64-lane host's retry with the forms for 32 lanes shares its cache key: off.
+        lower::TEST_HOST_WAVE32.set(None);
+        lower::with_forced_wave32(|| {
+            assert!(host_uses_wave32());
+            assert!(!w32_barrier_opt());
+        });
     }
 }
