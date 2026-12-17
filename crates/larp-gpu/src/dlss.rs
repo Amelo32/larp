@@ -517,8 +517,27 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: asked by default for DLAA, Quality and Balanced.
+const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_L`: asked by default for Ultra Performance.
+const PRESET_L: u32 = 12;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: asked by default for Performance.
 const PRESET_M: u32 = 13;
+/// No `LARP_DLSS_PRESET`: each quality mode gets its own preset ([`preset_for_hint`]).
+const PRESET_BY_QUALITY: u32 = u32::MAX;
+
+/// The preset for an SR mode's hint when `LARP_DLSS_PRESET` names none: K (the sharper
+/// transformer model, steadier on fine detail in motion such as foliage in reflections) where the
+/// render size is high, M for Performance, L for Ultra Performance.
+fn preset_for_hint(hint: &std::ffi::CStr) -> u32 {
+    if hint == c"DLSS.Hint.Render.Preset.Performance" {
+        PRESET_M
+    } else if hint == c"DLSS.Hint.Render.Preset.UltraPerformance" {
+        PRESET_L
+    } else {
+        PRESET_K
+    }
+}
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -1061,20 +1080,20 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else one by quality mode.
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+    parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref())
+}
+
+fn parse_preset(value: Option<&str>) -> u32 {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return PRESET_BY_QUALITY };
+    match v.parse::<u32>() {
+        Ok(n @ 0..=15) => n,
+        Ok(_) => PRESET_BY_QUALITY,
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
+            _ => PRESET_BY_QUALITY,
+        },
     }
 }
 
@@ -1130,6 +1149,7 @@ fn rr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
 
 fn preset_name(preset: u32) -> String {
     match preset {
+        PRESET_BY_QUALITY => "K/M/L by quality mode".to_owned(),
         0 => "default".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
@@ -1857,7 +1877,7 @@ fn make_feature(
             c"DLSS.Hint.Render.Preset.UltraPerformance",
             c"DLSS.Hint.Render.Preset.UltraQuality",
         ] {
-            map.set_u32(hint, preset);
+            map.set_u32(hint, if preset == PRESET_BY_QUALITY { preset_for_hint(hint) } else { preset });
         }
     }
     let mut handle = std::ptr::null_mut();
@@ -1972,8 +1992,11 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 
+/// `LARP_DLSS_REACTIVE`: on unless `0`, `off`, `false` or `no`. Without the title's mask DLSS
+/// keeps history on reflections, particles and thin edges it should reject (smeared reflections
+/// of trees on car paint, ghosting around wheels).
 fn parse_reactive_env(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 fn reactive_on() -> bool {
@@ -2286,7 +2309,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         {
             static GIVEN: AtomicBool = AtomicBool::new(false);
             if mask.is_some() && !GIVEN.swap(true, Relaxed) {
-                tracing::info!("DLSS: the title's reactive mask is passed on (opt-in via LARP_DLSS_REACTIVE=1)");
+                tracing::info!("DLSS: the title's reactive mask is passed on (LARP_DLSS_REACTIVE=0 turns it off)");
             }
         }
         crate::barriers::flush(list);
@@ -2790,17 +2813,35 @@ mod tests {
     }
 
     #[test]
-    fn reactive_mask_defaults_off_and_accepts_explicit_opt_in() {
+    fn reactive_mask_defaults_on_and_accepts_explicit_opt_out() {
         use super::parse_reactive_env;
-        assert!(!parse_reactive_env(None));
+        assert!(parse_reactive_env(None));
         assert!(!parse_reactive_env(Some("0")));
         assert!(!parse_reactive_env(Some("false")));
-        assert!(!parse_reactive_env(Some("")));
+        assert!(!parse_reactive_env(Some(" OFF ")));
+        assert!(!parse_reactive_env(Some("no")));
+        assert!(parse_reactive_env(Some("")));
         assert!(parse_reactive_env(Some("1")));
         assert!(parse_reactive_env(Some("on")));
         assert!(parse_reactive_env(Some("true")));
         assert!(parse_reactive_env(Some("yes")));
         assert!(parse_reactive_env(Some(" 1 ")));
+    }
+
+    #[test]
+    fn sr_presets_follow_the_quality_mode_unless_one_is_asked() {
+        use super::{PRESET_BY_QUALITY, parse_preset, preset_for_hint};
+        for v in [None, Some(""), Some("  "), Some("Z"), Some("99")] {
+            assert_eq!(parse_preset(v), PRESET_BY_QUALITY, "{v:?}");
+        }
+        assert_eq!(parse_preset(Some(" m ")), 13);
+        assert_eq!(parse_preset(Some("11")), 11);
+        assert_eq!(parse_preset(Some("0")), 0);
+        for hint in [c"DLSS.Hint.Render.Preset.DLAA", c"DLSS.Hint.Render.Preset.Quality", c"DLSS.Hint.Render.Preset.Balanced", c"DLSS.Hint.Render.Preset.UltraQuality"] {
+            assert_eq!(preset_for_hint(hint), 11);
+        }
+        assert_eq!(preset_for_hint(c"DLSS.Hint.Render.Preset.Performance"), 13);
+        assert_eq!(preset_for_hint(c"DLSS.Hint.Render.Preset.UltraPerformance"), 12);
     }
 }
 
