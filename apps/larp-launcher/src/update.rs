@@ -224,6 +224,31 @@ pub fn latest(channel: Channel) -> Result<Release, String> {
     release_of(&v)
 }
 
+/// Every release of the fork the player can pick ([`install`] checks it like any update): not a
+/// draft, with an UPDATE zip and checksums, newest version first.
+pub fn releases() -> Result<Vec<Release>, String> {
+    let api = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
+    let all: serde_json::Value = serde_json::from_slice(&get(&api, 16 << 20)?).map_err(|e| e.to_string())?;
+    let found = all
+        .as_array()
+        .ok_or("no release list")?
+        .iter()
+        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+        .filter_map(|r| Some((r["tag_name"].as_str()?.to_owned(), r)));
+    let mut found: Vec<(String, Release)> =
+        found.filter_map(|(tag, r)| Some((tag, release_of(r).ok()?))).collect();
+    let order = newest_first(found.iter().map(|(tag, _)| tag.as_str()));
+    let mut by_tag: std::collections::HashMap<String, Release> = found.drain(..).collect();
+    Ok(order.into_iter().filter_map(|tag| by_tag.remove(&tag)).collect())
+}
+
+/// `tags` newest version first ([`version_key`]); tags with no version left out.
+fn newest_first<'a>(tags: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut keyed: Vec<_> = tags.filter_map(|t| Some((version_key(t)?, t.to_owned()))).collect();
+    keyed.sort_by(|a, b| b.0.cmp(&a.0));
+    keyed.into_iter().map(|(_, t)| t).collect()
+}
+
 /// The release a GitHub release object describes: its tag, UPDATE zip, checksums and signature.
 fn release_of(v: &serde_json::Value) -> Result<Release, String> {
     let tag = v["tag_name"]
@@ -521,6 +546,16 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The picker's list: newest version first, a stable release after its own pre-releases,
+    /// pre-release numbers in order, and tags with no version left out.
+    #[test]
+    fn releases_are_listed_newest_first() {
+        let tags = ["fork-v1.6.3", "fork-v1.6.4-pre.2", "fork-v1.6.4-pre.10", "fork-v1.6.3-pre.5", "nightly", "fork-v1.6.4"];
+        assert_eq!(
+            super::newest_first(tags.into_iter()),
+            ["fork-v1.6.4", "fork-v1.6.4-pre.10", "fork-v1.6.4-pre.2", "fork-v1.6.3", "fork-v1.6.3-pre.5"]
+        );
+    }
 
     #[test]
     fn a_pre_release_sorts_between_the_release_before_and_its_own_stable() {

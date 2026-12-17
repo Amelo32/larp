@@ -128,6 +128,11 @@ struct App {
     /// a thread): installed once the review is clean or the player ticked it as checked.
     zip_pick: Option<(std::path::PathBuf, String, Arc<Mutex<Option<update::Review>>>)>,
     release: Arc<Mutex<Option<Result<update::Release, String>>>>,
+    /// The fork's releases to pick from ([`update::releases`]), once listed.
+    releases: Arc<Mutex<Option<Result<Vec<update::Release>, String>>>>,
+    /// The tag the player picked, and that release once its security review is done.
+    picked_tag: Option<String>,
+    picked: Arc<Mutex<Option<update::Release>>>,
     game_running: bool,
     /// Tuned rows the player keeps out of Apply (their own choice stays).
     skip: std::collections::BTreeSet<&'static str>,
@@ -193,6 +198,9 @@ impl App {
             installing_flagged: None,
             zip_pick: None,
             release: Arc::new(Mutex::new(None)),
+            releases: Arc::new(Mutex::new(None)),
+            picked_tag: None,
+            picked: Arc::new(Mutex::new(None)),
             game_running: false,
             skip: std::collections::BTreeSet::new(),
             skip_seeded: false,
@@ -509,6 +517,108 @@ impl App {
 
     /// The warning for a release that changes the updater's security code: which files, by how
     /// many lines, where to read the changes, and the box the player ticks once they did.
+    /// Any release of the fork, picked from a list: a pre-release to try, or an older release to
+    /// go back to. The picked one is reviewed and installed like any update ([`Self::install_offer`]).
+    fn pick_release(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, have: &str) {
+        ui.label(RichText::new("Install a specific release").strong());
+        ui.label(RichText::new("Any signed release of the fork, newer or older than the installed one: a pre-release to try, or the one that ran best for you. It is checked like any update, and your settings, saves and cache stay. Going to a release with other shaders compiles those pipelines again on the next start.").weak());
+        if ui.button("List releases").clicked() {
+            let (slot, c) = (self.releases.clone(), ctx.clone());
+            *slot.lock().unwrap() = None;
+            std::thread::spawn(move || {
+                *slot.lock().unwrap() = Some(update::releases());
+                c.request_repaint();
+            });
+        }
+        let list = self.releases.lock().unwrap().clone();
+        let list = match list {
+            None => return,
+            Some(Err(e)) => {
+                ui.colored_label(RED, e);
+                return;
+            }
+            Some(Ok(list)) => list,
+        };
+        let installed = update::installed_tag(have);
+        let mut chosen = self.picked_tag.clone();
+        egui::ComboBox::from_label("Release")
+            .selected_text(chosen.as_deref().unwrap_or("Choose a release"))
+            .show_ui(ui, |ui| {
+                for r in &list {
+                    let mut label = r.tag.clone();
+                    if update::is_pre_release(&r.tag) {
+                        label.push_str("  (pre-release)");
+                    }
+                    if installed.as_deref() == Some(r.tag.as_str()) {
+                        label.push_str("  (installed)");
+                    }
+                    ui.selectable_value(&mut chosen, Some(r.tag.clone()), label);
+                }
+            });
+        if chosen != self.picked_tag {
+            self.picked_tag = chosen.clone();
+            *self.picked.lock().unwrap() = None;
+            if let Some(mut rel) = list.iter().find(|r| Some(&r.tag) == chosen.as_ref()).cloned() {
+                let (slot, c, have) = (self.picked.clone(), ctx.clone(), have.to_owned());
+                std::thread::spawn(move || {
+                    rel.review = Some(update::review(&have, &rel.tag));
+                    *slot.lock().unwrap() = Some(rel);
+                    c.request_repaint();
+                });
+            }
+        }
+        let Some(tag) = self.picked_tag.clone() else { return };
+        if installed.as_deref() == Some(tag.as_str()) {
+            ui.label(format!("{tag} is the installed release."));
+            return;
+        }
+        let picked = self.picked.lock().unwrap().clone().filter(|r| r.tag == tag);
+        match picked {
+            None => {
+                ui.label(format!("Checking {tag}…"));
+            }
+            Some(rel) => self.install_offer(ui, ctx, rel),
+        }
+    }
+
+    /// A release's notes and its Install button, with every check an update gets: refused
+    /// unsigned, held for the player's review where it changes the updater's security code,
+    /// installed through [`update::install`] (signature, checksum, scan).
+    fn install_offer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rel: update::Release) {
+        ui.label(RichText::new(&rel.notes).weak());
+        if rel.sig_url.is_none() {
+            ui.colored_label(
+                RED,
+                RichText::new(
+                    "⚠ This release is not signed: automatic update refused.",
+                )
+                .strong(),
+            );
+            ui.label(RichText::new("Since v1.4.2 every release is signed by the fork's GitHub workflow. A release without a signature means that signing was turned off or removed, or the release was not made by that workflow. Do not install it unless the fork's page says why; to install it anyway, download the UPDATE zip from the releases page yourself and use \"Install an update zip…\" (it checks the zip against the release's checksums and flags changes to the updater's security code, but cannot check a signature the release does not have).").weak());
+        } else {
+            // A release that changes the updater's security code (or that could not
+            // be compared) is installed only once the player has checked it.
+            let flagged = rel.review.as_ref().is_none_or(update::Review::needs_review);
+            if flagged {
+                self.security_review_box(ui, rel.review.as_ref(), &rel.tag);
+            }
+            let checked = !flagged || self.reviewed.as_deref() == Some(rel.tag.as_str());
+            if ui
+                .add_enabled(
+                    self.job.is_none() && !self.game_running && checked,
+                    egui::Button::new("Install (verified)"),
+                )
+                .clicked()
+            {
+                self.installing_flagged = flagged.then(|| rel.tag.clone());
+                let (root, scan) = (self.paths.root.clone(), self.cfg.scan_updates);
+                self.job = Some(Job::spawn(ctx, "Update", move |say| {
+                    update::install(&root, &rel, scan, say)
+                }));
+            }
+        }
+    }
+
     fn security_review_box(&mut self, ui: &mut egui::Ui, review: Option<&update::Review>, tag: &str) {
         ui.add_space(4.0);
         ui.group(|ui| {
@@ -1739,43 +1849,14 @@ impl App {
                         ui.label(RichText::new(format!("{} is available", rel.tag)).strong());
                     }
                     if back || update::newer(&rel.tag, &have) {
-                        ui.label(RichText::new(&rel.notes).weak());
-                        if rel.sig_url.is_none() {
-                            ui.colored_label(
-                                RED,
-                                RichText::new(
-                                    "⚠ This release is not signed: automatic update refused.",
-                                )
-                                .strong(),
-                            );
-                            ui.label(RichText::new("Since v1.4.2 every release is signed by the fork's GitHub workflow. A release without a signature means that signing was turned off or removed, or the release was not made by that workflow. Do not install it unless the fork's page says why; to install it anyway, download the UPDATE zip from the releases page yourself and use \"Install an update zip…\" (it checks the zip against the release's checksums and flags changes to the updater's security code, but cannot check a signature the release does not have).").weak());
-                        } else {
-                            // A release that changes the updater's security code (or that could not
-                            // be compared) is installed only once the player has checked it.
-                            let flagged = rel.review.as_ref().is_none_or(update::Review::needs_review);
-                            if flagged {
-                                self.security_review_box(ui, rel.review.as_ref(), &rel.tag);
-                            }
-                            let checked = !flagged || self.reviewed.as_deref() == Some(rel.tag.as_str());
-                            if ui
-                                .add_enabled(
-                                    self.job.is_none() && !self.game_running && checked,
-                                    egui::Button::new("Install (verified)"),
-                                )
-                                .clicked()
-                            {
-                                self.installing_flagged = flagged.then(|| rel.tag.clone());
-                                let (root, scan) = (self.paths.root.clone(), self.cfg.scan_updates);
-                                self.job = Some(Job::spawn(ctx, "Update", move |say| {
-                                    update::install(&root, &rel, scan, say)
-                                }));
-                            }
-                        }
+                        self.install_offer(ui, ctx, rel);
                     } else {
                         ui.label(format!("Up to date ({}).", rel.tag));
                     }
                 }
             }
+            ui.add_space(8.0);
+            self.pick_release(ui, ctx, &have);
             if let Some(job) = &self.job {
                 for l in job.lines.lock().unwrap().iter() {
                     ui.label(l);
