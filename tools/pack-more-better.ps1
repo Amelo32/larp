@@ -29,7 +29,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
-if ($Tag -notmatch '^fork-v\d+\.\d+\.\d+(-pre\.\d+)?$') { throw "not a fork tag: $Tag" }
+if ($Tag -notmatch '^fork-v\d+(\.\d+){2,3}(-pre\.\d+)?$') { throw "not a fork tag: $Tag" }
 $replaced = @{
     'bin/larp-znver5.exe' = [IO.File]::ReadAllBytes((Resolve-Path $ZenExe))
     'bin/larp.exe'        = [IO.File]::ReadAllBytes((Resolve-Path $V3Exe))

@@ -338,9 +338,70 @@ pub fn import(from: &Path, to: &Path, backups: &Path, stamp: &str) -> Result<Str
     })
 }
 
+/// The newest write time of a file under `dir` (a copy keeps a file's write time, so a save
+/// copied between builds keeps the time it was saved).
+fn newest_file(dir: &Path) -> Option<SystemTime> {
+    let mut newest = None;
+    let Ok(read) = std::fs::read_dir(dir) else { return None };
+    for e in read.filter_map(Result::ok) {
+        let t = match e.file_type() {
+            Ok(t) if t.is_dir() => newest_file(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().and_then(|m| m.modified()).ok(),
+            _ => None,
+        };
+        if let Some(t) = t {
+            newest = Some(newest.map_or(t, |n: SystemTime| n.max(t)));
+        }
+    }
+    newest
+}
+
+/// Before a build starts (its title data folder `own`), the saves of the other build (title data
+/// folder `other`) when they were written later: imported with [`import`] (saves and storage, this
+/// build's kept in `backups`). `None` when this build's saves are as new or newer, or the other
+/// has none. So LarpCity and larp-more-better play on with the last game saved in either.
+pub fn sync_newer(own: &Path, other: &Path, backups: &Path, stamp: &str) -> Result<Option<String>, String> {
+    let theirs = other.join("saves");
+    if summary(&theirs).containers == 0 {
+        return Ok(None);
+    }
+    let Some(their_time) = newest_file(&theirs) else { return Ok(None) };
+    let mine = own.join("saves");
+    if summary(&mine).containers > 0 && newest_file(&mine).is_some_and(|t| t >= their_time) {
+        return Ok(None);
+    }
+    import(&theirs, own, backups, stamp).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_build_saved_last_is_taken_and_a_copy_does_not_bounce_back() {
+        let base = scratch("sync");
+        let (a, b, bk) = (base.join("a"), base.join("b"), base.join("bk"));
+        let put = |title: &Path, v: &str, text: &str| {
+            let dir = title.join("saves").join(USER).join("cfg").join("Player~1").join(v);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("0"), text).unwrap();
+            std::fs::create_dir_all(title.join("storage")).unwrap();
+        };
+        put(&a, "v1", "old");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        put(&b, "v2", "new");
+        // b saved last: a takes b's, keeping its own in the backups.
+        assert!(sync_newer(&a, &b, &bk, "s1").unwrap().is_some());
+        let got = std::fs::read_to_string(a.join("saves").join(USER).join("cfg/Player~1/v2/0")).unwrap();
+        assert_eq!(got, "new");
+        assert!(bk.join("s1").join("saves").exists());
+        // Now the same in both: nothing either way.
+        assert!(sync_newer(&b, &a, &bk, "s2").unwrap().is_none());
+        assert!(sync_newer(&a, &b, &bk, "s3").unwrap().is_none());
+        // A build with no saves takes nothing from an empty one.
+        assert!(sync_newer(&base.join("c"), &base.join("d"), &bk, "s4").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("larp-saves-{name}-{}", std::process::id()));

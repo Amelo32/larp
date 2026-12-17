@@ -1225,12 +1225,14 @@ impl App {
             )
             .clicked()
         {
+            // The last game saved in larp-more-better, when it is newer than this build's.
+            let synced = self.sync_saves(false);
             match play::start(&self.paths, &self.cfg, &self.hw) {
                 Ok((child, log)) => {
                     self.message = Some((
                         true,
                         format!(
-                            "Started. The first start compiles pipelines at the loading screen (a few minutes). Log: {}",
+                            "{synced}Started. The first start compiles pipelines at the loading screen (a few minutes). Log: {}",
                             log.display()
                         ),
                     ));
@@ -1303,10 +1305,11 @@ impl App {
                 .add_enabled(!running, egui::Button::new(RichText::new(label).size(22.0)).min_size(egui::vec2(220.0, 48.0)))
                 .clicked()
             {
+                let synced = self.sync_saves(true);
                 match std::process::Command::new(dir.join("larp-launcher.exe")).arg("--play").current_dir(dir).spawn() {
                     Ok(child) => {
                         self.mb_child = Some(child);
-                        self.message = Some((true, "larp-more-better started. Its first start compiles its shaders.".into()));
+                        self.message = Some((true, format!("{synced}larp-more-better started. Its first start compiles its shaders.")));
                     }
                     Err(e) => self.message = Some((false, format!("larp-more-better did not start: {e}"))),
                 }
@@ -1320,6 +1323,25 @@ impl App {
             for l in job.lines.lock().unwrap().iter() {
                 ui.label(l);
             }
+        }
+    }
+
+    /// Before a build starts: the other build's saves when they were saved later
+    /// ([`saves::sync_newer`]), into LarpCity (`into_more_better` false) or larp-more-better. The
+    /// saves replaced are kept in that build's `data\save-backups`. What was done, as the start of
+    /// the message (empty when nothing was).
+    fn sync_saves(&self, into_more_better: bool) -> String {
+        let mb_data = update::more_better_dir(&self.paths.root).join("data");
+        let (larpcity, mb) = (self.paths.title_data(), mb_data.join(paths::TITLE));
+        let (own, other, backups, name) = if into_more_better {
+            (mb, larpcity, mb_data.join("save-backups"), "LarpCity")
+        } else {
+            (larpcity, mb, self.paths.data().join("save-backups"), "larp-more-better")
+        };
+        match saves::sync_newer(&own, &other, &backups, &util::stamp()) {
+            Ok(Some(done)) => format!("Saves from {name} (saved later): {done} "),
+            Ok(None) => String::new(),
+            Err(e) => format!("Saves from {name} not taken ({e}); playing with this build's own. "),
         }
     }
 
