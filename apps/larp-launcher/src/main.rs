@@ -113,6 +113,9 @@ struct App {
     message: Option<(bool, String)>,
     child: Option<std::process::Child>,
     child_log: Option<std::path::PathBuf>,
+    /// larp-more-better started from the Play tab (its own launcher, `--play`): its session is
+    /// its own, so LarpCity's session report and auto-adjust do not follow it.
+    mb_child: Option<std::process::Child>,
     tail: advisor::Tail,
     report: Option<advisor::Report>,
     polled: Instant,
@@ -190,6 +193,7 @@ impl App {
             message: None,
             child: None,
             child_log: None,
+            mb_child: None,
             tail: advisor::Tail::default(),
             report: None,
             polled: long_ago(),
@@ -350,7 +354,7 @@ impl App {
             let was_running = self.game_running;
             self.game_running = util::process_running("larp.exe");
             self.checks_at = Instant::now();
-            if was_running && !self.game_running && self.child.is_none() {
+            if was_running && !self.game_running && self.child.is_none() && self.mb_child.is_none() {
                 self.after_session();
             }
         }
@@ -363,6 +367,12 @@ impl App {
             self.tail.poll(&self.paths.logs());
             self.report = Some(advisor::judge(&self.tail));
             self.polled = Instant::now();
+        }
+        if let Some(child) = &mut self.mb_child
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            self.message = Some((status.success(), format!("larp-more-better ended ({status}).")));
+            self.mb_child = None;
         }
         if let Some(child) = &mut self.child
             && let Ok(Some(status)) = child.try_wait()
@@ -1120,6 +1130,24 @@ impl App {
     // ------------------------------------------------------------------ tabs
 
     fn tab_play(&mut self, ui: &mut egui::Ui) {
+        let mb_dir = update::more_better_dir(&self.paths.root);
+        let mb_installed = mb_dir.join("larp-launcher.exe").is_file();
+        let mut more_better = self.cfg.play_more_better.unwrap_or(mb_installed);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Build:").strong());
+            let before = more_better;
+            ui.radio_value(&mut more_better, true, "larp-more-better (recommended)");
+            ui.radio_value(&mut more_better, false, "LarpCity");
+            if more_better != before {
+                self.cfg.play_more_better = Some(more_better);
+                self.cfg.save(&self.paths.config_file());
+            }
+        });
+        ui.add_space(4.0);
+        if more_better {
+            self.play_more_better(ui, &mb_dir, mb_installed);
+            return;
+        }
         ui.heading("LarpCity fork");
         ui.label(RichText::new(self.hw.summary()).weak());
         ui.add_space(8.0);
@@ -1243,6 +1271,55 @@ impl App {
         if running {
             ui.separator();
             self.performance_panel(ui, true);
+        }
+    }
+
+    /// The Play tab with larp-more-better chosen: install it (the latest release's build, checked
+    /// as [`update::install_more_better`] checks it), play it through its own launcher's `--play`
+    /// (its settings, its checks), or open that launcher for its settings.
+    fn play_more_better(&mut self, ui: &mut egui::Ui, dir: &std::path::Path, installed: bool) {
+        ui.heading("larp-more-better");
+        ui.label(RichText::new(format!("A separate build of the layer (larp-frontier line) with its own settings, in {}. It uses the same game folder.", dir.display())).weak());
+        ui.add_space(8.0);
+        let ctx = ui.ctx().clone();
+        if !installed {
+            ui.label("Not installed yet.");
+            if ui
+                .add_enabled(self.job.is_none(), egui::Button::new(RichText::new("Install larp-more-better").size(18.0)))
+                .clicked()
+            {
+                let (root, scan, channel) = (self.paths.root.clone(), self.cfg.scan_updates, self.cfg.channel);
+                self.job = Some(Job::spawn(&ctx, "larp-more-better", move |say| {
+                    say("Finding the latest release with a larp-more-better build…".into());
+                    let rel = update::latest(channel)?;
+                    update::install_more_better(&root, &rel, scan, say)
+                }));
+            }
+            ui.label(RichText::new("Downloads the fork's signed larp-more-better build and NVIDIA's DLSS and Streamline files it is made with (copied from this install where they match).").weak());
+        } else {
+            let running = self.mb_child.is_some() || self.child.is_some() || self.game_running;
+            let label = if running { "Game running" } else { "▶  Play" };
+            if ui
+                .add_enabled(!running, egui::Button::new(RichText::new(label).size(22.0)).min_size(egui::vec2(220.0, 48.0)))
+                .clicked()
+            {
+                match std::process::Command::new(dir.join("larp-launcher.exe")).arg("--play").current_dir(dir).spawn() {
+                    Ok(child) => {
+                        self.mb_child = Some(child);
+                        self.message = Some((true, "larp-more-better started. Its first start compiles its shaders.".into()));
+                    }
+                    Err(e) => self.message = Some((false, format!("larp-more-better did not start: {e}"))),
+                }
+            }
+            if ui.add_enabled(!running, egui::Button::new("larp-more-better settings…")).clicked() {
+                let _ = std::process::Command::new(dir.join("larp-launcher.exe")).current_dir(dir).spawn();
+            }
+            ui.label(RichText::new("Graphics, upscaler and frame generation are set in larp-more-better's own launcher (the settings button); Play starts the game with them.").weak());
+        }
+        if let Some(job) = &self.job {
+            for l in job.lines.lock().unwrap().iter() {
+                ui.label(l);
+            }
         }
     }
 

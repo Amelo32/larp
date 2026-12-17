@@ -50,6 +50,9 @@ pub struct Config {
     pub github_reports: bool,
     /// Security scan of an update before it is installed (`scan.rs`): on unless turned off.
     pub scan_updates: bool,
+    /// Which build Play starts: larp-more-better (`Some(true)`), LarpCity (`Some(false)`), or
+    /// unset: larp-more-better when it is installed beside this folder, else LarpCity.
+    pub play_more_better: Option<bool>,
 }
 
 impl Default for Config {
@@ -72,6 +75,7 @@ impl Default for Config {
             ultrawide_size: None,
             github_reports: false,
             scan_updates: true,
+            play_more_better: None,
         }
     }
 }
@@ -120,6 +124,13 @@ impl Config {
                 "discord_reports" => c.discord_reports = v == "yes",
                 "github_reports" => c.github_reports = v == "yes",
                 "scan_updates" => c.scan_updates = v != "no",
+                "play_build" => {
+                    c.play_more_better = match v {
+                        "larp-more-better" => Some(true),
+                        "larpcity" => Some(false),
+                        _ => None,
+                    }
+                }
                 "ultrawide_size" => c.ultrawide_size = size(v),
                 "tuned_output" => c.tuned_output = size(v),
                 "security_review" => {
@@ -158,7 +169,7 @@ impl Config {
         };
         let yes = |b: bool| if b { "yes" } else { "no" };
         let text = format!(
-            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\ntuned_output = {}\r\nupdate_channel = {}\r\nsecurity_review = {}\r\n",
+            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\ntuned_output = {}\r\nupdate_channel = {}\r\nsecurity_review = {}\r\nplay_build = {}\r\n",
             if self.updates { "on" } else { "off" },
             self.last_update_check,
             yes(self.nvidia_app_done),
@@ -180,6 +191,11 @@ impl Config {
                 crate::update::Channel::PreRelease => "prerelease",
             },
             self.security_review.as_deref().unwrap_or("none"),
+            match self.play_more_better {
+                Some(true) => "larp-more-better",
+                Some(false) => "larpcity",
+                None => "auto",
+            },
         );
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -212,6 +228,25 @@ mod tuned_output_tests {
         std::fs::write(&path, "tuned_upscale = 58%\r\n").unwrap();
         let old = Config::load(&path);
         assert_eq!((old.tuned_upscale, old.tuned_output), (Some(58), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod play_build_tests {
+    use super::Config;
+
+    #[test]
+    fn the_play_build_choice_is_kept_and_an_old_file_is_automatic() {
+        let dir = std::env::temp_dir().join(format!("larp-launcher-build-{}", std::process::id()));
+        let path = dir.join("launcher.ini");
+        for choice in [Some(true), Some(false), None] {
+            let c = Config { play_more_better: choice, ..Config::default() };
+            c.save(&path);
+            assert_eq!(Config::load(&path).play_more_better, choice);
+        }
+        std::fs::write(&path, "controls = xbox\r\n").unwrap();
+        assert_eq!(Config::load(&path).play_more_better, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
