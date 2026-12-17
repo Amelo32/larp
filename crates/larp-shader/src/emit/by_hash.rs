@@ -63,7 +63,7 @@ const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
@@ -947,6 +947,8 @@ const RT_POSITIONS_6_10_TAG: u64 = 45;
 const RT_COMMITTED_GUARD_TAG: u64 = 46;
 const SCOPED_TAG: u64 = 0x7363_6f70_6564_7631;
 const OVERRIDE_TAG: u64 = 0x6f76_6572_7269_6431;
+/// The screen effects `postfx` leaves out of this program.
+const POSTFX_TAG: u64 = 0x706f_7374_6678_7631;
 const SCOPED_DOMAIN: &[u8] = b"larp-scoped-v1";
 const OVERRIDE_DOMAIN: &[u8] = b"override-v1";
 /// Sub-tags used inside the tag-4 [`Lowering`] record in [`rules_for_in`].
@@ -981,6 +983,7 @@ const TOP_LEVEL_TAGS: &[u64] = &[
     RT_COMMITTED_GUARD_TAG,
     SCOPED_TAG,
     OVERRIDE_TAG,
+    POSTFX_TAG,
 ];
 
 fn scoped_gates(
@@ -1221,6 +1224,17 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
         if tag == 41 {
             f.list(super::hdr_join::digest(), |f, &b| f.u64(u64::from(b)));
         }
+        any = true;
+    }
+    // The effects left out of this program (`postfx`): only programs a strip changes are keyed
+    // by it, so every other program keeps its entry.
+    let strips = super::postfx_strips_for(container, super::postfx_asked());
+    if strips.any() {
+        f.u64(POSTFX_TAG);
+        f.bool(strips.vignette);
+        f.bool(strips.gradient);
+        f.bool(strips.dof);
+        f.bool(strips.heat_haze);
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }

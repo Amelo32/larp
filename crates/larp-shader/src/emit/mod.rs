@@ -120,6 +120,8 @@ mod lower;
 mod made;
 mod meshexact;
 mod own_bits;
+mod postfx;
+pub use postfx::{Strips, postfx_asked, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
 mod shader;
@@ -602,7 +604,10 @@ pub fn dense_user_data_in(raw: Option<&std::ffi::OsStr>) -> bool {
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    // Heat haze left out (`postfx`, unless `LARP_HEAT_HAZE=1`): the console code is patched before
+    // anything reads it, only in a program of exactly the shape looked for.
+    postfx::apply_asked(container, &mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.

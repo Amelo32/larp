@@ -491,7 +491,11 @@ impl Shader {
             || {
                 let _ = cs_canon::cs_bank0();
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let active = crate::shader_replace::has_active_replacement(&self.hash, self.stage);
+                // A program with heat haze left out (`larp_shader::emit::postfx`)
+                // keeps its translation: a replacement written from the program with the effect
+                // would bring it back.
+                let active = crate::shader_replace::has_active_replacement(&self.hash, self.stage)
+                    && !larp_shader::emit::postfx_strips_for(&self.container, larp_shader::emit::postfx_asked()).any();
                 let save = std::env::var_os("LARP_SHADER_SAVE");
                 let mut done = if active && save.is_none() && let Some(t) = self.direct_replacement() {
                     Ok(t)
