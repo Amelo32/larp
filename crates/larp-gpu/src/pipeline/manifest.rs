@@ -71,6 +71,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // How long a draw whose pipeline is being made stays out (`pipeline::grace`): when it is
     // drawn, not what is made.
     "LARP_PIPELINE_GRACE_MS",
+    // The title's own pools sized and guarded at boot (`apps/larp` jobpool, poolfix, vehfree):
+    // CPU memory of the title, no pipeline follows from them.
+    "LARP_JOBPOOL_SCALE",
+    "LARP_JOBPOOL_LOG",
+    "LARP_RECORD_POOL",
+    "LARP_VEH_FREELIST_GUARD",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     // Host-only pipeline compile scheduling and post-warmup DXIL memory

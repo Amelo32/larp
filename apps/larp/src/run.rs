@@ -276,6 +276,15 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    // From larp-more-better: more parallel-for batch contexts (LARP_JOBPOOL_SCALE=4, no 5 s wait
+    // for one at title+0x8F67E7), larger render/GPU record pools (LARP_RECORD_POOL, the
+    // 0xC0000005 at +0x4F3FC13), an empty pool take returning 0 instead of trapping
+    // (+0xC32642), and the vehicle buffer pool's free-list walks capped (LARP_VEH_FREELIST_GUARD,
+    // the 30 s watchdog freeze).
+    crate::jobpool::install(&hash, image.base());
+    crate::poolfix::install(&hash, image.base());
+    crate::poolfull::install(&hash, image.base());
+    crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     if crate::hooks::record_set_guard_enabled(std::env::var_os("LARP_RECORD_SET_GUARD").as_deref()) {
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     }

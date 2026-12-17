@@ -34,12 +34,15 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod jobpool;
 mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod own_log;
 mod pieces;
+mod poolfix;
+mod poolfull;
 mod recommend;
 mod run;
 mod safe_mode;
@@ -50,6 +53,8 @@ mod subrender;
 mod tdr_cmd;
 mod title_waits;
 mod translate;
+mod vehfree;
+mod vehlock;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
