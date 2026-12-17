@@ -133,6 +133,9 @@ struct App {
     /// The tag the player picked, and that release once its security review is done.
     picked_tag: Option<String>,
     picked: Arc<Mutex<Option<update::Release>>>,
+    /// Which build the picker installs: larp-more-better (into [`update::more_better_dir`]) or
+    /// LarpCity (this folder).
+    pick_more_better: bool,
     game_running: bool,
     /// Tuned rows the player keeps out of Apply (their own choice stays).
     skip: std::collections::BTreeSet<&'static str>,
@@ -201,6 +204,7 @@ impl App {
             releases: Arc::new(Mutex::new(None)),
             picked_tag: None,
             picked: Arc::new(Mutex::new(None)),
+            pick_more_better: false,
             game_running: false,
             skip: std::collections::BTreeSet::new(),
             skip_seeded: false,
@@ -539,8 +543,24 @@ impl App {
             }
             Some(Ok(list)) => list,
         };
-        let installed = update::installed_tag(have);
-        let mut chosen = self.picked_tag.clone();
+        ui.horizontal(|ui| {
+            ui.label("Build:");
+            ui.radio_value(&mut self.pick_more_better, false, "LarpCity (this folder)");
+            ui.radio_value(&mut self.pick_more_better, true, "larp-more-better");
+        });
+        let more_better = self.pick_more_better;
+        let mb_dir = update::more_better_dir(&self.paths.root);
+        if more_better {
+            ui.label(RichText::new(format!("larp-more-better is a separate build of the layer (larp-frontier line) with its own launcher and settings. It is installed in {} and uses the same game folder; its shader cache is its own, so its first start compiles its pipelines.", mb_dir.display())).weak());
+        }
+        let mb_have = mb_dir.join("VERSION.txt").exists().then(|| update::installed(&mb_dir));
+        let installed = if more_better { mb_have.as_deref().and_then(update::installed_tag) } else { update::installed_tag(have) };
+        let list: Vec<update::Release> = list.into_iter().filter(|r| !more_better || r.more_better.is_some()).collect();
+        if more_better && list.is_empty() {
+            ui.label("No release of the fork has a larp-more-better build yet.");
+            return;
+        }
+        let mut chosen = self.picked_tag.clone().filter(|t| list.iter().any(|r| &r.tag == t));
         egui::ComboBox::from_label("Release")
             .selected_text(chosen.as_deref().unwrap_or("Choose a release"))
             .show_ui(ui, |ui| {
@@ -567,7 +587,10 @@ impl App {
                 });
             }
         }
-        let Some(tag) = self.picked_tag.clone() else { return };
+        if more_better && mb_dir.join("larp-launcher.exe").is_file() && ui.button("Open larp-more-better's launcher").clicked() {
+            let _ = std::process::Command::new(mb_dir.join("larp-launcher.exe")).current_dir(&mb_dir).spawn();
+        }
+        let Some(tag) = chosen else { return };
         if installed.as_deref() == Some(tag.as_str()) {
             ui.label(format!("{tag} is the installed release."));
             return;
@@ -577,7 +600,35 @@ impl App {
             None => {
                 ui.label(format!("Checking {tag}…"));
             }
+            Some(rel) if more_better => self.install_more_better_offer(ui, ctx, rel),
             Some(rel) => self.install_offer(ui, ctx, rel),
+        }
+    }
+
+    /// [`Self::install_offer`] for a release's larp-more-better build: the same signature,
+    /// security review and scan, installed by [`update::install_more_better`].
+    fn install_more_better_offer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rel: update::Release) {
+        ui.label(RichText::new(&rel.notes).weak());
+        if rel.sig_url.is_none() {
+            ui.colored_label(RED, RichText::new("⚠ This release is not signed: install refused.").strong());
+            return;
+        }
+        let flagged = rel.review.as_ref().is_none_or(update::Review::needs_review);
+        if flagged {
+            self.security_review_box(ui, rel.review.as_ref(), &rel.tag);
+        }
+        let checked = !flagged || self.reviewed.as_deref() == Some(rel.tag.as_str());
+        if ui
+            .add_enabled(
+                self.job.is_none() && !self.game_running && checked,
+                egui::Button::new("Install larp-more-better (verified)"),
+            )
+            .clicked()
+        {
+            let (root, scan) = (self.paths.root.clone(), self.cfg.scan_updates);
+            self.job = Some(Job::spawn(ctx, "larp-more-better", move |say| {
+                update::install_more_better(&root, &rel, scan, say)
+            }));
         }
     }
 

@@ -100,6 +100,26 @@ jobs:
           if ($got -ne $want) { throw "the reused larp.exe's SHA-256 $got is not ${{ steps.reuse.outputs.from }}'s $want" }
           Write-Host "larp.exe is ${{ steps.reuse.outputs.from }}'s, byte for byte."
 
+      # The larp-more-better build (branch frontier, built and packed by hand: tools/pack-more-better.ps1)
+      # is attached to the release before its tag is pushed. It is brought in here so that its SHA-256
+      # is in the signed checksums and the launcher's picker can install it verified.
+      - name: Bring in the larp-more-better zip (tags only, when the release has one)
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view '${{ github.ref_name }}' --repo '${{ github.repository }}' *> $null
+          if ($LASTEXITCODE -ne 0) { Write-Host 'No release yet: no larp-more-better build.'; exit 0 }
+          gh release download '${{ github.ref_name }}' --repo '${{ github.repository }}' --pattern 'larp-more-better-*.zip' --dir dist --clobber
+          $zips = @(Get-ChildItem dist/larp-more-better-*.zip -ErrorAction SilentlyContinue)
+          if (-not $zips) { Write-Host 'The release has no larp-more-better build.'; exit 0 }
+          foreach ($z in $zips) {
+            $line = '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $z.FullName).Hash, $z.Name
+            Add-Content -Encoding ascii -LiteralPath dist/SHA256SUMS.txt -Value $line
+            Write-Host $line
+          }
+
       # The launcher installs an update only when SHA256SUMS.txt carries a valid signature by the
       # fork's Ed25519 key (its public half is built into the launcher, apps/larp-launcher/src/update.rs).
       - name: Sign the checksums (when the signing key is set)

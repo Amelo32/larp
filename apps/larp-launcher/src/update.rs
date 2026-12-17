@@ -25,6 +25,9 @@ pub struct Release {
     pub zip_url: String,
     pub sums_url: String,
     pub sig_url: Option<String>,
+    /// The release's larp-more-better build (`larp-more-better-<tag>.zip`): name and address.
+    /// Its SHA-256 is in the same signed checksums as the UPDATE zip.
+    pub more_better: Option<(String, String)>,
     pub notes: String,
     /// Whether this release changes the updater's security code, against the installed release
     /// ([`review`]); set by the check, `None` until then.
@@ -274,6 +277,7 @@ fn release_of(v: &serde_json::Value) -> Result<Release, String> {
     let (_, sums_url) =
         find(&|n| n == "SHA256SUMS.txt").ok_or("the release has no SHA256SUMS.txt")?;
     let sig_url = find(&|n| n == "SHA256SUMS.txt.sig").map(|(_, u)| u);
+    let more_better = find(&|n| n.starts_with(MORE_BETTER_PREFIX) && n.ends_with(".zip"));
     let notes = v["body"]
         .as_str()
         .unwrap_or("")
@@ -287,6 +291,7 @@ fn release_of(v: &serde_json::Value) -> Result<Release, String> {
         zip_url,
         sums_url,
         sig_url,
+        more_better,
         notes,
         review: None,
     })
@@ -367,6 +372,57 @@ pub fn install(
     scan: bool,
     progress: &dyn Fn(String),
 ) -> Result<String, String> {
+    let zip = verified_download(rel, &rel.zip_name, &rel.zip_url, progress)?;
+    if scan {
+        crate::scan::check(root, &zip, progress)?;
+    }
+    progress("Installing…".into());
+    extract(root, zip, &rel.tag)
+}
+
+/// The file name every larp-more-better build of a release starts with.
+pub const MORE_BETTER_PREFIX: &str = "larp-more-better-";
+
+/// Files of a larp-more-better install that hold the player's own settings: written only where
+/// the install has none yet.
+const MORE_BETTER_KEPT: &[&str] = &["options.ini", "bindings.ini", "env.ini"];
+
+/// Where the larp-more-better build is installed: `LarpMoreBetter` beside the LarpCity folder,
+/// since its files and launcher are its own.
+pub fn more_better_dir(root: &Path) -> PathBuf {
+    root.parent().unwrap_or(root).join("LarpMoreBetter")
+}
+
+/// Downloads, verifies and installs `rel`'s larp-more-better build into [`more_better_dir`]:
+/// checked against the same signed checksums as the UPDATE zip and scanned the same way. The
+/// game folder LarpCity uses (`game-dir.txt`) is given to a new install.
+pub fn install_more_better(
+    root: &Path,
+    rel: &Release,
+    scan: bool,
+    progress: &dyn Fn(String),
+) -> Result<String, String> {
+    let (name, url) = rel.more_better.as_ref().ok_or("this release has no larp-more-better build")?;
+    let zip = verified_download(rel, name, url, progress)?;
+    let dest = more_better_dir(root);
+    if scan {
+        crate::scan::check(&dest, &zip, progress)?;
+    }
+    progress(format!("Installing larp-more-better into {}…", dest.display()));
+    std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let game_dir = dest.join("game-dir.txt");
+    if !game_dir.exists()
+        && let Ok(have) = std::fs::read(root.join("game-dir.txt"))
+    {
+        std::fs::write(&game_dir, have).map_err(|e| format!("{}: {e}", game_dir.display()))?;
+    }
+    let done = extract_into(&dest, zip, &rel.tag, MORE_BETTER_KEPT)?;
+    Ok(format!("larp-more-better: {done} Start it with larp-launcher.exe in {}.", dest.display()))
+}
+
+/// `name` of `rel` (at `url`), downloaded only when the release's checksums carry a valid
+/// signature by the fork's key and returned only when its SHA-256 is the one they name.
+fn verified_download(rel: &Release, name: &str, url: &str, progress: &dyn Fn(String)) -> Result<Vec<u8>, String> {
     if crate::util::process_running("larp.exe") {
         return Err("close the game first".into());
     }
@@ -379,10 +435,9 @@ pub fn install(
     let sig = get(sig_url, 4096)?;
     verify_signature(&sums, &String::from_utf8_lossy(&sig))?;
     let sums_text = String::from_utf8_lossy(&sums).into_owned();
-    let want = sum_for(&sums_text, &rel.zip_name)
-        .ok_or("the signed checksums do not name the UPDATE zip")?;
-    progress(format!("Signature OK. Downloading {}…", rel.zip_name));
-    let zip = get(&rel.zip_url, 512 << 20)?;
+    let want = sum_for(&sums_text, name).ok_or_else(|| format!("the signed checksums do not name {name}"))?;
+    progress(format!("Signature OK. Downloading {name}…"));
+    let zip = get(url, 512 << 20)?;
     let got = crate::util::hex(&Sha256::digest(&zip));
     if got != want {
         return Err(format!(
@@ -390,11 +445,7 @@ pub fn install(
         ));
     }
     progress("Checksum OK.".into());
-    if scan {
-        crate::scan::check(root, &zip, progress)?;
-    }
-    progress("Installing…".into());
-    extract(root, zip, &rel.tag)
+    Ok(zip)
 }
 
 /// The release tag a zip's name gives (`larp-fork-v1.3.0-windows-nvidia-UPDATE.zip` → `fork-v1.3.0`).
@@ -476,6 +527,11 @@ pub fn install_zip(
 
 /// Writes the files under the zip's `Larp/` into `root`, keeping the replaced ones.
 fn extract(root: &Path, zip: Vec<u8>, tag: &str) -> Result<String, String> {
+    extract_into(root, zip, tag, &[])
+}
+
+/// [`extract`], leaving each of `kept` (a path under `Larp/`) alone where `root` has it already.
+fn extract_into(root: &Path, zip: Vec<u8>, tag: &str, kept: &[&str]) -> Result<String, String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| e.to_string())?;
     let backup = root
         .join("backups")
@@ -505,6 +561,10 @@ fn extract(root: &Path, zip: Vec<u8>, tag: &str) -> Result<String, String> {
             continue;
         }
         let dest = root.join(rel_path);
+        if dest.is_file() && kept.iter().any(|k| rel_path == Path::new(k)) {
+            same += 1;
+            continue;
+        }
         let mut data = Vec::new();
         entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
         // Only what changed is written: a file already as the release has it is left alone
@@ -658,6 +718,35 @@ mod tests {
         let sig = "2cd9ff0753f5cb3536b650218c1099187c20857f36bbc6b58cd94f1eed6481807718c10683f70d1d6e5a4adc77d6927c657f0b6b2c0587ee1f1098da08eea509";
         assert_eq!(verify_signature(msg, sig), Ok(()));
         assert!(verify_signature(b"larp-launcher signature test!", sig).is_err());
+    }
+
+    #[test]
+    fn a_kept_settings_file_is_written_only_when_missing() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("larp-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("options.ini"), b"mine").unwrap();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            let o = zip::write::SimpleFileOptions::default();
+            for (name, data) in [("Larp/options.ini", b"theirs".as_slice()), ("Larp/bindings.ini", b"new"), ("Larp/bin/x.txt", b"x")] {
+                z.start_file(name, o).unwrap();
+                z.write_all(data).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        extract_into(&dir, buf.into_inner(), "fork-v9.9.9", MORE_BETTER_KEPT).unwrap();
+        assert_eq!(std::fs::read(dir.join("options.ini")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(dir.join("bindings.ini")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.join("bin/x.txt")).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_more_better_build_goes_beside_the_larpcity_folder() {
+        assert_eq!(more_better_dir(Path::new("C:/Games/Larp")), Path::new("C:/Games/LarpMoreBetter"));
     }
 
     #[test]
