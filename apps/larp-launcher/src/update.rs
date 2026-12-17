@@ -427,7 +427,98 @@ pub fn install_more_better(
         std::fs::write(&game_dir, have).map_err(|e| format!("{}: {e}", game_dir.display()))?;
     }
     let done = extract_into(&dest, zip, &rel.tag, MORE_BETTER_KEPT)?;
-    Ok(format!("larp-more-better: {done} Start it with larp-launcher.exe in {}.", dest.display()))
+    let nvidia = fill_nvidia(root, &dest, progress)?;
+    Ok(format!("larp-more-better: {done} {nvidia} Start it with larp-launcher.exe in {}.", dest.display()))
+}
+
+/// NVIDIA DLSS 310.9.16 and Streamline 2.14.16: the DLLs larp-more-better v0.6.3 ships, by their
+/// SHA-256. The fork's zip leaves them out (their licence), so [`fill_nvidia`] puts the same files
+/// in: larp-more-better runs with exactly the versions it was made with.
+const NVIDIA_DLSS: &str = "310.9.16";
+const NVIDIA_STREAMLINE: &str = "2.14.16";
+enum NvidiaSource {
+    /// `lib/Windows_x86_64/rel/<name>` of github.com/NVIDIA/DLSS at [`NVIDIA_DLSS`].
+    Dlss(&'static str),
+    /// `bin/x64/<name>` of the Streamline SDK zip at [`NVIDIA_STREAMLINE`].
+    Streamline(&'static str),
+}
+const NVIDIA_FILES: &[(&str, &str, NvidiaSource)] = &[
+    ("bin/dlss/nvngx_dlss.dll", "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e", NvidiaSource::Dlss("nvngx_dlss.dll")),
+    ("bin/dlss/nvngx_dlssd.dll", "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee", NvidiaSource::Dlss("nvngx_dlssd.dll")),
+    ("bin/dlss/nvngx_dlssg.dll", "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7", NvidiaSource::Dlss("nvngx_dlssg.dll")),
+    ("bin/streamline/nvngx_dlss.dll", "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e", NvidiaSource::Dlss("nvngx_dlss.dll")),
+    ("bin/streamline/nvngx_dlssg.dll", "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7", NvidiaSource::Dlss("nvngx_dlssg.dll")),
+    ("bin/streamline/sl.common.dll", "38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75", NvidiaSource::Streamline("sl.common.dll")),
+    ("bin/streamline/sl.dlss.dll", "18871eea87c90345da97d8109faa81ea7d5840e8d99b51b55b0e46cfa177f84e", NvidiaSource::Streamline("sl.dlss.dll")),
+    ("bin/streamline/sl.dlss_g.dll", "3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f", NvidiaSource::Streamline("sl.dlss_g.dll")),
+    ("bin/streamline/sl.interposer.dll", "b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf", NvidiaSource::Streamline("sl.interposer.dll")),
+    ("bin/streamline/sl.pcl.dll", "5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770", NvidiaSource::Streamline("sl.pcl.dll")),
+    ("bin/streamline/sl.reflex.dll", "443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122", NvidiaSource::Streamline("sl.reflex.dll")),
+];
+
+/// Puts larp-more-better's NVIDIA DLLs ([`NVIDIA_FILES`]) into `dest`: a file already there with
+/// its SHA-256 stays; else the same bytes from the LarpCity install at `root` (its Setup
+/// downloads the same versions); else downloaded from NVIDIA's GitHub. Every file is written only
+/// when its SHA-256 is the listed one.
+fn fill_nvidia(root: &Path, dest: &Path, progress: &dyn Fn(String)) -> Result<String, String> {
+    let digest = |b: &[u8]| crate::util::hex(&Sha256::digest(b));
+    let local = |p: &Path, want: &str| std::fs::read(p).ok().filter(|b| digest(b) == want);
+    let mut streamline: Option<zip::ZipArchive<std::io::Cursor<Vec<u8>>>> = None;
+    let (mut kept, mut copied, mut downloaded) = (0, 0, 0);
+    for (path, want, source) in NVIDIA_FILES {
+        let target = dest.join(path);
+        if local(&target, want).is_some() {
+            kept += 1;
+            continue;
+        }
+        let name = match source {
+            NvidiaSource::Dlss(n) | NvidiaSource::Streamline(n) => *n,
+        };
+        // The LarpCity install keeps the DLSS DLLs in bin\dlss only.
+        let from_larpcity = local(&root.join(path), want).or_else(|| match source {
+            NvidiaSource::Dlss(_) => local(&root.join("bin/dlss").join(name), want),
+            NvidiaSource::Streamline(_) => None,
+        });
+        let bytes = if let Some(b) = from_larpcity {
+            copied += 1;
+            b
+        } else {
+            let b = match source {
+                NvidiaSource::Dlss(n) => {
+                    progress(format!("Downloading NVIDIA DLSS {NVIDIA_DLSS} {n} from NVIDIA's GitHub…"));
+                    get(&format!("https://raw.githubusercontent.com/NVIDIA/DLSS/v{NVIDIA_DLSS}/lib/Windows_x86_64/rel/{n}"), 128 << 20)?
+                }
+                NvidiaSource::Streamline(n) => {
+                    if streamline.is_none() {
+                        progress(format!("Downloading NVIDIA Streamline {NVIDIA_STREAMLINE} from NVIDIA's GitHub (about 265 MB)…"));
+                        let z = get(&format!("https://github.com/NVIDIA-RTX/Streamline/releases/download/v{NVIDIA_STREAMLINE}/streamline-sdk-v{NVIDIA_STREAMLINE}.zip"), 512 << 20)?;
+                        streamline = Some(zip::ZipArchive::new(std::io::Cursor::new(z)).map_err(|e| e.to_string())?);
+                    }
+                    let archive = streamline.as_mut().expect("just opened");
+                    let wanted = format!("bin/x64/{n}");
+                    let index = (0..archive.len())
+                        .find(|&i| archive.by_index(i).is_ok_and(|e| e.name().is_ok_and(|n| n.replace('\\', "/").ends_with(&wanted))))
+                        .ok_or_else(|| format!("the Streamline SDK has no {wanted}"))?;
+                    let mut data = Vec::new();
+                    archive.by_index(index).map_err(|e| e.to_string())?.read_to_end(&mut data).map_err(|e| e.to_string())?;
+                    data
+                }
+            };
+            downloaded += 1;
+            b
+        };
+        let got = digest(&bytes);
+        if got != *want {
+            return Err(format!("NVIDIA {path}: SHA-256 {got} is not larp-more-better's {want}: not written"));
+        }
+        if let Some(dir) = target.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    Ok(format!(
+        "NVIDIA DLSS {NVIDIA_DLSS} and Streamline {NVIDIA_STREAMLINE} as larp-more-better ships them: {kept} already there, {copied} from your LarpCity install, {downloaded} downloaded from NVIDIA."
+    ))
 }
 
 /// `name` of `rel` (at `url`), downloaded only when the release's checksums carry a valid
@@ -751,6 +842,22 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("options.ini")).unwrap(), b"mine");
         assert_eq!(std::fs::read(dir.join("bindings.ini")).unwrap(), b"new");
         assert_eq!(std::fs::read(dir.join("bin/x.txt")).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fills a folder with larp-more-better's NVIDIA files from NVIDIA's GitHub (network; run by
+    /// hand: `cargo test -p larp-launcher nvidia_files_download -- --ignored`).
+    #[test]
+    #[ignore = "downloads about 380 MB from NVIDIA's GitHub"]
+    fn nvidia_files_download_with_larp_more_betters_hashes() {
+        let dir = std::env::temp_dir().join(format!("larp-nvidia-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let none = dir.join("no-larpcity");
+        let said = fill_nvidia(&none, &dir.join("mb"), &|l| println!("{l}")).unwrap();
+        println!("{said}");
+        assert!(said.contains("11 downloaded"), "{said}");
+        let again = fill_nvidia(&none, &dir.join("mb"), &|_| {}).unwrap();
+        assert!(again.contains("11 already there"), "{again}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
