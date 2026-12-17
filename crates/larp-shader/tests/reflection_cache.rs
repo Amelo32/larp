@@ -24,9 +24,9 @@ fn data(name: &str) -> String {
 }
 
 /// The rules of 34992f2b65a789a5 that change its glass resolve, not its cache (their `from`):
-/// the count of marked blocks that picks the dense path (0x180, 0x904, 0x928), the rays' spread
-/// weight (0xadc, 0xbfc, 0xd2c, 0x104c, 0x12fc) and the history's share (0x2288).
-const GLASS_FROM: [&str; 9] = ["0x180", "0x904", "0x928", "0xadc", "0xbfc", "0xd2c", "0x104c", "0x12fc", "0x2288"];
+/// the count of marked blocks that picks the dense path (0x180, 0x904, 0x928) and the rays' spread
+/// weight (0xadc, 0xbfc, 0xd2c, 0x104c, 0x12fc).
+const GLASS_FROM: [&str; 8] = ["0x180", "0x904", "0x928", "0xadc", "0xbfc", "0xd2c", "0x104c", "0x12fc"];
 
 /// The words of every cache rule of `code.rs` whose `fnv` is `fnv`, in table order.
 fn rule_words(fnv: &str) -> Vec<u32> {

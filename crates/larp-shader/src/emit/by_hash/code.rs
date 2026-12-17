@@ -492,17 +492,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x6A36_371B, // v_mul_f16 v27, v27, v27
         ],
     },
-    // The share of the frames before in a pixel without a ray of its own this frame. In sparse
-    // glass fifteen frames of sixteen are such, so at rest the spread above would outweigh the
-    // pixel's own rays and soften what they show sharp.
-    Code {
-        len: 9728,
-        fnv: 0x4a91_3b36_d8c4_f41d,
-        from: 0x2288,
-        to: 0x228c,
-        every_host: true,
-        words: &[0x3F7D_70A4], // 2280 v_cndmask_b32 v6, 0.99, v6, s[2:3] (0.98)
-    },
     // The reflections' spatial filters, SpatialFilter_Std (63381c3250b287fa) and SpatialFilter
     // (ff6fdf23ce0b9048): where they store a texel's filtered colour when the reflections are
     // traced at the screen's resolution (`global_illumination_quality` ultra), which the console
