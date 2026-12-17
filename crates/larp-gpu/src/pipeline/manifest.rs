@@ -215,6 +215,29 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_MEMORY",
     "LARP_SKIP_INTRO",
     "LARP_SKIP_BINK",
+    // Host-side locking, lookups and thread priorities (fence and copy-queue
+    // fast paths, flight and list gathering, footprint answers kept, dynamic
+    // descriptor runs, frame-thread and title-thread priorities): none
+    // reaches a pipeline's description or a translation's settings.
+    "LARP_FENCE_FAST_PATH",
+    "LARP_COPY_READY_FAST",
+    "LARP_FLIGHTS_INLINE",
+    "LARP_LIST_MEMBERSHIP",
+    "LARP_FOOTPRINT_CACHE",
+    "LARP_DYNAMIC_CHUNK",
+    "LARP_FRAME_THREADS_RAISED",
+    "LARP_TITLE_PRIORITIES",
+    "LARP_TITLE_PRIORITY_MAX",
+    // How the fed heap's announcements are queued (`heapfeed::shards`) and its
+    // check: the same bytes reach the same card buffer, so no pipeline's
+    // description or translation follows from either.
+    "LARP_FEED_SHARDS",
+    "LARP_FEED_SHARDS_CHECK",
+    // Where the feed's counts are added up (`heapfeed`) and how a placed
+    // view's shape is hashed (`descriptor`; its words are compared all the
+    // same): neither reaches a pipeline's description or translation.
+    "LARP_FEED_THREAD_COUNTS",
+    "LARP_DESC_SHAPE_FAST",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

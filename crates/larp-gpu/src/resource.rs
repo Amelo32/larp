@@ -3714,7 +3714,11 @@ fn texture_at_cache_on() -> bool {
 }
 
 /// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
-const TEXTURE_AT_TLS_MAX: usize = 16_384;
+/// The title's binds name tens of thousands of placed textures a frame, so a
+/// smaller bound clears the whole cache mid-frame and goes back to
+/// `PLACED_TEXTURES`' lock. Full, a thread's table is about 10 MB (72-byte
+/// entries, 131,072 buckets); with 8 recording threads about 80 MB at most.
+const TEXTURE_AT_TLS_MAX: usize = 65_536;
 
 /// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
 /// to `PLACED_TEXTURES` entries (`PLACED_TEXTURES` is append-only for the life
@@ -4151,6 +4155,21 @@ mod texture_at_cache_tests {
         assert!(parse_texture_at_cache(Some("on")));
         assert!(parse_texture_at_cache(Some("TRUE")));
         assert!(parse_texture_at_cache(Some(" yes ")));
+    }
+
+    /// 40,000 textures named in a frame (past the old 16,384 bound) stay
+    /// cached at [`TEXTURE_AT_TLS_MAX`]: asking again finds every one.
+    #[test]
+    fn texture_at_tls_cache_holds_a_frame_of_tens_of_thousands() {
+        let mut cache = TextureAtCache::new(TEXTURE_AT_TLS_MAX);
+        let key = [0u32; 14];
+        for address in 0..40_000u64 {
+            cache.get_or_insert_with(address, key, |a, _| Some(a as usize + 1));
+        }
+        for address in 0..40_000u64 {
+            let found = cache.get_or_insert_with(address, key, |_, _| panic!("{address} was dropped"));
+            assert_eq!(found, Some(address as usize + 1));
+        }
     }
 
     #[test]

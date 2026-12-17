@@ -555,6 +555,7 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     let keep_all = keep_command_memory();
+    let ran = Ran::new(ran, lists.len(), list_membership());
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -566,7 +567,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 states.push(state);
             }
             drop(_uploads);
-            if !keep_all && !ran.contains(&i) {
+            if !keep_all && !ran.has(i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
@@ -616,7 +617,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !keep_all && !ran.contains(&i) {
+        if !keep_all && !ran.has(i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -1016,16 +1017,33 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
 /// list's parts one after another; each naming runs all of them. Null lists
 /// are left out, and one `take` added nothing for is asked again where it is
 /// named again.
-fn take_in_order<T>(lists: &[This], mut take: impl FnMut(This, &mut Vec<T>)) -> (Vec<T>, Vec<usize>) {
+fn take_in_order<T>(lists: &[This], take: impl FnMut(This, &mut Vec<T>)) -> (Vec<T>, Vec<usize>) {
+    take_in_order_with(lists, list_membership(), take)
+}
+
+/// [`take_in_order`], with [`list_membership`]'s answer given: with it, a
+/// submission of more than [`MEMBERSHIP_FROM`] lists finds the lists it took
+/// in a hash map, not by a search of all taken so far.
+fn take_in_order_with<T>(
+    lists: &[This],
+    membership: bool,
+    mut take: impl FnMut(This, &mut Vec<T>),
+) -> (Vec<T>, Vec<usize>) {
     let mut taken: Vec<T> = Vec::with_capacity(lists.len());
     let mut order = Vec::with_capacity(lists.len());
     // The lists taken: where in `taken` their parts begin, and how many.
     let mut seen: Vec<(This, usize, usize)> = Vec::with_capacity(lists.len());
+    let mut index = (membership && lists.len() > MEMBERSHIP_FROM)
+        .then(crate::host::FastMap::<usize, (usize, usize)>::default);
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(&(_, start, len)) = seen.iter().find(|(t, ..)| *t == this) {
+        let found = match &index {
+            Some(map) => map.get(&(this as usize)).copied(),
+            None => seen.iter().find(|(t, ..)| *t == this).map(|&(_, start, len)| (start, len)),
+        };
+        if let Some((start, len)) = found {
             order.extend(start..start + len);
             continue;
         }
@@ -1034,15 +1052,115 @@ fn take_in_order<T>(lists: &[This], mut take: impl FnMut(This, &mut Vec<T>)) -> 
         let len = taken.len() - start;
         if len > 0 {
             order.extend(start..start + len);
-            seen.push((this, start, len));
+            match &mut index {
+                Some(map) => {
+                    map.insert(this as usize, (start, len));
+                }
+                None => seen.push((this, start, len)),
+            }
         }
     }
     (taken, order)
 }
 
+/// `LARP_LIST_MEMBERSHIP` (off by default): a submission's lists are matched
+/// in [`take_in_order`] and [`recycle`] by a hash map and a bit set instead
+/// of linear searches, which cost the square of the lists submitted at once.
+/// The same lists, order and recycling either way. Goes default or away once
+/// measured.
+fn list_membership() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_LIST_MEMBERSHIP");
+        if on {
+            tracing::info!("submitted lists matched by map and bit set (LARP_LIST_MEMBERSHIP)");
+        }
+        on
+    })
+}
+
+/// Below this many lists a linear search is as quick as a map or a set.
+const MEMBERSHIP_FROM: usize = 32;
+
+/// Which of a submission's `count` detached lists ran (`ran`, by place).
+enum Ran<'a> {
+    /// Every one, in order: nothing to look up.
+    All,
+    /// A bit per place.
+    Set(Vec<u64>),
+    /// Few: searched.
+    Listed(&'a [usize]),
+}
+
+impl<'a> Ran<'a> {
+    fn new(ran: &'a [usize], count: usize, membership: bool) -> Self {
+        if !membership {
+            return Self::Listed(ran);
+        }
+        if ran.len() == count && ran.iter().copied().eq(0..count) {
+            return Self::All;
+        }
+        if count <= MEMBERSHIP_FROM {
+            return Self::Listed(ran);
+        }
+        let mut bits = vec![0u64; count.div_ceil(64)];
+        for &i in ran.iter().filter(|&&i| i < count) {
+            bits[i / 64] |= 1 << (i % 64);
+        }
+        Self::Set(bits)
+    }
+
+    fn has(&self, i: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Set(bits) => bits.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0),
+            Self::Listed(ran) => ran.contains(&i),
+        }
+    }
+}
+
 #[cfg(test)]
 mod take_in_order_tests {
-    use super::{This, take_in_order};
+    use super::{Ran, This, take_in_order, take_in_order_with};
+
+    /// `LARP_LIST_MEMBERSHIP`: whichever lookup a submission's size picks,
+    /// a place ran exactly when `ran` names it.
+    #[test]
+    fn ran_lookup_names_exactly_the_places_that_ran() {
+        for count in [0usize, 1, 32, 33, 64, 65, 513] {
+            let all: Vec<usize> = (0..count).collect();
+            let odd: Vec<usize> = (0..count).filter(|i| i % 2 == 1).collect();
+            let some = vec![0, 3, 2, 3, 3, 5, 9, 11, 23, 64, 999];
+            for ran in [all.clone(), all.iter().rev().copied().collect(), odd, some, Vec::new()] {
+                for membership in [false, true] {
+                    let looked = Ran::new(&ran, count, membership);
+                    for i in 0..count {
+                        assert_eq!(looked.has(i), ran.contains(&i), "count {count}, place {i}, ran {ran:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `LARP_LIST_MEMBERSHIP`: past the map's threshold, a submission naming
+    /// lists again takes each once and runs each naming, as below it.
+    #[test]
+    fn map_lookup_takes_and_orders_as_the_search_does() {
+        // 40 distinct lists, every third with two parts, then each named again.
+        let named: Vec<usize> = (1..=40).chain((1..=40).rev()).collect();
+        let lists: Vec<This> = named.iter().map(|&n| list(n)).collect();
+        let take = |this: This, taken: &mut Vec<usize>| {
+            let n = this as usize / 0x1000;
+            let parts = if n % 3 == 0 { 2 } else { 1 };
+            taken.extend((0..parts).map(|part| n * 10 + part));
+        };
+        let searched = take_in_order_with(&lists, false, take);
+        let mapped = take_in_order_with(&lists, true, take);
+        assert_eq!(mapped, searched);
+        // Each list once: 40 lists, 13 of them (3, 6, .., 39) with two parts.
+        assert_eq!(mapped.0.len(), 53);
+        assert_eq!(mapped.1.len(), 106);
+    }
 
     /// A title list's address (never read).
     fn list(n: usize) -> This {

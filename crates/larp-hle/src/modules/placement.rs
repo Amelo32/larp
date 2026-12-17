@@ -697,6 +697,85 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Win32 thread priorities `title_priority` reads or gives.
+const IDLE: i32 = -15;
+const LOWEST: i32 = -2;
+const BELOW_NORMAL: i32 = -1;
+const TIME_CRITICAL: i32 = 15;
+
+/// The priority the host gives a title thread that asks for `asked`.
+///
+/// - `raise` (`LARP_TITLE_PRIORITIES`, off by default): the title's "idle"
+///   and "lowest" threads (the streaming
+///   pager's among them) run "below normal". On the console they get what
+///   the rest of the title leaves of its seven cores; on a PC with other
+///   programs and the layer's own workers busy such a thread can wait
+///   seconds for a turn, and the loading that waits on it with it. Goes
+///   default or away once measured.
+/// - `max` (`LARP_TITLE_PRIORITY_MAX=n`, `n` one of -1, 0, 1, 2; off by
+///   default): every title thread held at `n` at most, but for "time
+///   critical" (the title's audio thread), which is kept. Several of the
+///   title's job threads ask for "highest" and spin while they wait, which
+///   on a PC takes turns from the threads they wait for. Goes default or
+///   away once measured on the target CPUs.
+///
+/// Values outside -15..=15 are not levels but modes
+/// (`THREAD_MODE_BACKGROUND_BEGIN`/`END`) and pass through unchanged.
+fn title_priority(asked: i32, raise: bool, max: Option<i32>) -> i32 {
+    if !(IDLE..=TIME_CRITICAL).contains(&asked) {
+        return asked;
+    }
+    let given = match asked {
+        IDLE..=LOWEST if raise => BELOW_NORMAL,
+        other => other,
+    };
+    match max {
+        Some(max) if given != TIME_CRITICAL => given.min(max),
+        _ => given,
+    }
+}
+
+/// `LARP_TITLE_PRIORITY_MAX`: one of the levels -1 ("below normal") to 2
+/// ("highest"); unset, empty or anything else (with a warning) is no cap.
+fn parse_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+    larp_core::switch::word_in("LARP_TITLE_PRIORITY_MAX", value, &["-1", "0", "1", "2"])
+        .and_then(|n| n.parse().ok())
+}
+
+/// (`raise`, `max`) for [`title_priority`], read once.
+fn priority_rules() -> (bool, Option<i32>) {
+    static RULES: OnceLock<(bool, Option<i32>)> = OnceLock::new();
+    *RULES.get_or_init(|| {
+        let raise = larp_core::switch::on("LARP_TITLE_PRIORITIES");
+        let max = parse_priority_max(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref());
+        if raise {
+            tracing::info!("title threads asking for idle or lowest run below normal (LARP_TITLE_PRIORITIES)");
+        }
+        if let Some(n) = max {
+            tracing::info!(n, "title thread priorities capped (LARP_TITLE_PRIORITY_MAX), time critical kept");
+        }
+        (raise, max)
+    })
+}
+
+/// The title's thread priority, as [`title_priority`] gives it. Each level
+/// the title asks for is logged once.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    // A bit per level -15..=15 asked so far; modes outside it are not logged.
+    static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let (raise, max) = priority_rules();
+    let given = title_priority(priority, raise, max);
+    if (IDLE..=TIME_CRITICAL).contains(&priority) {
+        let bit = 1u32 << (priority - IDLE);
+        // Relaxed: only picks which call logs; orders nothing.
+        if ASKED.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+            tracing::info!(asked = priority, given, "a title thread asks for this priority (logged once per level)");
+        }
+    }
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    set(thread, given)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -706,7 +785,12 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+        ],
     }
 }
 
@@ -724,6 +808,47 @@ mod tests {
     /// two 32 MiB caches.
     const FIRST: u64 = 0xffff;
     const SECOND: u64 = 0xffff_0000;
+
+    /// Win32 `THREAD_PRIORITY_*`: idle, lowest, below normal, normal, above
+    /// normal, highest, time critical.
+    const LEVELS: [i32; 7] = [-15, -2, -1, 0, 1, 2, 15];
+
+    #[test]
+    fn title_priorities_raise_idle_and_lowest_only() {
+        let given: Vec<i32> = LEVELS.into_iter().map(|p| super::title_priority(p, true, None)).collect();
+        assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+        let asked: Vec<i32> = LEVELS.into_iter().map(|p| super::title_priority(p, false, None)).collect();
+        assert_eq!(asked, LEVELS);
+    }
+
+    #[test]
+    fn priority_max_holds_all_but_time_critical() {
+        let held = |raise, max| -> Vec<i32> { LEVELS.iter().map(|&p| super::title_priority(p, raise, max)).collect() };
+        assert_eq!(held(true, Some(0)), [-1, -1, -1, 0, 0, 0, 15]);
+        assert_eq!(held(true, Some(1)), [-1, -1, -1, 0, 1, 1, 15]);
+        assert_eq!(held(true, Some(-1)), [-1, -1, -1, -1, -1, -1, 15]);
+        assert_eq!(held(false, Some(0)), [-15, -2, -1, 0, 0, 0, 15], "the cap alone lowers, never raises");
+    }
+
+    #[test]
+    fn background_modes_pass_through_the_cap() {
+        // THREAD_MODE_BACKGROUND_BEGIN / _END are flags, not levels.
+        for mode in [0x0001_0000, 0x0002_0000] {
+            assert_eq!(super::title_priority(mode, true, Some(0)), mode);
+        }
+    }
+
+    #[test]
+    fn priority_max_reads_one_of_the_levels() {
+        let max = |v: &str| super::parse_priority_max(Some(OsStr::new(v)));
+        assert_eq!(super::parse_priority_max(None), None);
+        assert_eq!(max(""), None);
+        assert_eq!(max("0"), Some(0));
+        assert_eq!(max(" 2 "), Some(2));
+        assert_eq!(max("-1"), Some(-1));
+        assert_eq!(max("9"), None, "not a level: no cap");
+        assert_eq!(max("x"), None);
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {

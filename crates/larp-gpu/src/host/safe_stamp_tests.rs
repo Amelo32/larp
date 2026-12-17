@@ -465,6 +465,7 @@ mod mock_host {
                 copy_fence: new_mock_fence(None),
                 copy_sent: AtomicU64::new(0),
                 copy_waited: Mutex::new([0; 2]),
+                copy_ready: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 event,
                 rtv_size: 32,
                 messages: None,

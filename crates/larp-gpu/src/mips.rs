@@ -1328,6 +1328,68 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
 /// The footprint of subresource `sub` of a texture of description `d`, its
 /// rows, the bytes of a row with no padding, and its bytes.
 fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
+    type Answer = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
+    thread_local! {
+        /// This thread's last answers: layout arithmetic only, no resource
+        /// or data held.
+        static KNOWN: std::cell::RefCell<Recent<(D3D12_RESOURCE_DESC, u32), Answer>> =
+            const { std::cell::RefCell::new(Recent::new()) };
+    }
+    let cached = footprint_cache();
+    if cached && let Some(known) = KNOWN.with_borrow(|k| k.get(&(*d, sub))) {
+        return Some(known);
+    }
+    let answer = asked_footprint(d, sub);
+    if cached && let Some(answer) = answer {
+        KNOWN.with_borrow_mut(|k| k.put((*d, sub), answer));
+    }
+    answer
+}
+
+/// `LARP_FOOTPRINT_CACHE` (off by default): [`footprint`] keeps each
+/// thread's last [`Recent::MOST`] answers and gives a repeated question its
+/// answer without asking the device again. The device's answer follows from
+/// the description and subresource alone, and the host makes one device
+/// for the run, so a kept answer is the one the device would give. Goes
+/// default or away once measured.
+fn footprint_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FOOTPRINT_CACHE");
+        if on {
+            tracing::info!("texture layouts: the last answers kept per thread (LARP_FOOTPRINT_CACHE)");
+        }
+        on
+    })
+}
+
+/// The last [`Recent::MOST`] answers put, the newest found first; the
+/// oldest goes when a new one comes past that.
+struct Recent<K, V> {
+    entries: VecDeque<(K, V)>,
+}
+
+impl<K: PartialEq, V: Copy> Recent<K, V> {
+    const MOST: usize = 32;
+
+    const fn new() -> Self {
+        Self { entries: VecDeque::new() }
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        self.entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| *v)
+    }
+
+    fn put(&mut self, key: K, value: V) {
+        if self.entries.len() >= Self::MOST {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, value));
+    }
+}
+
+/// [`footprint`], asked of the device.
+fn asked_footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
     let host = crate::host::host()?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
@@ -4430,5 +4492,29 @@ mod make_ahead_tests {
         drop(strong);
         assert_eq!(weak.strong_count(), 0);
         assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::Recent;
+
+    /// `LARP_FOOTPRINT_CACHE`: the last 32 answers are found, the newest
+    /// for a key put twice, and the 33rd put drops the oldest only.
+    #[test]
+    fn recent_keeps_the_last_32_answers() {
+        let mut recent: Recent<(u64, u32), u64> = Recent::new();
+        assert_eq!(recent.get(&(1, 0)), None);
+        for i in 0..32u64 {
+            recent.put((i, 0), i * 10);
+        }
+        assert!((0..32u64).all(|i| recent.get(&(i, 0)) == Some(i * 10)));
+        assert_eq!(recent.get(&(5, 1)), None, "another subresource is another question");
+        recent.put((32, 0), 320);
+        assert_eq!(recent.get(&(0, 0)), None, "the oldest went");
+        assert_eq!(recent.get(&(1, 0)), Some(10));
+        assert_eq!(recent.get(&(32, 0)), Some(320));
+        recent.put((7, 0), 71);
+        assert_eq!(recent.get(&(7, 0)), Some(71), "the newest answer is found first");
     }
 }

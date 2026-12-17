@@ -273,6 +273,11 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// Per host queue, a value of `copy_fence` its wait is already on the
+    /// queue for, or that the fence had reached: `copy_waited` once the
+    /// wait for it is made, read without that lock
+    /// ([`copy_ready_fast`]).
+    copy_ready: [std::sync::atomic::AtomicU64; 2],
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -1199,6 +1204,58 @@ impl CopySignalled {
             }
         }
     }
+}
+
+/// `LARP_COPY_READY_FAST` (off by default): [`Host::behind_copies`] for a
+/// queue already behind the copies sent answers from an atomic
+/// (`Host::copy_ready`) without `copy_waited`'s lock. It returns only where
+/// the locked check would: a value is stored there after the wait for it is
+/// on the queue (or the fence reached it), and `copy_waited` holds that
+/// value or more by then. Goes default or away once measured.
+fn copy_ready_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_COPY_READY_FAST");
+        if on {
+            tracing::info!("host queues behind the copy queue checked without its lock (LARP_COPY_READY_FAST)");
+        }
+        on
+    })
+}
+
+/// `LARP_FLIGHTS_INLINE` (off by default): [`Host::flights`] gathers a
+/// queue's flights in an 8-entry array on the stack ([`with_collected`]),
+/// falling back to a `Vec` past 8, instead of a `Vec` each call. The same
+/// flights in the same order either way. Goes default or away once measured.
+fn flights_inline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FLIGHTS_INLINE");
+        if on {
+            tracing::info!("flights in the air gathered on the stack (LARP_FLIGHTS_INLINE)");
+        }
+        on
+    })
+}
+
+/// `f` of every item of `items`, in order, as one slice: up to 8 held in an
+/// array on the stack, more in a `Vec` (`fill` pads the array's unused end
+/// and is never given to `f`).
+fn with_collected<T: Copy, R>(mut items: impl Iterator<Item = T>, fill: T, f: impl FnOnce(&[T]) -> R) -> R {
+    let mut inline = [fill; 8];
+    let mut n = 0;
+    for item in items.by_ref().take(inline.len()) {
+        inline[n] = item;
+        n += 1;
+    }
+    let Some(next) = items.next() else {
+        return f(&inline[..n]);
+    };
+    let mut all = Vec::with_capacity(n + 1 + items.size_hint().0);
+    all.extend_from_slice(&inline);
+    all.push(next);
+    all.extend(items);
+    f(&all)
 }
 
 /// Guarded copy-signal history for [`Host::behind_copies`], under the
@@ -4310,9 +4367,36 @@ pub fn on_frame_thread(start: fn()) {
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
+    if frame_threads_raised() {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        // SAFETY: the calling thread's own pseudo-handle.
+        if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("a frame thread could not be raised ({e}); it runs as made (said once)"));
+        }
+    }
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
+}
+
+/// `LARP_FRAME_THREADS_RAISED` (off by default): the layer's frame threads
+/// ([`frame_thread`]) run above normal, ahead of the title's threads and of
+/// the pipeline workers, so a frame that waits for one of them is not left
+/// waiting for a core. On a six-core CPU kept busy by the title the source
+/// fork measured 8.6 to 9.6 fps; not measured on a larger CPU. These are the
+/// layer's threads, not the title's recording threads that
+/// `LARP_SUBRENDER_BOOST_PRIORITY` raises in critical phases. Goes default
+/// or away once measured.
+fn frame_threads_raised() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FRAME_THREADS_RAISED");
+        if on {
+            tracing::info!("the layer's frame threads run above normal (LARP_FRAME_THREADS_RAISED)");
+        }
+        on
+    })
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -5877,6 +5961,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            copy_ready: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             event,
             rtv_size,
             messages,
@@ -12041,6 +12126,12 @@ impl Host {
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
+        let fast = copy_ready_fast();
+        // Acquire pairs with the Release stores below, made once the wait
+        // is on the queue: a thread that returns here sends behind it.
+        if fast && value <= self.copy_ready[queue].load(Ordering::Acquire) {
+            return;
+        }
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
             return;
@@ -12055,12 +12146,21 @@ impl Host {
             0
         };
         if reached >= value {
+            if fast {
+                // Release: pairs with the Acquire load above.
+                self.copy_ready[queue].store(value, Ordering::Release);
+            }
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.copy_fence, value) }) {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
+        } else if fast {
+            // Release: pairs with the Acquire load above. Stored after the
+            // wait is on the queue, never before, and under `copy_waited`,
+            // so the values stored only grow.
+            self.copy_ready[queue].store(value, Ordering::Release);
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind_copies(queue, not_run);
@@ -14169,14 +14269,14 @@ impl Host {
             return None;
         }
         let line = line();
-        let flights: Vec<(u64, Option<&Touch>)> = line
-            .line
-            .iter()
-            .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor && flight.fence <= latest => Some((flight.fence, flight.touch_ref())),
-                _ => None,
-            })
-            .collect();
+        let flights = line.line.iter().filter_map(|item| match item {
+            Late::Run(flight) if flight.queue == of && flight.fence > floor && flight.fence <= latest => Some((flight.fence, flight.touch_ref())),
+            _ => None,
+        });
+        if flights_inline() {
+            return with_collected(flights, (0, None), |flights| (!flights.is_empty()).then(|| f(flights, waited)));
+        }
+        let flights: Vec<(u64, Option<&Touch>)> = flights.collect();
         if flights.is_empty() {
             return None;
         }
@@ -30200,5 +30300,21 @@ mod fed_gpu_write_interval_tests {
         insert_sorted_interval(&mut w, u64::MAX - 16, u64::MAX);
         assert!(overlaps(&w, u64::MAX - 32, 32));
         assert!(!overlaps(&w, u64::MAX - 32, 16));
+    }
+}
+
+#[cfg(test)]
+mod flights_inline_tests {
+    use super::with_collected;
+
+    /// Every item, in order, whether they fit the 8 on the stack or not;
+    /// the padding never shows.
+    #[test]
+    fn collected_items_are_all_given_in_order() {
+        for len in [0usize, 1, 7, 8, 9, 20] {
+            let want: Vec<u64> = (1..=len as u64).collect();
+            let got = with_collected(want.iter().copied(), 0, |s| s.to_vec());
+            assert_eq!(got, want, "{len} items");
+        }
     }
 }

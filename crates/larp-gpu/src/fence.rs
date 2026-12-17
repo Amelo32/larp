@@ -231,8 +231,30 @@ pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
 
+/// `LARP_FENCE_FAST_PATH` (off by default): a wait or an event for a value
+/// the fence has already reached is answered from the value alone, without
+/// taking `waiters`, which every signal of the fence also takes. The answer
+/// is the one the locked check gives: a value read outside the lock is one
+/// that `set` published, before or after any concurrent signal. Goes default
+/// or away once measured.
+fn fast_path() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FENCE_FAST_PATH");
+        if on {
+            tracing::info!("fences: reached values answered without the waiters lock (LARP_FENCE_FAST_PATH)");
+        }
+        on
+    })
+}
+
 /// Register before settling: the settle itself can reach and rewind the fence.
 fn wait_null_event_with(this: This, target: u64, settle: impl FnOnce()) -> HRESULT {
+    wait_null_event_fast(this, target, fast_path(), settle)
+}
+
+/// [`wait_null_event_with`], with [`fast_path`]'s answer given.
+fn wait_null_event_fast(this: This, target: u64, fast: bool, settle: impl FnOnce()) -> HRESULT {
     if value(this) >= target {
         return S_OK;
     }
@@ -240,6 +262,11 @@ fn wait_null_event_with(this: This, target: u64, settle: impl FnOnce()) -> HRESU
         return S_OK;
     };
     settle();
+    // The settle often reaches the target itself. `met` is the predicate
+    // the wait below checks first, so returning here answers the same.
+    if fast && wait.met() {
+        return S_OK;
+    }
     let fence = fence(this);
     let waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(test)]
@@ -266,15 +293,27 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             }
         });
     }
+    event_on_completion(this, value, event as usize, fast_path())
+}
+
+/// [`set_event_on_completion`] for a real `event`, with [`fast_path`]'s
+/// answer given.
+fn event_on_completion(this: This, value: u64, event: usize, fast: bool) -> HRESULT {
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    if fence.value.load(Ordering::Acquire) >= value {
-        set_event(event as usize);
+    // Acquire pairs with the Release in publish_locked, as the check under
+    // the lock below does; a miss is checked again there.
+    if fast && fence.value.load(Ordering::Acquire) >= value {
+        set_event(event);
         return S_OK;
     }
-    waiters.push((value, Completion::Event(event as usize)));
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    if fence.value.load(Ordering::Acquire) >= value {
+        set_event(event);
+        return S_OK;
+    }
+    waiters.push((value, Completion::Event(event)));
     #[cfg(feature = "diagnostics")]
-    crate::copystat::fence_asked(event as usize);
+    crate::copystat::fence_asked(event);
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -597,6 +636,65 @@ mod tests {
         assert!(higher.met());
         drop(higher);
         assert!(fence.waiters.lock().unwrap().is_empty());
+    }
+
+    /// `LARP_FENCE_FAST_PATH`: an event for a value the fence has reached is
+    /// set without the waiters lock (here held by the test, so the locked
+    /// path could not return) and without a registration; an event for a
+    /// value not reached still registers and is set by the signal.
+    #[test]
+    fn fast_path_sets_a_reached_event_without_the_waiters_lock() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let f = Arc::new(TestFence::new(3));
+        // SAFETY: creating unnamed manual-reset Win32 events.
+        let reached = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) } as usize;
+        let later = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) } as usize;
+        assert!(reached != 0 && later != 0);
+        {
+            let fence = fence(f.ptr());
+            let _held = fence.waiters.lock().unwrap();
+            let (send, returned) = mpsc::channel();
+            let asker = Arc::clone(&f);
+            std::thread::spawn(move || {
+                let _ = send.send(event_on_completion(asker.ptr(), 3, reached, true));
+            });
+            assert_eq!(returned.recv_timeout(HANG_GUARD), Ok(S_OK));
+            assert_eq!(unsafe { WaitForSingleObject(reached as _, 0) }, WAIT_OBJECT_0);
+        }
+        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty(), "a reached value registers nothing");
+
+        assert_eq!(event_on_completion(f.ptr(), 4, later, true), S_OK);
+        assert_eq!(unsafe { WaitForSingleObject(later as _, 0) }, WAIT_TIMEOUT);
+        assert_eq!(fence(f.ptr()).waiters.lock().unwrap().len(), 1);
+        set(f.ptr(), 4);
+        assert_eq!(unsafe { WaitForSingleObject(later as _, 0) }, WAIT_OBJECT_0);
+        // SAFETY: the events made above, closed once.
+        unsafe {
+            CloseHandle(reached as _);
+            CloseHandle(later as _);
+        }
+    }
+
+    /// `LARP_FENCE_FAST_PATH`: a wait its settle completes returns, leaves no
+    /// registration behind, and a wait still short blocks until the signal.
+    #[test]
+    fn fast_path_wait_returns_once_settled_and_still_blocks_short() {
+        let f = Arc::new(TestFence::new(0));
+        let ptr = f.ptr();
+        assert_eq!(wait_null_event_fast(ptr, 2, true, || set(ptr, 2)), S_OK);
+        assert!(fence(ptr).waiters.lock().unwrap().is_empty());
+
+        let waiting = Arc::clone(&f);
+        let (send, returned) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(wait_null_event_fast(waiting.ptr(), 9, true, || {}));
+        });
+        f.wait_until_blocked(1);
+        assert!(returned.try_recv().is_err(), "a value short of the target blocks");
+        set(ptr, 9);
+        assert_eq!(returned.recv_timeout(HANG_GUARD), Ok(S_OK));
     }
 
     #[test]

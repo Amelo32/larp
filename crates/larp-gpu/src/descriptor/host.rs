@@ -524,6 +524,11 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
+    /// Per recording thread ([`chunk_index`]), a run of dynamic slots taken
+    /// from `next` in one go, `(next, end)`, that its tables are cut from
+    /// without `next`'s lock ([`dynamic_chunk`]). Taken before `next` where
+    /// both are.
+    chunks: [Mutex<(u32, u32)>; CHUNKS],
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -951,6 +956,52 @@ pub(crate) fn probe_view_limit() {
 /// have run, or it is reset or released.
 const SINGLES: u32 = 1 << 17;
 
+/// How many runs of dynamic slots a heap keeps for recording threads
+/// ([`HostHeap::chunks`]); threads past that share one.
+const CHUNKS: usize = 16;
+
+/// `LARP_DYNAMIC_CHUNK` (`64`, `128`, `256` or `512`; unset: off): each
+/// recording thread takes dynamic slots that many at a time and cuts its
+/// shorter tables from them under a lock of its own, not the heap's, which
+/// every thread's tables take otherwise. What is left of a run goes back
+/// when the thread takes its next; a table's slots go back one table at a
+/// time, as ever. Holds up to 16 runs aside (8,192 of the 131,072 slots at
+/// 512). Goes default or away once measured.
+fn dynamic_chunk() -> u32 {
+    static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let chunk = parse_dynamic_chunk(std::env::var_os("LARP_DYNAMIC_CHUNK").as_deref());
+        if chunk > 0 {
+            tracing::info!(chunk, "dynamic descriptor slots taken in runs per thread (LARP_DYNAMIC_CHUNK)");
+        }
+        chunk
+    })
+}
+
+/// [`dynamic_chunk`] of a value: 0 (off) for unset, empty or another word.
+fn parse_dynamic_chunk(value: Option<&std::ffi::OsStr>) -> u32 {
+    larp_core::switch::word_in("LARP_DYNAMIC_CHUNK", value, &["64", "128", "256", "512"])
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// This thread's run among [`CHUNKS`].
+fn chunk_index() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local!(static INDEX: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % CHUNKS);
+    INDEX.with(|i| *i)
+}
+
+/// `n` slots cut from the front of the run `(next, end)`: the first's
+/// index, if the run holds `n` (and `n` is not 0).
+fn cut_from_run(run: &mut (u32, u32), n: u32) -> Option<u32> {
+    let (next, end) = *run;
+    (n > 0 && end.saturating_sub(next) >= n).then(|| {
+        run.0 = next + n;
+        next
+    })
+}
+
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
@@ -1187,6 +1238,7 @@ impl HostHeap {
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            chunks: [const { Mutex::new((0, 0)) }; CHUNKS],
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1744,19 +1796,13 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // From `next` to the end, then back to `n - 1` slots past `next`: a
-        // free run that lies across `next` is found too, and a run never wraps
-        // past the end.
-        let found = if enough { free_run(taken, *next as usize, n) } else { None };
+        let chunk = dynamic_chunk().min(self.dynamic);
+        let found = if chunk > 0 && n < chunk {
+            self.dynamic_from_run(n, chunk)
+        } else {
+            self.take_run(n)
+        };
         let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
-            }
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if dynamic_refusal_due(failures) {
@@ -1771,13 +1817,57 @@ impl HostHeap {
             return None;
         };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+        {
+            crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+            drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        Some(self.dynamic_base + first)
+    }
+
+    /// [`HostHeap::dynamic`] cut from this thread's run of `chunk` slots
+    /// ([`dynamic_chunk`]): a new run when it is too short, what was left of
+    /// the old one given back first, and the `n` slots alone where no run
+    /// of `chunk` is free. Relative to the first dynamic slot.
+    fn dynamic_from_run(&self, n: u32, chunk: u32) -> Option<u32> {
+        let mut own = self.chunks[chunk_index()].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(first) = cut_from_run(&mut own, n) {
+            return Some(first);
+        }
+        let (at, end) = std::mem::take(&mut *own);
+        if end > at {
+            // Lock order: this run's, then `next` (in `release`).
+            self.release(self.dynamic_base + at, end - at);
+        }
+        if let Some(first) = self.take_run(chunk) {
+            *own = (first, first + chunk);
+            return cut_from_run(&mut own, n);
+        }
+        drop(own);
+        self.take_run(n)
+    }
+
+    /// `n` consecutive free dynamic slots marked taken, under `next`'s
+    /// lock: the first's index relative to the first dynamic slot.
+    fn take_run(&self, n: u32) -> Option<u32> {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, taken) = &mut *guard;
+        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
+            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        let n = n as usize;
+        // From `next` to the end, then back to `n - 1` slots past `next`: a
+        // free run that lies across `next` is found too, and a run never wraps
+        // past the end.
+        let found = if enough { free_run(taken, *next as usize, n) } else { None };
+        let Some(first) = found else {
+            if enough {
+                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            return None;
+        };
         taken[first..first + n].fill(true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
         *next = ((first + n) % self.dynamic as usize) as u32;
-        Some(self.dynamic_base + first as u32)
+        Some(first as u32)
     }
 
     /// Where the `size` bytes at title address `address` (a table's
@@ -8532,5 +8622,37 @@ mod drawstat_tests {
         assert_eq!(readable_bucket(OTHER, true), READABLE_EMPTY);
         assert_eq!(readable_bucket(OTHER, false), OTHER);
         assert_eq!(readable_bucket(BUFFER_NONE, false), BUFFER_NONE);
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::{cut_from_run, parse_dynamic_chunk};
+    use std::ffi::OsStr;
+
+    /// `LARP_DYNAMIC_CHUNK`: tables come out of a thread's run one after
+    /// the other, never past its end, until it is too short.
+    #[test]
+    fn tables_are_cut_from_a_run_until_it_is_too_short() {
+        let mut run = (100, 110);
+        assert_eq!(cut_from_run(&mut run, 4), Some(100));
+        assert_eq!(cut_from_run(&mut run, 4), Some(104));
+        assert_eq!(cut_from_run(&mut run, 4), None, "two left");
+        assert_eq!(run, (108, 110), "a refused cut leaves the run");
+        assert_eq!(cut_from_run(&mut run, 2), Some(108));
+        assert_eq!(cut_from_run(&mut run, 1), None);
+        assert_eq!(cut_from_run(&mut (5, 9), 0), None, "no empty table");
+        assert_eq!(cut_from_run(&mut (0, 0), 1), None, "no run yet");
+    }
+
+    #[test]
+    fn dynamic_chunk_reads_one_of_its_sizes_else_off() {
+        let chunk = |v: &str| parse_dynamic_chunk(Some(OsStr::new(v)));
+        assert_eq!(parse_dynamic_chunk(None), 0);
+        assert_eq!(chunk(""), 0);
+        assert_eq!(chunk("64"), 64);
+        assert_eq!(chunk(" 512 "), 512);
+        assert_eq!(chunk("100"), 0, "not one of the sizes");
+        assert_eq!(chunk("on"), 0);
     }
 }
