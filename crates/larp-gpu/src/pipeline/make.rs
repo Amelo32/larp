@@ -1105,6 +1105,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                             // `run_budgeted_wait` already ran `wait_budgeted` and recorded
                             // `dropped_frame` if `p.made` is still empty.
                         }
+                        BudgetedWait::DefaultPath
+                            if within_grace(p, frame) =>
+                        {
+                            // A later frame of a pipeline that missed the budget, still within
+                            // its grace ([`super::grace`]): the budget again, and its draw left
+                            // out meanwhile, in place of a full wait on the render thread.
+                            if let Some(budget) = pipeline_wait_budget() {
+                                wait_budgeted(p, frame, budget);
+                            }
+                        }
                         BudgetedWait::DefaultPath => {
                             if waits_for_all() {
                                 wait_for(p, frame);
@@ -1121,6 +1131,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether `p`, not made yet, stays out of this frame's draws within its grace
+/// ([`super::grace`]): a non-lasting graphics pipeline (not a quad mask variant) that already
+/// missed the frame budget in an earlier frame, under a budget, its grace not used up.
+fn within_grace(p: &Pending, frame: u64) -> bool {
+    pipeline_wait_budget().is_some()
+        && !p.lasting()
+        && p.base.is_none()
+        && p.dropped_frame.load(Ordering::Acquire) != NO_DROPPED_FRAME
+        && !super::grace::over(p as *const Pending as usize, frame)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1270,10 +1291,11 @@ fn parse_wait_budget_for(raw: Option<&str>, battlemage: bool) -> Option<Duration
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget_for(
-            std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref(),
-            crate::host::is_intel_battlemage(),
-        );
+        // Unset: 1 ms while the grace window is on ([`super::grace::budget`]), 8 ms on Battlemage.
+        let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok().filter(|v| !v.trim().is_empty());
+        let battlemage = crate::host::is_intel_battlemage();
+        let raw = if raw.is_none() && battlemage { None } else { super::grace::budget(raw) };
+        let budget = parse_wait_budget_for(raw.as_deref(), battlemage);
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,

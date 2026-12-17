@@ -1470,6 +1470,7 @@ pub(crate) use make::{SinceReport, since_report};
 pub(crate) use make::testing as make_testing;
 mod catalog;
 mod created;
+mod grace;
 pub(crate) mod host;
 mod known;
 mod make;

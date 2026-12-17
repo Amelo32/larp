@@ -68,6 +68,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
+    // How long a draw whose pipeline is being made stays out (`pipeline::grace`): when it is
+    // drawn, not what is made.
+    "LARP_PIPELINE_GRACE_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     // Host-only pipeline compile scheduling and post-warmup DXIL memory
