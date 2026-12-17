@@ -53,6 +53,13 @@ pub struct Config {
     /// Which build Play starts: larp-more-better (`Some(true)`), LarpCity (`Some(false)`), or
     /// unset: larp-more-better when it is installed beside this folder, else LarpCity.
     pub play_more_better: Option<bool>,
+    /// larp-more-better: VI-Ultrawide on (`LARP_ULTRAWIDE`), for ultrawide and any size.
+    pub mb_ultrawide: bool,
+    /// larp-more-better's ultrawide output size; `None`: the desktop's.
+    pub mb_ultrawide_size: Option<(u32, u32)>,
+    /// larp-more-better's render size as a percentage of the output (33 to 100); `None`: its
+    /// own upscaler mode setting.
+    pub mb_upscale: Option<u32>,
 }
 
 impl Default for Config {
@@ -76,6 +83,9 @@ impl Default for Config {
             github_reports: false,
             scan_updates: true,
             play_more_better: None,
+            mb_ultrawide: false,
+            mb_ultrawide_size: None,
+            mb_upscale: None,
         }
     }
 }
@@ -124,6 +134,9 @@ impl Config {
                 "discord_reports" => c.discord_reports = v == "yes",
                 "github_reports" => c.github_reports = v == "yes",
                 "scan_updates" => c.scan_updates = v != "no",
+                "mb_ultrawide" => c.mb_ultrawide = v == "yes",
+                "mb_ultrawide_size" => c.mb_ultrawide_size = size(v),
+                "mb_upscale" => c.mb_upscale = v.trim_end_matches('%').parse().ok().filter(|p| (33..=100).contains(p)),
                 "play_build" => {
                     c.play_more_better = match v {
                         "larp-more-better" => Some(true),
@@ -169,7 +182,7 @@ impl Config {
         };
         let yes = |b: bool| if b { "yes" } else { "no" };
         let text = format!(
-            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\ntuned_output = {}\r\nupdate_channel = {}\r\nsecurity_review = {}\r\nplay_build = {}\r\n",
+            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\ntuned_output = {}\r\nupdate_channel = {}\r\nsecurity_review = {}\r\nplay_build = {}\r\nmb_ultrawide = {}\r\nmb_ultrawide_size = {}\r\nmb_upscale = {}\r\n",
             if self.updates { "on" } else { "off" },
             self.last_update_check,
             yes(self.nvidia_app_done),
@@ -196,6 +209,9 @@ impl Config {
                 Some(false) => "larpcity",
                 None => "auto",
             },
+            yes(self.mb_ultrawide),
+            self.mb_ultrawide_size.map_or("desktop".to_owned(), |(w, h)| format!("{w}x{h}")),
+            self.mb_upscale.map_or("own".to_owned(), |p| format!("{p}%")),
         );
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -247,6 +263,13 @@ mod play_build_tests {
         }
         std::fs::write(&path, "controls = xbox\r\n").unwrap();
         assert_eq!(Config::load(&path).play_more_better, None);
+        let c = Config { mb_ultrawide: true, mb_ultrawide_size: Some((5160, 2160)), mb_upscale: Some(77), ..Config::default() };
+        c.save(&path);
+        let back = Config::load(&path);
+        assert_eq!((back.mb_ultrawide, back.mb_ultrawide_size, back.mb_upscale), (true, Some((5160, 2160)), Some(77)));
+        let c = Config { mb_upscale: None, ..Config::default() };
+        c.save(&path);
+        assert_eq!(Config::load(&path).mb_upscale, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1306,6 +1306,10 @@ impl App {
                 .clicked()
             {
                 let synced = self.sync_saves(true);
+                if let Err(e) = play::prepare_more_better(dir, &self.cfg) {
+                    self.message = Some((false, format!("larp-more-better's options not written: {e}")));
+                    return;
+                }
                 match std::process::Command::new(dir.join("larp-launcher.exe")).arg("--play").current_dir(dir).spawn() {
                     Ok(child) => {
                         self.mb_child = Some(child);
@@ -1317,12 +1321,77 @@ impl App {
             if ui.add_enabled(!running, egui::Button::new("larp-more-better settings…")).clicked() {
                 let _ = std::process::Command::new(dir.join("larp-launcher.exe")).current_dir(dir).spawn();
             }
-            ui.label(RichText::new("Graphics, upscaler and frame generation are set in larp-more-better's own launcher (the settings button); Play starts the game with them.").weak());
+            ui.label(RichText::new("Graphics, upscaler and frame generation are set in larp-more-better's own launcher (the settings button); Play starts the game with them, and with the two options below.").weak());
+            ui.add_space(8.0);
+            self.more_better_options(ui);
         }
         if let Some(job) = &self.job {
             for l in job.lines.lock().unwrap().iter() {
                 ui.label(l);
             }
+        }
+    }
+
+    /// larp-more-better's options LarpLauncher sets (written into its `env.ini` at Play,
+    /// [`play::prepare_more_better`]): ultrawide / any output size, and the render size as a
+    /// percentage.
+    fn more_better_options(&mut self, ui: &mut egui::Ui) {
+        let before = (self.cfg.mb_ultrawide, self.cfg.mb_ultrawide_size, self.cfg.mb_upscale);
+        ui.group(|ui| {
+            ui.checkbox(&mut self.cfg.mb_ultrawide, RichText::new("Ultrawide / any resolution (DSR and DLDSR too)").strong())
+                .on_hover_text("VI-Ultrawide by outcome, built into larp-more-better: the game outputs at the size below (21:9, 32:9, 16:10…, or a DSR / DLDSR size larger than your monitor) with the HUD, menus, map and loading art laid out for it. Sets larp-more-better's own Resolution to default, which it needs. Options (FOV, HUD size) are in LarpMoreBetter\\ultrawide\\uw-options.ini.");
+            if self.cfg.mb_ultrawide {
+                let desk = self.hw.display;
+                // DLDSR's two factors are 1.78x and 2.25x the pixels: 4/3 and 3/2 a side.
+                let scaled = |num: u32, den: u32| ((desk.0 * num / den) & !1, (desk.1 * num / den) & !1);
+                let (dl178, dl225) = (scaled(4, 3), scaled(3, 2));
+                let label = |s: Option<(u32, u32)>| match s {
+                    None => format!("Desktop size {}x{}", desk.0, desk.1),
+                    Some(v) if v == dl178 => format!("{}x{} (DLDSR 1.78x)", v.0, v.1),
+                    Some(v) if v == dl225 => format!("{}x{} (DLDSR 2.25x)", v.0, v.1),
+                    Some((w, h)) => format!("{w}x{h}"),
+                };
+                ui.horizontal(|ui| {
+                    ui.label("Output:");
+                    egui::ComboBox::from_id_salt("mb-uw-size").selected_text(label(self.cfg.mb_ultrawide_size)).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.cfg.mb_ultrawide_size, None, label(None));
+                        ui.selectable_value(&mut self.cfg.mb_ultrawide_size, Some(dl178), label(Some(dl178)));
+                        ui.selectable_value(&mut self.cfg.mb_ultrawide_size, Some(dl225), label(Some(dl225)));
+                        let custom = self.cfg.mb_ultrawide_size.filter(|s| *s != dl178 && *s != dl225);
+                        if ui.selectable_label(custom.is_some(), "Custom size").clicked() && custom.is_none() {
+                            self.cfg.mb_ultrawide_size = Some(desk);
+                        }
+                    });
+                });
+                if let Some((mut w, mut h)) = self.cfg.mb_ultrawide_size.filter(|s| *s != dl178 && *s != dl225) {
+                    ui.horizontal(|ui| {
+                        ui.label("Custom:");
+                        ui.add(egui::DragValue::new(&mut w).range(1280..=7680).speed(8));
+                        ui.label("x");
+                        ui.add(egui::DragValue::new(&mut h).range(720..=4320).speed(8));
+                    });
+                    self.cfg.mb_ultrawide_size = Some((w & !1, h & !1));
+                }
+                ui.label(RichText::new("A size larger than your monitor (DSR / DLDSR) is drawn at that size and shown scaled to the screen: sharper, and more GPU work.").weak());
+            }
+        });
+        ui.group(|ui| {
+            let mut own = self.cfg.mb_upscale.is_none();
+            ui.checkbox(&mut own, "Upscaling: larp-more-better's own mode (Quality, Balanced…)");
+            if own {
+                self.cfg.mb_upscale = None;
+            } else {
+                let mut pct = self.cfg.mb_upscale.unwrap_or(67);
+                ui.horizontal(|ui| {
+                    ui.label("Render size:");
+                    ui.add(egui::Slider::new(&mut pct, 33..=100).suffix("%"));
+                });
+                self.cfg.mb_upscale = Some(pct);
+                ui.label(RichText::new("Each side of the picture the game renders, as a percentage of the output, before DLSS, FSR or XeSS upscales it: 67% is Quality, 58% Balanced, 50% Performance, 100% native (DLAA).").weak());
+            }
+        });
+        if before != (self.cfg.mb_ultrawide, self.cfg.mb_ultrawide_size, self.cfg.mb_upscale) {
+            self.cfg.save(&self.paths.config_file());
         }
     }
 
