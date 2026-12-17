@@ -1146,8 +1146,8 @@ $env:LARP_HEAP_AHEAD = '0'
 # Preserve pre-set shell LARP_RECOMP and env.ini overrides for power users.
 if (-not $env:LARP_RECOMP) { $env:LARP_RECOMP = '0' }
 
-# Frontier visual stack defaults (DLSS reactive mask on, 16x AF, auto mip bias, weather & hair shadows on)
-if (-not $env:LARP_DLSS_REACTIVE) { $env:LARP_DLSS_REACTIVE = '1' }
+# Frontier visual stack defaults (DLSS reactive opt-in off, 16x AF, auto mip bias, weather & hair shadows on)
+$env:LARP_DLSS_REACTIVE = '0'
 $env:LARP_ANISO_16 = $(if ($opt['aniso_16'] -eq 'off') { '0' } else { '1' })
 if ($opt['depth_of_field'] -eq 'off') {
     if (-not $env:LARP_DOF) { $env:LARP_DOF = '0' }
