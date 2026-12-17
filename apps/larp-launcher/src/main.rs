@@ -204,7 +204,8 @@ impl App {
             releases: Arc::new(Mutex::new(None)),
             picked_tag: None,
             picked: Arc::new(Mutex::new(None)),
-            pick_more_better: false,
+            // larp-more-better is the build offered first (since 1.6.4).
+            pick_more_better: true,
             game_running: false,
             skip: std::collections::BTreeSet::new(),
             skip_seeded: false,
@@ -545,8 +546,8 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.label("Build:");
+            ui.radio_value(&mut self.pick_more_better, true, "larp-more-better (recommended)");
             ui.radio_value(&mut self.pick_more_better, false, "LarpCity (this folder)");
-            ui.radio_value(&mut self.pick_more_better, true, "larp-more-better");
         });
         let more_better = self.pick_more_better;
         let mb_dir = update::more_better_dir(&self.paths.root);
@@ -1899,10 +1900,21 @@ impl App {
                     } else if update::newer(&rel.tag, &have) {
                         ui.label(RichText::new(format!("{} is available", rel.tag)).strong());
                     }
+                    // The release's larp-more-better build, offered first, while the one installed
+                    // beside this folder (if any) is not this release's.
+                    let mb_dir = update::more_better_dir(&self.paths.root);
+                    let mb_have = mb_dir.join("VERSION.txt").exists().then(|| update::installed(&mb_dir));
+                    if rel.more_better.is_some() && mb_have.as_deref().and_then(update::installed_tag).as_deref() != Some(rel.tag.as_str()) {
+                        ui.label(RichText::new(format!("larp-more-better {} (recommended)", rel.tag)).strong());
+                        ui.label(RichText::new(format!("A separate build of the layer with its own launcher, installed in {} with the same game folder and the NVIDIA files it is made with.", mb_dir.display())).weak());
+                        self.install_more_better_offer(ui, ctx, rel.clone());
+                        ui.add_space(6.0);
+                    }
                     if back || update::newer(&rel.tag, &have) {
+                        ui.label(RichText::new("LarpCity").strong());
                         self.install_offer(ui, ctx, rel);
                     } else {
-                        ui.label(format!("Up to date ({}).", rel.tag));
+                        ui.label(format!("LarpCity up to date ({}).", rel.tag));
                     }
                 }
             }
