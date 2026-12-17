@@ -143,7 +143,8 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_DXC_JOBS` | `<1..16>` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation in `apps/larp/build.rs`; large shaders (`>150 KiB`, e.g. `191ecaed66eea3b1`) remain serialized to bound peak compiler memory. |
 | `LARP_FSR_AUTO_EXPOSURE` | `0`, `off`, `false`, `no` to disable | title / FSR default | Experimental AMD FSR-only override: clears `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` when creating the FSR context. Unset preserves the title's flags. Ignored by DLSS and DittoSR. |
 | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
-| `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache mapping resource addresses and descriptions to placed textures. Uses up to about 1 MiB per recording thread. |
+| `LARP_STAGING_HOLD` | `0`, `off`, `false`, `no` | on | Upload staging keeps as many 16 MiB arenas as it had busy at once in the last 5 minutes instead of releasing idle ones after 5 s, so streaming bursts (aiming, zooming, fast driving) do not make them again. Costs system memory for the held arenas. |
+| `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache mapping resource addresses and descriptions to placed textures. Uses up to about 10 MB per recording thread (65,536 entries). |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot weak memo for repeated shadow lookups inside a draw. Invalidates at list close/reset, a stage sequence change or the next frame. |
 
 ### v0.6.0 Runtime Defaults
