@@ -983,15 +983,39 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
+/// `LARP_DESC_SHAPE_FAST` (default on; `0` for one word a step): a placed
+/// view's shape is hashed two words a step ([`shape_hash_pairs`]), half the
+/// multiplies of one word a step, on every create of a placed view. The hash
+/// only places a shape in [`SHAPE_NUMBERS`] and [`SHAPE_INDEX`], where its
+/// words are compared, so a shape gets the same number either way. Read once,
+/// so every shape of a run is hashed alike. The switch goes once measured.
+fn shape_hash_paired() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_DESC_SHAPE_FAST").unwrap_or(true))
+}
+
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
-    }
-    h
+    if shape_hash_paired() { shape_hash_pairs(shape) } else { shape_hash_words(shape) }
+}
+
+/// One mixing step of [`shape_hash`] over `value`.
+fn shape_mix(h: u64, value: u64) -> u64 {
+    let h = (h ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ (h >> 29)
+}
+
+/// [`shape_hash`], one word a step.
+fn shape_hash_words(shape: &Shape) -> u64 {
+    shape.1.iter().chain(&shape.2).fold(u64::from(shape.0), |h, &word| shape_mix(h, u64::from(word)))
+}
+
+/// [`shape_hash`], two words a step (each array has an even number of them).
+fn shape_hash_pairs(shape: &Shape) -> u64 {
+    shape.1.chunks_exact(2).chain(shape.2.chunks_exact(2)).fold(u64::from(shape.0), |h, pair| {
+        shape_mix(h, u64::from(pair[0]) | u64::from(pair[1]) << 32)
+    })
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
@@ -2586,7 +2610,7 @@ mod upkeep_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{SHAPES, View, Views, due, fill_text, normalize_placed_desc, shape_of};
+    use super::{SHAPES, Shape, View, Views, due, fill_text, normalize_placed_desc, shape_hash_pairs, shape_hash_words, shape_of};
 
     fn views() -> Views {
         Views {
@@ -2767,5 +2791,32 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    /// Both ways of hashing a shape read every word of it and the unordered
+    /// flag, in place: a shape that differs in any one of them, or has two
+    /// words of a pair swapped, hashes differently, and an equal one alike.
+    #[test]
+    fn a_shape_hash_reads_every_word_in_its_place() {
+        let base: Shape = (false, std::array::from_fn(|i| 0x100 + i as u32), std::array::from_fn(|i| 0x200 + i as u32));
+        for hash in [shape_hash_words, shape_hash_pairs] {
+            let h = hash(&base);
+            let same: Shape = (false, base.1, base.2);
+            assert_eq!(hash(&same), h);
+            assert_ne!(hash(&(true, base.1, base.2)), h, "the unordered flag");
+            for i in 0..14 {
+                let mut s = base;
+                s.1[i] ^= 1 << (i % 32);
+                assert_ne!(hash(&s), h, "resource word {i}");
+                let mut s = base;
+                s.2[i] ^= 1 << (31 - i % 32);
+                assert_ne!(hash(&s), h, "view word {i}");
+            }
+            for pair in (0..14).step_by(2) {
+                let mut s = base;
+                s.1.swap(pair, pair + 1);
+                assert_ne!(hash(&s), h, "resource words {pair} and {} swapped", pair + 1);
+            }
+        }
     }
 }

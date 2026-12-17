@@ -62,6 +62,8 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, RingHeap, Staging, Want};
 
+mod shards;
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -616,6 +618,10 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether the card buffer is written directly ([`Feed::direct`] not 0):
+/// stored once in [`fill`], before `RANGE[1]`, and read with no lock.
+static DIRECT_FED: AtomicBool = AtomicBool::new(false);
+
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -653,14 +659,85 @@ pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
 /// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+static COUNTS: [AtomicU64; COUNTS_LEN] = [const { AtomicU64::new(0) }; COUNTS_LEN];
+const COUNTS_LEN: usize = 2 * EVENTS + 6;
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
+/// Adds `n` to count `at` of [`COUNTS`]: on this thread's own counts first
+/// with [`thread_counts_on`].
 fn count(at: usize, n: u64) {
+    if thread_counts_on() && THREAD_COUNTS.try_with(|c| c.add(at, n, add_shared)).is_ok() {
+        return;
+    }
+    add_shared(at, n);
+}
+
+fn add_shared(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
+}
+
+/// `LARP_FEED_THREAD_COUNTS` (default on; `0` for one shared add a count):
+/// each announcing thread keeps the feed's counts in its own memory and adds
+/// them to [`COUNTS`] every [`THREAD_COUNTS_EVERY`] adds and when it ends,
+/// instead of every announcement adding to the lines all announcing threads
+/// share. The frame line then shows a thread's counts up to that many adds
+/// late. Read once. The switch goes once measured.
+fn thread_counts_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_FEED_THREAD_COUNTS").unwrap_or(true))
+}
+
+/// Adds a thread makes to its own counts before it adds them to [`COUNTS`].
+const THREAD_COUNTS_EVERY: u32 = 256;
+
+/// A thread's counts not yet added to [`COUNTS`] ([`count`]).
+struct ThreadCounts {
+    counts: [std::cell::Cell<u64>; COUNTS_LEN],
+    adds: std::cell::Cell<u32>,
+}
+
+impl ThreadCounts {
+    const fn new() -> ThreadCounts {
+        ThreadCounts { counts: [const { std::cell::Cell::new(0) }; COUNTS_LEN], adds: std::cell::Cell::new(0) }
+    }
+
+    /// Adds `n` to count `at`; every [`THREAD_COUNTS_EVERY`]th add hands
+    /// every count held to `to` ([`ThreadCounts::hand_on`]).
+    fn add(&self, at: usize, n: u64, to: impl FnMut(usize, u64)) {
+        let c = &self.counts[at];
+        c.set(c.get().wrapping_add(n));
+        let adds = self.adds.get() + 1;
+        if adds >= THREAD_COUNTS_EVERY {
+            self.hand_on(to);
+        } else {
+            self.adds.set(adds);
+        }
+    }
+
+    /// Each count held that is not 0 handed to `to` (its index and value),
+    /// and the counts emptied.
+    fn hand_on(&self, mut to: impl FnMut(usize, u64)) {
+        self.adds.set(0);
+        for (at, c) in self.counts.iter().enumerate() {
+            let n = c.replace(0);
+            if n != 0 {
+                to(at, n);
+            }
+        }
+    }
+}
+
+impl Drop for ThreadCounts {
+    fn drop(&mut self) {
+        self.hand_on(add_shared);
+    }
+}
+
+thread_local! {
+    static THREAD_COUNTS: ThreadCounts = const { ThreadCounts::new() };
 }
 
 /// Since the last frame line, with diagnostics: copies the merge dropped
@@ -1342,6 +1419,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
+        DIRECT_FED.store(feed.direct != 0, Ordering::Relaxed);
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         let direct = feed.direct != 0;
@@ -1431,7 +1509,6 @@ impl OutsidePieces {
         }
     }
 
-    #[cfg(any(feature = "diagnostics", test))]
     fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
         self.inline[..self.inline_len].iter().chain(self.spilled.iter())
     }
@@ -1528,6 +1605,9 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    if shards::on() && shards::written(address, len, event) {
         return;
     }
     // Where the bytes not yet queued begin, and upload memory made for the
@@ -1678,6 +1758,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             *snap = joined.clone();
         }
     }
+    shards::cards_own(&joined);
     feed().cards_own = joined;
 }
 
@@ -2583,7 +2664,7 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; COUNTS_LEN] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
@@ -2775,15 +2856,16 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     };
     QUEUED_BYTES.store(0, Ordering::Relaxed);
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
-    let queued = std::mem::take(&mut guard.queued);
+    let mut queued = std::mem::take(&mut guard.queued);
     // Capture staging cuts under the lock, then release `FEED` before merging
     // or retiring any dropped standalone upload buffers.
-    let buffer = if queued.is_empty() {
-        None
-    } else {
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-        guard.heap.as_ref().map(|h| h.shadow.buffer.clone())
-    };
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+    // The per-thread queues' pieces, in their order, after the feed's own
+    // (`LARP_FEED_SHARDS`; they take their staging cuts themselves).
+    if guard.direct == 0 {
+        shards::drain(&mut guard, &mut queued, number);
+    }
+    let buffer = if queued.is_empty() { None } else { guard.heap.as_ref().map(|h| h.shadow.buffer.clone()) };
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
     drop(made);
@@ -3333,6 +3415,29 @@ mod coalesce_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread's counts are held until its [`THREAD_COUNTS_EVERY`]th add,
+    /// then handed on whole, each count's sum once; a hand-on at its end
+    /// gives what is left.
+    #[test]
+    fn thread_counts_hand_on_their_sums_every_so_many_adds() {
+        let counts = ThreadCounts::new();
+        let mut handed = Vec::new();
+        for _ in 0..THREAD_COUNTS_EVERY - 2 {
+            counts.add(REFUSED, 2, |at, n| handed.push((at, n)));
+        }
+        counts.add(FAULTED, 7, |at, n| handed.push((at, n)));
+        assert!(handed.is_empty(), "handed on before the {THREAD_COUNTS_EVERY}th add: {handed:?}");
+        counts.add(REFUSED, 2, |at, n| handed.push((at, n)));
+        assert_eq!(handed, vec![(REFUSED, 2 * u64::from(THREAD_COUNTS_EVERY - 1)), (FAULTED, 7)]);
+        handed.clear();
+        counts.add(DROPPED, 5, |at, n| handed.push((at, n)));
+        counts.hand_on(|at, n| handed.push((at, n)));
+        assert_eq!(handed, vec![(DROPPED, 5)], "the next hand-on gives only what was added since");
+        handed.clear();
+        counts.hand_on(|at, n| handed.push((at, n)));
+        assert!(handed.is_empty(), "nothing held: {handed:?}");
+    }
 
     #[test]
     fn the_feeds_upload_memory_is_the_cards_only_under_wine() {
