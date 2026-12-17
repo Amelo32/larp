@@ -629,6 +629,9 @@ fn main() -> Result<()> {
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            if host.is_some() {
+                mods::start_ultrawide(exe.parent());
+            }
             let deferred = host.map(|host| {
                 // Load early mods before `advisor::check()` (which pulls in `nvapi64.dll` ->
                 // `winmm.dll` proxies like OptiScaler; loading mods first avoids re-entrant

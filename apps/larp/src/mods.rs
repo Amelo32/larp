@@ -104,6 +104,29 @@ fn is_plugin_host_xinput_proxy(bytes: &[u8], host_dll: &str, loader_log: &str) -
 /// bootstrap a configured plugin host early, load system XInput instead and
 /// let the native plugin loader run after the title image is ready.
 #[cfg(windows)]
+
+/// `LARP_ULTRAWIDE=1` (off unless set): starts the built-in VI-Ultrawide by outcome
+/// ([`larp_ultrawide`], MIT), for ultrawide and any output size, DSR / DLDSR ones included, with
+/// the HUD, menus and map laid out for it. Its options are in `ultrawide\\uw-options.ini` in the
+/// install folder (above `bin\\`). It steps aside when larp's own `resolution` is set: leave
+/// that at `default` to use it. Ported from the LarpCity fork. `game_dir` is the title's folder.
+pub fn start_ultrawide(game_dir: Option<&Path>) {
+    if !larp_core::switch::on("LARP_ULTRAWIDE") {
+        return;
+    }
+    let Some(exe_dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) else {
+        return;
+    };
+    let root = match exe_dir.file_name() {
+        Some(n) if n.eq_ignore_ascii_case("bin") => exe_dir.parent().map(Path::to_path_buf).unwrap_or(exe_dir),
+        _ => exe_dir,
+    };
+    let started = larp_ultrawide::start(root.join("ultrawide"), game_dir.map(Path::to_path_buf));
+    let res = started.res.map_or("the title's own".to_string(), |(w, h)| format!("{w}x{h}"));
+    tracing::info!(res = %res, patching = started.patching, "ultrawide on (VI-Ultrawide by outcome)");
+    println!("ultrawide      on (VI-Ultrawide v0.1.11 by outcome): {res}; options in {}", started.ini.display());
+}
+
 pub(crate) fn load_xinput() -> anyhow::Result<()> {
     use anyhow::Context;
     use windows_sys::Win32::Foundation::GetLastError;

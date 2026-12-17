@@ -380,6 +380,7 @@ dependencies = [
  "larp-recomp",
  "larp-shader",
  "larp-tracy",
+ "larp-ultrawide",
  "memchr",
  "mimalloc",
  "tracing",
@@ -558,6 +559,13 @@ dependencies = [
  "larp-ui",
  "sha2",
  "windows",
+]
+
+[[package]]
+name = "larp-ultrawide"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
