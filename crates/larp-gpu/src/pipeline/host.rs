@@ -732,9 +732,9 @@ fn console_pixel_writes_nothing(control: u32) -> bool {
 
 /// Whether translated pixel shader `dxil` writes nothing beyond render
 /// targets: no output of its signature is a system value (depth, coverage,
-/// stencil reference), `PSV0` says no depth output, and `SFI0` asks for no
-/// stencil reference, inner coverage, ROVs or UAVs. A part missing or
-/// unreadable: false.
+/// stencil reference), `PSV0` says no depth output, `SFI0` asks for no
+/// stencil reference, inner coverage, ROVs or UAVs, and the bitcode does not
+/// declare `dx.op.discard`. A part missing or unreadable: false.
 fn dxil_pixel_writes_nothing(dxil: &[u8]) -> bool {
     use larp_shader::FourCC;
     let Ok(c) = larp_shader::Container::parse(dxil) else { return false };
@@ -749,7 +749,142 @@ fn dxil_pixel_writes_nothing(dxil: &[u8]) -> bool {
     // UAVS_AT_EVERY_STAGE.
     const WRITES: u64 = 0x0200 | 0x0400 | 0x1000 | 0x0008 | 0x0004;
     let flags = c.part(FourCC::SFI0).and_then(|p| Some(u64::from_le_bytes(p.data.get(..8)?.try_into().ok()?)));
-    flags.is_some_and(|flags| flags & WRITES == 0)
+    if !flags.is_some_and(|flags| flags & WRITES == 0) {
+        return false;
+    }
+    let Some(dxil_part) = c.part(FourCC::DXIL) else { return false };
+    let Ok(prog) = larp_shader::DxilProgram::parse(dxil_part.data) else { return false };
+    !bitcode_has_discard(prog.bitcode).unwrap_or(true)
+}
+
+/// Scans `MODULE_BLOCK` -> `VALUE_SYMTAB_BLOCK` in LLVM bitcode for
+/// `dx.op.discard`. Returns `None` if the stream is malformed or uses
+/// abbreviations we don't decode (caller treats as conservative `true`).
+fn bitcode_has_discard(bitcode: &[u8]) -> Option<bool> {
+    const MAGIC: [u8; 4] = [b'B', b'C', 0xC0, 0xDE];
+    const MODULE_BLOCK: u64 = 8;
+    const VALUE_SYMTAB_BLOCK: u64 = 14;
+    const DISCARD: &[u8] = b"dx.op.discard";
+
+    if bitcode.get(..4) != Some(&MAGIC) {
+        return None;
+    }
+    struct Bits<'a> {
+        bytes: &'a [u8],
+        bit: usize,
+    }
+    impl Bits<'_> {
+        fn read(&mut self, n: u32) -> Option<u64> {
+            let mut v = 0u64;
+            for i in 0..n {
+                let b = *self.bytes.get(self.bit >> 3)?;
+                v |= u64::from((b >> (self.bit & 7)) & 1) << i;
+                self.bit += 1;
+            }
+            Some(v)
+        }
+        fn vbr(&mut self, width: u32) -> Option<u64> {
+            let mut v = 0u64;
+            let mut shift = 0u32;
+            let hi = 1u64 << (width - 1);
+            loop {
+                let chunk = self.read(width)?;
+                v |= (chunk & (hi - 1)) << shift;
+                if chunk & hi == 0 {
+                    return Some(v);
+                }
+                shift = shift.checked_add(width - 1)?;
+                if shift >= 64 {
+                    return None;
+                }
+            }
+        }
+        fn align32(&mut self) {
+            self.bit = (self.bit + 31) & !31;
+        }
+        fn enter_subblock(&mut self) -> Option<(u64, u32, usize)> {
+            let id = self.vbr(8)?;
+            let width = u32::try_from(self.vbr(4)?).ok().filter(|&w| (1..=32).contains(&w))?;
+            self.align32();
+            let words = usize::try_from(self.read(32)?).ok()?;
+            let end = self.bit.checked_add(words.checked_mul(32)?)?;
+            if end > self.bytes.len() * 8 {
+                return None;
+            }
+            Some((id, width, end))
+        }
+    }
+
+    let mut r = Bits { bytes: bitcode, bit: 32 };
+    while r.bit < bitcode.len() * 8 {
+        if r.read(2)? != 1 {
+            return None;
+        }
+        let (id, width, end) = r.enter_subblock()?;
+        if id != MODULE_BLOCK {
+            r.bit = end;
+            continue;
+        }
+        while r.bit < end {
+            match r.read(width)? {
+                0 => {
+                    r.align32();
+                    break;
+                }
+                1 => {
+                    let (sub_id, sub_width, sub_end) = r.enter_subblock()?;
+                    if sub_id != VALUE_SYMTAB_BLOCK {
+                        r.bit = sub_end;
+                        continue;
+                    }
+                    while r.bit < sub_end {
+                        match r.read(sub_width)? {
+                            0 => {
+                                r.align32();
+                                break;
+                            }
+                            1 => {
+                                let (_, _, skip_end) = r.enter_subblock()?;
+                                r.bit = skip_end;
+                            }
+                            3 => {
+                                let code = r.vbr(6)?;
+                                let count = r.vbr(6)?;
+                                if code == 1 && count == (1 + DISCARD.len()) as u64 {
+                                    let _id = r.vbr(6)?;
+                                    let mut matched = true;
+                                    for &expected in DISCARD {
+                                        if r.vbr(6)? != u64::from(expected) {
+                                            matched = false;
+                                        }
+                                    }
+                                    if matched {
+                                        return Some(true);
+                                    }
+                                } else {
+                                    for _ in 0..count {
+                                        r.vbr(6)?;
+                                    }
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    r.bit = sub_end;
+                }
+                3 => {
+                    let _code = r.vbr(6)?;
+                    let count = r.vbr(6)?;
+                    for _ in 0..count {
+                        r.vbr(6)?;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        r.bit = end;
+    }
+    Some(false)
 }
 
 /// The system value of each element of a DXBC signature part (`ISG1`,
@@ -3215,7 +3350,80 @@ mod host_blend_tests {
 
 #[cfg(test)]
 mod pixel_strip_tests {
-    use super::{console_pixel_writes_nothing, signature_system_values};
+    use super::{bitcode_has_discard, console_pixel_writes_nothing, signature_system_values};
+
+    fn test_bitcode_with_symbol(sym: &[u8]) -> Vec<u8> {
+        struct W {
+            bytes: Vec<u8>,
+            cur: u64,
+            bits: u32,
+        }
+        impl W {
+            fn emit(&mut self, v: u64, n: u32) {
+                self.cur |= (v & ((1u64 << n) - 1)) << self.bits;
+                self.bits += n;
+                while self.bits >= 32 {
+                    self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
+                    self.cur >>= 32;
+                    self.bits -= 32;
+                }
+            }
+            fn vbr(&mut self, mut v: u64, width: u32) {
+                let hi = 1u64 << (width - 1);
+                while v >= hi {
+                    self.emit((v & (hi - 1)) | hi, width);
+                    v >>= width - 1;
+                }
+                self.emit(v, width);
+            }
+            fn align32(&mut self) {
+                if self.bits > 0 {
+                    self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
+                    self.cur = 0;
+                    self.bits = 0;
+                }
+            }
+        }
+
+        let mut symtab = W { bytes: Vec::new(), cur: 0, bits: 0 };
+        symtab.emit(3, 4); // UNABBREV_RECORD
+        symtab.vbr(1, 6); // VST_CODE_ENTRY
+        symtab.vbr(1 + sym.len() as u64, 6);
+        symtab.vbr(0, 6);
+        for &b in sym {
+            symtab.vbr(u64::from(b), 6);
+        }
+        symtab.emit(0, 4); // END_BLOCK
+        symtab.align32();
+
+        let mut module = W { bytes: Vec::new(), cur: 0, bits: 0 };
+        module.emit(1, 3); // ENTER_SUBBLOCK
+        module.vbr(14, 8); // VALUE_SYMTAB_BLOCK
+        module.vbr(4, 4);
+        module.align32();
+        module.bytes.extend_from_slice(&((symtab.bytes.len() / 4) as u32).to_le_bytes());
+        module.bytes.extend_from_slice(&symtab.bytes);
+        module.emit(0, 3); // END_BLOCK
+        module.align32();
+
+        let mut out = W { bytes: vec![b'B', b'C', 0xC0, 0xDE], cur: 0, bits: 0 };
+        out.emit(1, 2); // ENTER_SUBBLOCK
+        out.vbr(8, 8); // MODULE_BLOCK
+        out.vbr(3, 4);
+        out.align32();
+        out.bytes.extend_from_slice(&((module.bytes.len() / 4) as u32).to_le_bytes());
+        out.bytes.extend_from_slice(&module.bytes);
+        out.bytes
+    }
+
+    #[test]
+    fn bitcode_discard_scanner_detects_discard_and_rejects_malformed() {
+        assert_eq!(bitcode_has_discard(&test_bitcode_with_symbol(b"dx.op.discard")), Some(true));
+        assert_eq!(bitcode_has_discard(&test_bitcode_with_symbol(b"dx.op.loadInput.f32")), Some(false));
+        assert_eq!(bitcode_has_discard(b"not-bc"), None);
+        let bc = test_bitcode_with_symbol(b"dx.op.discard");
+        assert_eq!(bitcode_has_discard(&bc[..bc.len() - 4]), None);
+    }
 
     /// `DB_SHADER_CONTROL`: each of Z, stencil value and op export, kill,
     /// coverage mask export, and running on a failed hierarchical test or a
