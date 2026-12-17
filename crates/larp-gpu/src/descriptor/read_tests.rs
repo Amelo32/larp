@@ -4,12 +4,13 @@ use std::time::Duration;
 
 #[derive(Debug, PartialEq)]
 enum Step {
-    Slept { spins: u32, duration: Duration },
+    Slept { spins: u32, yields: u32, duration: Duration },
     Copied,
 }
 
 thread_local! {
     static SPINS: Cell<u32> = const { Cell::new(0) };
+    static YIELDS: Cell<u32> = const { Cell::new(0) };
     static STEPS: RefCell<Option<Sender<(Step, Sender<()>)>>> = const { RefCell::new(None) };
 }
 
@@ -30,10 +31,16 @@ pub(super) fn spin_loop() {
     SPINS.set(SPINS.get().saturating_add(1));
 }
 
+pub(super) fn yield_now() {
+    std::thread::yield_now();
+    YIELDS.set(YIELDS.get().saturating_add(1));
+}
+
 pub(super) fn sleep(duration: Duration) {
     std::thread::sleep(duration);
     pause_at(Step::Slept {
         spins: SPINS.replace(0),
+        yields: YIELDS.replace(0),
         duration,
     });
 }
@@ -74,6 +81,7 @@ fn contended_reader_retries_until_the_record_is_published() {
             step,
             Step::Slept {
                 spins: super::READ_SPINS,
+                yields: super::READ_YIELDS,
                 duration: Duration::from_millis(1)
             }
         );

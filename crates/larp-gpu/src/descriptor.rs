@@ -1773,17 +1773,23 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// still backing off to 1 ms when a writer is genuinely preempted.
 const READ_SPINS: u32 = 2048;
 
+/// `SwitchToThread` yields in [`read_record`] after [`READ_SPINS`] and before the 1 ms sleep:
+/// a writer preempted on this core gets it back at once, so the reader usually waits
+/// microseconds, not a millisecond (larp-more-better's `LARP_DESC_READ_YIELD`, default on there).
+const READ_YIELDS: u32 = 32;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
+    use read_tests::{read_words, sleep, spin_loop, yield_now};
     #[cfg(not(test))]
-    use std::{hint::spin_loop, thread::sleep};
+    use std::{hint::spin_loop, thread::{sleep, yield_now}};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
+    let mut yields_left = READ_YIELDS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1809,6 +1815,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
+        } else if yields_left > 0 {
+            yields_left -= 1;
+            yield_now();
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
