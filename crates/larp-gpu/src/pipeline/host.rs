@@ -666,17 +666,16 @@ fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
     if quad { s.quad_translated() } else { s.translated() }
 }
 
-/// `LARP_SHADOW_PS_STRIP` (default off): depth-only graphics pipelines (no
+/// `LARP_SHADOW_PS_STRIP` (default on; `0` turns it off): depth-only graphics pipelines (no
 /// render target, a depth target) leave out a pixel stage that provably
 /// writes nothing ([`pixel_stage_writes_nothing`]), so the card rasterizes
-/// depth alone, as for the shadow maps. Off while it is measured; then it
-/// becomes the default and the switch goes. Being a `LARP_*` variable
+/// depth alone, as for the shadow maps. The switch goes once measured. Being a `LARP_*` variable
 /// outside the manifest's runtime-only list, it is part of the pipelines'
 /// identity, so blobs made with and without it are kept apart.
 fn shadow_ps_strip() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_SHADOW_PS_STRIP");
+        let on = larp_core::switch::asked("LARP_SHADOW_PS_STRIP").unwrap_or(true);
         if on {
             tracing::info!("host pipelines: pixel stages that write nothing are left out of depth-only passes (LARP_SHADOW_PS_STRIP)");
         }

@@ -1206,7 +1206,7 @@ impl CopySignalled {
     }
 }
 
-/// `LARP_COPY_READY_FAST` (off by default): [`Host::behind_copies`] for a
+/// `LARP_COPY_READY_FAST` (on by default; `0` turns it off): [`Host::behind_copies`] for a
 /// queue already behind the copies sent answers from an atomic
 /// (`Host::copy_ready`) without `copy_waited`'s lock. It returns only where
 /// the locked check would: a value is stored there after the wait for it is
@@ -1215,7 +1215,7 @@ impl CopySignalled {
 fn copy_ready_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_COPY_READY_FAST");
+        let on = larp_core::switch::asked("LARP_COPY_READY_FAST").unwrap_or(true);
         if on {
             tracing::info!("host queues behind the copy queue checked without its lock (LARP_COPY_READY_FAST)");
         }
@@ -1223,14 +1223,14 @@ fn copy_ready_fast() -> bool {
     })
 }
 
-/// `LARP_FLIGHTS_INLINE` (off by default): [`Host::flights`] gathers a
+/// `LARP_FLIGHTS_INLINE` (on by default; `0` turns it off): [`Host::flights`] gathers a
 /// queue's flights in an 8-entry array on the stack ([`with_collected`]),
 /// falling back to a `Vec` past 8, instead of a `Vec` each call. The same
 /// flights in the same order either way. Goes default or away once measured.
 fn flights_inline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_FLIGHTS_INLINE");
+        let on = larp_core::switch::asked("LARP_FLIGHTS_INLINE").unwrap_or(true);
         if on {
             tracing::info!("flights in the air gathered on the stack (LARP_FLIGHTS_INLINE)");
         }
@@ -4380,7 +4380,7 @@ pub(crate) fn frame_thread() {
     }
 }
 
-/// `LARP_FRAME_THREADS_RAISED` (off by default): the layer's frame threads
+/// `LARP_FRAME_THREADS_RAISED` (on by default; `0` turns it off): the layer's frame threads
 /// ([`frame_thread`]) run above normal, ahead of the title's threads and of
 /// the pipeline workers, so a frame that waits for one of them is not left
 /// waiting for a core. On a six-core CPU kept busy by the title the source
@@ -4391,7 +4391,7 @@ pub(crate) fn frame_thread() {
 fn frame_threads_raised() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_FRAME_THREADS_RAISED");
+        let on = larp_core::switch::asked("LARP_FRAME_THREADS_RAISED").unwrap_or(true);
         if on {
             tracing::info!("the layer's frame threads run above normal (LARP_FRAME_THREADS_RAISED)");
         }

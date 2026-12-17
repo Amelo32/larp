@@ -1346,7 +1346,7 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
     answer
 }
 
-/// `LARP_FOOTPRINT_CACHE` (off by default): [`footprint`] keeps each
+/// `LARP_FOOTPRINT_CACHE` (on by default; `0` turns it off): [`footprint`] keeps each
 /// thread's last [`Recent::MOST`] answers and gives a repeated question its
 /// answer without asking the device again. The device's answer follows from
 /// the description and subresource alone, and the host makes one device
@@ -1355,7 +1355,7 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
 fn footprint_cache() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_FOOTPRINT_CACHE");
+        let on = larp_core::switch::asked("LARP_FOOTPRINT_CACHE").unwrap_or(true);
         if on {
             tracing::info!("texture layouts: the last answers kept per thread (LARP_FOOTPRINT_CACHE)");
         }

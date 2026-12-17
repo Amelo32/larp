@@ -31,14 +31,14 @@ pub(crate) const IDLE_MS: u64 = 5_000;
 /// busy at once before that peak may fall.
 const PEAK_HOLD_MS: u64 = 300_000;
 
-/// `LARP_STAGING_HOLD` (default off): a ring keeps as many arenas as it had
+/// `LARP_STAGING_HOLD` (default on; `0` turns it off): a ring keeps as many arenas as it had
 /// busy at once within the last [`PEAK_HOLD_MS`], however long they idle,
 /// so a burst of streaming (aiming, zooming, a fast drive) does not make and
 /// release 16 MiB arenas again each time. Costs the memory of the held
-/// arenas. Off while it is measured; then it becomes the default or goes.
+/// arenas. The switch goes once measured.
 fn hold_peak() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_STAGING_HOLD"))
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_STAGING_HOLD").unwrap_or(true))
 }
 
 /// The most arenas a ring had busy at once, and when that was last reached.
@@ -1538,12 +1538,12 @@ mod tests {
         r.submitted(c3.arena, 11);
         drop((c2, c3));
 
-        assert!(r.trim(9, 1_000).is_empty());
-        assert!(r.trim(10, 2_000).is_empty());
-        assert!(r.trim(10, 2_000 + IDLE_MS - 1).is_empty());
-        assert_eq!(r.trim(10, 2_000 + IDLE_MS), vec![1]);
+        assert!(r.trim_with(9, 1_000, false).is_empty());
+        assert!(r.trim_with(10, 2_000, false).is_empty());
+        assert!(r.trim_with(10, 2_000 + IDLE_MS - 1, false).is_empty());
+        assert_eq!(r.trim_with(10, 2_000 + IDLE_MS, false), vec![1]);
 
-        assert!(r.trim(11, 2_000 + IDLE_MS * 3).is_empty());
+        assert!(r.trim_with(11, 2_000 + IDLE_MS * 3, false).is_empty());
 
         let c4 = r
             .cut_with(256, arena(3, &mut m3), || 10, false, true)
@@ -1559,13 +1559,13 @@ mod tests {
             .0;
         r.submitted(c5.arena, 12);
         drop(c5);
-        assert!(r.trim(12, 50_000).is_empty());
+        assert!(r.trim_with(12, 50_000, false).is_empty());
         drop(c4);
         let t_unpinned = 50_000 + IDLE_MS - 1;
-        assert!(r.trim(12, t_unpinned).is_empty());
-        assert_eq!(r.trim(12, 50_000 + IDLE_MS), vec![2]);
-        assert!(r.trim(12, t_unpinned + IDLE_MS - 1).is_empty());
-        assert_eq!(r.trim(12, t_unpinned + IDLE_MS), vec![3]);
+        assert!(r.trim_with(12, t_unpinned, false).is_empty());
+        assert_eq!(r.trim_with(12, 50_000 + IDLE_MS, false), vec![2]);
+        assert!(r.trim_with(12, t_unpinned + IDLE_MS - 1, false).is_empty());
+        assert_eq!(r.trim_with(12, t_unpinned + IDLE_MS, false), vec![3]);
     }
 
     #[test]

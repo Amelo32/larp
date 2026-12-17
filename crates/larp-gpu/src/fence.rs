@@ -231,7 +231,7 @@ pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
 
-/// `LARP_FENCE_FAST_PATH` (off by default): a wait or an event for a value
+/// `LARP_FENCE_FAST_PATH` (on by default; `0` turns it off): a wait or an event for a value
 /// the fence has already reached is answered from the value alone, without
 /// taking `waiters`, which every signal of the fence also takes. The answer
 /// is the one the locked check gives: a value read outside the lock is one
@@ -240,7 +240,7 @@ pub(crate) fn value(this: This) -> u64 {
 fn fast_path() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_FENCE_FAST_PATH");
+        let on = larp_core::switch::asked("LARP_FENCE_FAST_PATH").unwrap_or(true);
         if on {
             tracing::info!("fences: reached values answered without the waiters lock (LARP_FENCE_FAST_PATH)");
         }

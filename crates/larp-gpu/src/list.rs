@@ -1063,7 +1063,7 @@ fn take_in_order_with<T>(
     (taken, order)
 }
 
-/// `LARP_LIST_MEMBERSHIP` (off by default): a submission's lists are matched
+/// `LARP_LIST_MEMBERSHIP` (on by default; `0` turns it off): a submission's lists are matched
 /// in [`take_in_order`] and [`recycle`] by a hash map and a bit set instead
 /// of linear searches, which cost the square of the lists submitted at once.
 /// The same lists, order and recycling either way. Goes default or away once
@@ -1071,7 +1071,7 @@ fn take_in_order_with<T>(
 fn list_membership() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_LIST_MEMBERSHIP");
+        let on = larp_core::switch::asked("LARP_LIST_MEMBERSHIP").unwrap_or(true);
         if on {
             tracing::info!("submitted lists matched by map and bit set (LARP_LIST_MEMBERSHIP)");
         }

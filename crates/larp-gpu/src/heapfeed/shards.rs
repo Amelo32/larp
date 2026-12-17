@@ -74,7 +74,7 @@ const CHECK_EVERY: u64 = 16;
 /// With the check: the bytes of a piece hashed, at most.
 const CHECK_BYTES: usize = 4096;
 
-/// `LARP_FEED_SHARDS` (default off; on for per-thread queues): announcements
+/// `LARP_FEED_SHARDS` (default on; `0` for the feed's one lock): announcements
 /// on the copy queue path go on per-thread queues sent in the order of one
 /// sequence (this module). Refused in a diagnostics build with
 /// `LARP_HEAP_CHECK=1`, whose model of the heap is kept under the feed's
@@ -83,7 +83,7 @@ const CHECK_BYTES: usize = 4096;
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_FEED_SHARDS");
+        let on = larp_core::switch::asked("LARP_FEED_SHARDS").unwrap_or(true);
         #[cfg(feature = "diagnostics")]
         if on && super::check_on() {
             tracing::warn!("LARP_FEED_SHARDS is refused with LARP_HEAP_CHECK=1: the feed's one lock is kept");

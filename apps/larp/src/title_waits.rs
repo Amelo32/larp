@@ -13,9 +13,9 @@
 //! yields or [`MOST_YIELDING`] sleeps as the title does, through its own
 //! `Sleep` wrapper, so `larp_hle`'s `Sleep` still counts it by place.
 //!
-//! Both off by default while they are measured (`LARP_CARD_TIMES` counts the
-//! title's sleeps by place); once measured, the faster way becomes the
-//! default and the switches go.
+//! Both on by default (`0` turns each off) while they are measured
+//! (`LARP_CARD_TIMES` counts the title's sleeps by place); once measured,
+//! the faster way stays and the switches go.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -114,8 +114,8 @@ extern "system" fn dstorage_sleep(ms: u32) {
 /// # Safety
 /// `base` is the mapped title image `hash` names, and no title thread runs.
 pub unsafe fn install(hash: &str, base: usize) {
-    let handoff = larp_core::switch::on("LARP_HANDOFF_FAST_WAIT");
-    let dstorage = larp_core::switch::on("LARP_DSTORAGE_FAST_WAIT");
+    let handoff = larp_core::switch::asked("LARP_HANDOFF_FAST_WAIT").unwrap_or(true);
+    let dstorage = larp_core::switch::asked("LARP_DSTORAGE_FAST_WAIT").unwrap_or(true);
     if !handoff && !dstorage {
         return;
     }

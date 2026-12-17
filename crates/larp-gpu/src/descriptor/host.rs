@@ -960,13 +960,14 @@ const SINGLES: u32 = 1 << 17;
 /// ([`HostHeap::chunks`]); threads past that share one.
 const CHUNKS: usize = 16;
 
-/// `LARP_DYNAMIC_CHUNK` (`64`, `128`, `256` or `512`; unset: off): each
+/// `LARP_DYNAMIC_CHUNK` (`64`, `128`, `256` or `512`; unset: 256; `0` or
+/// `off`: off): each
 /// recording thread takes dynamic slots that many at a time and cuts its
 /// shorter tables from them under a lock of its own, not the heap's, which
 /// every thread's tables take otherwise. What is left of a run goes back
 /// when the thread takes its next; a table's slots go back one table at a
 /// time, as ever. Holds up to 16 runs aside (8,192 of the 131,072 slots at
-/// 512). Goes default or away once measured.
+/// 512). The switch goes once measured.
 fn dynamic_chunk() -> u32 {
     static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *CHUNK.get_or_init(|| {
@@ -978,11 +979,24 @@ fn dynamic_chunk() -> u32 {
     })
 }
 
-/// [`dynamic_chunk`] of a value: 0 (off) for unset, empty or another word.
+/// [`dynamic_chunk`] of a value: [`DYNAMIC_CHUNK_DEFAULT`] unset or empty, 0
+/// (off) for an off word, else one of the sizes (another word keeps the
+/// default, with a warning).
 fn parse_dynamic_chunk(value: Option<&std::ffi::OsStr>) -> u32 {
+    if value.is_some_and(is_off_word) {
+        return 0;
+    }
     larp_core::switch::word_in("LARP_DYNAMIC_CHUNK", value, &["64", "128", "256", "512"])
         .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
+        .unwrap_or(DYNAMIC_CHUNK_DEFAULT)
+}
+
+/// [`dynamic_chunk`] with the variable unset.
+const DYNAMIC_CHUNK_DEFAULT: u32 = 256;
+
+/// Whether `value` is one of the switch words that turn a switch off.
+fn is_off_word(value: &std::ffi::OsStr) -> bool {
+    value.to_str().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// This thread's run among [`CHUNKS`].
@@ -8646,13 +8660,15 @@ mod chunk_tests {
     }
 
     #[test]
-    fn dynamic_chunk_reads_one_of_its_sizes_else_off() {
+    fn dynamic_chunk_reads_one_of_its_sizes_else_the_default_or_off() {
         let chunk = |v: &str| parse_dynamic_chunk(Some(OsStr::new(v)));
-        assert_eq!(parse_dynamic_chunk(None), 0);
-        assert_eq!(chunk(""), 0);
+        assert_eq!(parse_dynamic_chunk(None), 256);
+        assert_eq!(chunk(""), 256);
         assert_eq!(chunk("64"), 64);
         assert_eq!(chunk(" 512 "), 512);
-        assert_eq!(chunk("100"), 0, "not one of the sizes");
-        assert_eq!(chunk("on"), 0);
+        assert_eq!(chunk("100"), 256, "not one of the sizes: the default");
+        assert_eq!(chunk("0"), 0);
+        assert_eq!(chunk("Off"), 0);
+        assert_eq!(chunk("no"), 0);
     }
 }

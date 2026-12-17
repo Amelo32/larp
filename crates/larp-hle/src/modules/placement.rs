@@ -705,15 +705,15 @@ const TIME_CRITICAL: i32 = 15;
 
 /// The priority the host gives a title thread that asks for `asked`.
 ///
-/// - `raise` (`LARP_TITLE_PRIORITIES`, off by default): the title's "idle"
+/// - `raise` (`LARP_TITLE_PRIORITIES`, on by default): the title's "idle"
 ///   and "lowest" threads (the streaming
 ///   pager's among them) run "below normal". On the console they get what
 ///   the rest of the title leaves of its seven cores; on a PC with other
 ///   programs and the layer's own workers busy such a thread can wait
 ///   seconds for a turn, and the loading that waits on it with it. Goes
 ///   default or away once measured.
-/// - `max` (`LARP_TITLE_PRIORITY_MAX=n`, `n` one of -1, 0, 1, 2; off by
-///   default): every title thread held at `n` at most, but for "time
+/// - `max` (`LARP_TITLE_PRIORITY_MAX=n`, `n` one of -1, 0, 1, 2; 0 by
+///   default, `off` or `none` for no cap): every title thread held at `n` at most, but for "time
 ///   critical" (the title's audio thread), which is kept. Several of the
 ///   title's job threads ask for "highest" and spin while they wait, which
 ///   on a PC takes turns from the threads they wait for. Goes default or
@@ -736,17 +736,26 @@ fn title_priority(asked: i32, raise: bool, max: Option<i32>) -> i32 {
 }
 
 /// `LARP_TITLE_PRIORITY_MAX`: one of the levels -1 ("below normal") to 2
-/// ("highest"); unset, empty or anything else (with a warning) is no cap.
+/// ("highest"); `off` or `none` is no cap; unset, empty or anything else
+/// (with a warning) is [`PRIORITY_MAX_DEFAULT`]. (`0` is a level here, not
+/// an off word.)
 fn parse_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
-    larp_core::switch::word_in("LARP_TITLE_PRIORITY_MAX", value, &["-1", "0", "1", "2"])
-        .and_then(|n| n.parse().ok())
+    if value.and_then(|v| v.to_str()).is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none")) {
+        return None;
+    }
+    let level = larp_core::switch::word_in("LARP_TITLE_PRIORITY_MAX", value, &["-1", "0", "1", "2"]);
+    Some(level.and_then(|n| n.parse().ok()).unwrap_or(PRIORITY_MAX_DEFAULT))
 }
+
+/// [`parse_priority_max`] with the variable unset: "normal", the cap the
+/// source fork measured.
+const PRIORITY_MAX_DEFAULT: i32 = 0;
 
 /// (`raise`, `max`) for [`title_priority`], read once.
 fn priority_rules() -> (bool, Option<i32>) {
     static RULES: OnceLock<(bool, Option<i32>)> = OnceLock::new();
     *RULES.get_or_init(|| {
-        let raise = larp_core::switch::on("LARP_TITLE_PRIORITIES");
+        let raise = larp_core::switch::asked("LARP_TITLE_PRIORITIES").unwrap_or(true);
         let max = parse_priority_max(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref());
         if raise {
             tracing::info!("title threads asking for idle or lowest run below normal (LARP_TITLE_PRIORITIES)");
@@ -841,13 +850,14 @@ mod tests {
     #[test]
     fn priority_max_reads_one_of_the_levels() {
         let max = |v: &str| super::parse_priority_max(Some(OsStr::new(v)));
-        assert_eq!(super::parse_priority_max(None), None);
-        assert_eq!(max(""), None);
+        assert_eq!(super::parse_priority_max(None), Some(0), "unset: the default cap");
+        assert_eq!(max(""), Some(0));
         assert_eq!(max("0"), Some(0));
         assert_eq!(max(" 2 "), Some(2));
         assert_eq!(max("-1"), Some(-1));
-        assert_eq!(max("9"), None, "not a level: no cap");
-        assert_eq!(max("x"), None);
+        assert_eq!(max("9"), Some(0), "not a level: the default");
+        assert_eq!(max("off"), None);
+        assert_eq!(max(" None "), None);
     }
 
     #[test]
