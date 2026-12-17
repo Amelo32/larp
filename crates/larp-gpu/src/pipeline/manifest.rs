@@ -114,6 +114,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEPT_MIPS_MB",
     "LARP_COMMIT_PRESSURE",
     "LARP_FSR_VERSION",
+    // Which mask DLSS is given at evaluation (`dlss::bias_mask`): no pipeline follows from it.
+    "LARP_DLSS_BIAS_MASK",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",

@@ -54,6 +54,8 @@ use windows::core::Interface;
 
 use crate::object::This;
 
+mod bias_mask;
+
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
 /// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
@@ -458,12 +460,13 @@ const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the first transformer model, asked
-/// by default on RTX 20/30, whose tensor cores have no FP8 math: there K runs
-/// faster than M.
+/// by default on RTX 20/30, and for DLAA/Quality/Balanced from Ada on.
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_L`: asked by default for Ultra
+/// Performance from Ada on.
+const PRESET_L: u32 = 12;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second transformer model, asked
-/// by default from Ada on (FP8 tensor math starts there) and on any adapter
-/// larp does not place.
+/// by default for Performance from Ada on.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -842,7 +845,8 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
+    arch: crate::mfg::Arch,
+    preset: Option<u32>,
     negate_jitter: bool,
     rr_available: bool,
 }
@@ -1018,12 +1022,29 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
 }
 
 /// The preset NGX is asked when `LARP_DLSS_PRESET` names none: K before Ada,
-/// M from Ada on and on any other adapter.
+/// and from Ada on K for DLAA/Quality/Balanced, M for Performance, L for Ultra
+/// Performance.
 fn default_preset(arch: crate::mfg::Arch) -> u32 {
     use crate::mfg::Arch;
     match arch {
         Arch::AmpereTuring => PRESET_K,
-        Arch::Ada | Arch::Blackwell | Arch::Other => PRESET_M,
+        Arch::Ada | Arch::Blackwell | Arch::Other => PRESET_K,
+    }
+}
+
+fn default_sr_preset(arch: crate::mfg::Arch, hint: &std::ffi::CStr) -> u32 {
+    use crate::mfg::Arch;
+    match arch {
+        Arch::AmpereTuring => PRESET_K,
+        Arch::Ada | Arch::Blackwell | Arch::Other => {
+            if hint == c"DLSS.Hint.Render.Preset.Performance" {
+                PRESET_M
+            } else if hint == c"DLSS.Hint.Render.Preset.UltraPerformance" {
+                PRESET_L
+            } else {
+                PRESET_K
+            }
+        }
     }
 }
 
@@ -1181,10 +1202,10 @@ pub fn prepare() -> Result<String, String> {
     }
     let arch = crate::mfg::arch();
     let (preset, named) = preset(default_preset(arch));
-    let source = match (named, arch) {
-        (true, _) => "LARP_DLSS_PRESET",
-        (false, crate::mfg::Arch::AmpereTuring) => "default for RTX 20/30",
-        (false, _) => "default",
+    let preset_desc = match (named, arch) {
+        (true, _) => format!("preset {} (LARP_DLSS_PRESET)", preset_name(preset)),
+        (false, crate::mfg::Arch::AmpereTuring) => "preset K (default for RTX 20/30)".to_owned(),
+        (false, _) => "presets K/M/L by quality (default)".to_owned(),
     };
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
@@ -1195,14 +1216,14 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
         layout,
-        preset,
+        arch,
+        preset: named.then_some(preset),
         negate_jitter,
         rr_available,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {} ({source}), RR {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, {preset_desc}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
         if rr_available { "available" } else { "unavailable" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
@@ -1634,39 +1655,36 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    let (feature_id, hints, preset_val) = if let Some(is_packed) = packed {
+    let feature_id = if let Some(is_packed) = packed {
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_i32(c"DLSS.Roughness.Mode", i32::from(is_packed));
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
-        (
-            NGX_FEATURE_SUPER_SAMPLING_DENOISING,
-            [
-                c"RayReconstruction.Hint.Render.Preset.DLAA",
-                c"RayReconstruction.Hint.Render.Preset.Quality",
-                c"RayReconstruction.Hint.Render.Preset.Balanced",
-                c"RayReconstruction.Hint.Render.Preset.Performance",
-                c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
-                c"RayReconstruction.Hint.Render.Preset.UltraQuality",
-            ],
-            crate::rr::preset(),
-        )
+        let preset_val = crate::rr::preset();
+        for hint in [
+            c"RayReconstruction.Hint.Render.Preset.DLAA",
+            c"RayReconstruction.Hint.Render.Preset.Quality",
+            c"RayReconstruction.Hint.Render.Preset.Balanced",
+            c"RayReconstruction.Hint.Render.Preset.Performance",
+            c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
+            c"RayReconstruction.Hint.Render.Preset.UltraQuality",
+        ] {
+            map.set_u32(hint, preset_val);
+        }
+        NGX_FEATURE_SUPER_SAMPLING_DENOISING
     } else {
-        (
-            NGX_FEATURE_SUPER_SAMPLING,
-            [
-                c"DLSS.Hint.Render.Preset.DLAA",
-                c"DLSS.Hint.Render.Preset.Quality",
-                c"DLSS.Hint.Render.Preset.Balanced",
-                c"DLSS.Hint.Render.Preset.Performance",
-                c"DLSS.Hint.Render.Preset.UltraPerformance",
-                c"DLSS.Hint.Render.Preset.UltraQuality",
-            ],
-            ngx.preset,
-        )
+        for hint in [
+            c"DLSS.Hint.Render.Preset.DLAA",
+            c"DLSS.Hint.Render.Preset.Quality",
+            c"DLSS.Hint.Render.Preset.Balanced",
+            c"DLSS.Hint.Render.Preset.Performance",
+            c"DLSS.Hint.Render.Preset.UltraPerformance",
+            c"DLSS.Hint.Render.Preset.UltraQuality",
+        ] {
+            let preset_val = ngx.preset.unwrap_or_else(|| default_sr_preset(ngx.arch, hint));
+            map.set_u32(hint, preset_val);
+        }
+        NGX_FEATURE_SUPER_SAMPLING
     };
-    for hint in hints {
-        map.set_u32(hint, preset_val);
-    }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
@@ -1694,6 +1712,17 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    // The preset this feature's quality mode runs (`perf_quality`: 0 Performance, 3 Ultra Performance).
+    let preset_val = if packed.is_some() {
+        crate::rr::preset()
+    } else {
+        let hint = match quality {
+            0 => c"DLSS.Hint.Render.Preset.Performance",
+            3 => c"DLSS.Hint.Render.Preset.UltraPerformance",
+            _ => c"DLSS.Hint.Render.Preset.Quality",
+        };
+        ngx.preset.unwrap_or_else(|| default_sr_preset(ngx.arch, hint))
+    };
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -1858,11 +1887,19 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+    resolved_input(list, resource, crate::resource::alias_of(resource))
+}
+
+fn resolved_input<'a>(
+    list: &crate::host::HostList,
+    resource: This,
+    source: Option<This>,
+) -> Option<&'a ID3D12Resource> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
     }
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let aliased = source.is_some_and(|source| crate::texture::alias(list, resource, source));
     #[cfg(feature = "diagnostics")]
     if !aliased
         && let Some(t) = crate::resource::host_resource(resource)
@@ -1874,6 +1911,56 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     let _ = aliased;
     crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
     crate::resource::host_resource(resource)
+}
+
+// Adapted from ZerefDragnee1l's LarpCity #1558. The title can leave the
+// reactive mask in its producer's UAV layout. input() tracks use, while
+// transitions on title textures must be recorded as enhanced barriers.
+const MASK_READ: u32 = 0x40; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+const MASK_OFFSET: usize = 0xD8;
+const MASK_STATE: usize = MASK_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(MASK_STATE == 0x100);
+
+/// RR and its SR fallback borrow the same title texture. Restore the
+/// producer's layout once, including on a failed fallback's early return.
+struct RestoreMask<F: Fn(u32, u32)> {
+    transition: F,
+    before: u32,
+}
+
+impl<F: Fn(u32, u32)> Drop for RestoreMask<F> {
+    fn drop(&mut self) {
+        (self.transition)(MASK_READ, self.before);
+    }
+}
+
+fn reactive_input<T, F: Fn(u32, u32)>(
+    state: Option<u32>,
+    placed_alias: bool,
+    transition: F,
+    input: impl FnOnce() -> Option<T>,
+) -> (Option<T>, Option<RestoreMask<F>>) {
+    let Some(state) = state else { return (None, None) };
+    let Some(before) = crate::ffx::texture_legacy_state(state) else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                state = format_args!("{state:#x}"),
+                "DLSS: skipping title reactive mask with unsupported texture state (said once)"
+            );
+        }
+        return (None, None);
+    };
+    // For a format alias the input path copies into an untracked placed
+    // texture in COMMON. The producer layout does not describe that copy.
+    let restore = (!placed_alias && before & MASK_READ == 0).then(|| {
+        transition(before, MASK_READ);
+        RestoreMask { transition, before }
+    });
+    match input() {
+        Some(resource) => (Some(resource), restore),
+        None => (None, None), // drop any restore guard before returning
+    }
 }
 
 /// The output's host copy: the title hands its upscaler an output in the
@@ -1920,6 +2007,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let title_mask = resource(MASK_OFFSET);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -2004,6 +2092,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let exposure = input(list, exposure);
+        let mask_state = (bias_mask::use_title()
+            && !title_mask.is_null()
+            && crate::resource::host_side(title_mask).is_some())
+            .then(|| read::<u32>(desc, MASK_STATE));
+        let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
+        let (reactive, _restore_mask) = reactive_input(
+            mask_state,
+            mask_alias.is_some(),
+            |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
+            || resolved_input(list, title_mask, mask_alias).map(ID3D12Resource::as_raw),
+        );
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -2122,7 +2221,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
                     map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", guides.reactive.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                    let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
                     map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                     map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
@@ -2167,6 +2267,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::cardzones::own(list, CARD_UPSCALING);
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             let sr_reset = reset || crate::rr::switching(false);
+            let sr_reactive = bias_mask::for_dispatch(false, reactive, None);
             let (result, sr_reset) = {
                 let _held = lock();
                 if feature.history.skipped(dispatch) && !sr_reset {
@@ -2181,6 +2282,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
                 let sr_reset = feature.history.needs_reset(dispatch, sr_reset);
                 set_eval_common(&map, color, out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive.unwrap_or(std::ptr::null_mut()));
                 // SAFETY: an open host list, a live feature and its map.
                 let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
                 feature.history.evaluated(dispatch, result);
@@ -2241,7 +2343,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, default_preset, parse_negate_jitter, parse_preset};
+    use super::{History, MASK_READ, default_preset, default_sr_preset, parse_negate_jitter, parse_preset, reactive_input};
     use crate::mfg::Arch;
 
     const NGX_SUCCESS: u32 = 1;
@@ -2323,12 +2425,20 @@ mod tests {
     }
 
     #[test]
-    fn default_preset_is_k_before_ada_and_m_from_ada_on() {
-        // NGX's render-preset hint numbers: K is 11, M is 13.
+    fn default_preset_picks_k_for_quality_and_m_l_for_performance_from_ada_on() {
+        // NGX's render-preset hint numbers: K is 11, L is 12, M is 13.
         assert_eq!(default_preset(Arch::AmpereTuring), 11);
-        assert_eq!(default_preset(Arch::Ada), 13);
-        assert_eq!(default_preset(Arch::Blackwell), 13);
-        assert_eq!(default_preset(Arch::Other), 13);
+        assert_eq!(default_preset(Arch::Ada), 11);
+        for arch in [Arch::Ada, Arch::Blackwell, Arch::Other] {
+            assert_eq!(default_sr_preset(arch, c"DLSS.Hint.Render.Preset.DLAA"), 11);
+            assert_eq!(default_sr_preset(arch, c"DLSS.Hint.Render.Preset.Quality"), 11);
+            assert_eq!(default_sr_preset(arch, c"DLSS.Hint.Render.Preset.Balanced"), 11);
+            assert_eq!(default_sr_preset(arch, c"DLSS.Hint.Render.Preset.UltraQuality"), 11);
+            assert_eq!(default_sr_preset(arch, c"DLSS.Hint.Render.Preset.Performance"), 13);
+            assert_eq!(default_sr_preset(arch, c"DLSS.Hint.Render.Preset.UltraPerformance"), 12);
+        }
+        assert_eq!(default_sr_preset(Arch::AmpereTuring, c"DLSS.Hint.Render.Preset.Performance"), 11);
+        assert_eq!(default_sr_preset(Arch::AmpereTuring, c"DLSS.Hint.Render.Preset.UltraPerformance"), 11);
     }
 
     #[test]
@@ -2337,6 +2447,48 @@ mod tests {
         assert_eq!(parse_preset(Some("M"), k), Ok(13));
         assert_eq!(parse_preset(Some("0"), k), Ok(0));
         assert_eq!(parse_preset(Some("K"), default_preset(Arch::Ada)), Ok(11));
+    }
+
+    #[test]
+    fn reactive_input_transitions_uav_and_restores_on_drop() {
+        use std::cell::RefCell;
+        let log = RefCell::new(Vec::new());
+        {
+            let (res, _restore) = reactive_input(
+                Some(crate::ffx::STATE_UNORDERED_ACCESS),
+                false,
+                |from, to| log.borrow_mut().push((from, to)),
+                || Some(1usize),
+            );
+            assert_eq!(res, Some(1usize));
+            assert_eq!(*log.borrow(), vec![(0x8, MASK_READ)]);
+        }
+        assert_eq!(*log.borrow(), vec![(0x8, MASK_READ), (MASK_READ, 0x8)]);
+    }
+
+    #[test]
+    fn reactive_input_skips_transition_for_alias_or_already_readable() {
+        use std::cell::RefCell;
+        let log = RefCell::new(Vec::new());
+        let (res, restore) = reactive_input(
+            Some(crate::ffx::STATE_COMPUTE_READ),
+            false,
+            |from, to| log.borrow_mut().push((from, to)),
+            || Some(2usize),
+        );
+        assert_eq!(res, Some(2usize));
+        assert!(restore.is_none());
+        assert!(log.borrow().is_empty());
+
+        let (res, restore) = reactive_input(
+            Some(crate::ffx::STATE_UNORDERED_ACCESS),
+            true,
+            |from, to| log.borrow_mut().push((from, to)),
+            || Some(3usize),
+        );
+        assert_eq!(res, Some(3usize));
+        assert!(restore.is_none());
+        assert!(log.borrow().is_empty());
     }
 }
 
