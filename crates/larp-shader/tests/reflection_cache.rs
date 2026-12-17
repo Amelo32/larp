@@ -23,12 +23,20 @@ fn data(name: &str) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-/// The words of every rule of `code.rs` whose `fnv` is `fnv`, in table order.
+/// The rules of 34992f2b65a789a5 that change its glass resolve, not its cache (their `from`):
+/// the count of marked blocks that picks the dense path (0x180, 0x904, 0x928), the rays' spread
+/// weight (0xadc, 0xbfc, 0xd2c, 0x104c, 0x12fc) and the history's share (0x2288).
+const GLASS_FROM: [&str; 9] = ["0x180", "0x904", "0x928", "0xadc", "0xbfc", "0xd2c", "0x104c", "0x12fc", "0x2288"];
+
+/// The words of every cache rule of `code.rs` whose `fnv` is `fnv`, in table order.
 fn rule_words(fnv: &str) -> Vec<u32> {
     let text = data("code.rs");
     let mut words = Vec::new();
     for rule in text.split("Code {").skip(1) {
         if !rule.contains(&format!("fnv: {fnv},")) {
+            continue;
+        }
+        if GLASS_FROM.iter().any(|from| rule.contains(&format!("from: {from},"))) {
             continue;
         }
         let list = rule.split("words: &[").nth(1).unwrap();
