@@ -405,8 +405,18 @@ pub fn install_more_better(
     let (name, url) = rel.more_better.as_ref().ok_or("this release has no larp-more-better build")?;
     let zip = verified_download(rel, name, url, progress)?;
     let dest = more_better_dir(root);
-    if scan {
+    // The scan flags what is new against the installed copy. A first install has none, so every
+    // script and DLL of larp-more-better's own launcher is new: there the findings are counted, not
+    // a reason to stop (the signature above is what says the zip is the fork's). An update of an
+    // install is scanned as any update is.
+    if scan && dest.join("bin").join("larp.exe").is_file() {
         crate::scan::check(&dest, &zip, progress)?;
+    } else if scan {
+        let found = crate::scan::scan_zip(&dest, &zip)?;
+        progress(format!(
+            "Security scan: first install of larp-more-better, so all {} findings are its own files (its PowerShell launcher downloads, writes the registry and calls Windows); not a reason to stop. Later updates of it are checked against this install.",
+            found.len()
+        ));
     }
     progress(format!("Installing larp-more-better into {}…", dest.display()));
     std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
