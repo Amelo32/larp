@@ -398,6 +398,12 @@ pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
+/// Whether frame generation makes frames: one of ours ([`generated_each`])
+/// or Streamline's, asked for and live.
+pub(crate) fn generating() -> bool {
+    generated_each() > 0 || (crate::slfg::live() && asked() != 0)
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
@@ -1170,6 +1176,8 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    /// The mouse and stick input the frame was drawn from (`crate::framewarp`).
+    consumed: crate::framewarp::ConsumedInput,
 }
 
 /// The most sets of copies frames take in turn ([`COPIES`]) where the swap
@@ -1653,7 +1661,8 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// it records into `list` with `state`, which it leaves to be set again.
 pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Frame Warp (`crate::framewarp`) reads the same depth and camera.
+    if !generating() && !crate::framewarp::wants_inputs() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1709,7 +1718,12 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, title_
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        consumed: crate::framewarp::snapshot_consumed(),
     };
+    if crate::framewarp::active() {
+        let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
+        crate::framewarp::publish_view(view, inputs.consumed);
+    }
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
     pending.retain(|(k, _)| *k != key);
@@ -1785,6 +1799,22 @@ pub(crate) fn submitted(lists: &[This]) {
             waits.hand_over(list as usize);
         }
     }
+}
+
+/// The submitted dispatch's depth and camera for Frame Warp
+/// (`crate::framewarp`), taken at a present frame generation does not
+/// consume; `None` without a submitted dispatch or a valid camera.
+pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
+    let i = held(&SUBMITTED).take()?;
+    let view = i.camera.as_ref().and_then(|c| View::of(c, &i))?;
+    Some(crate::framewarp::WarpFrameInputs {
+        depth: i.copies.depth.clone(),
+        depth_size: i.render,
+        depth_inverted: i.depth_inverted,
+        reset: i.reset,
+        view,
+        consumed: i.consumed,
+    })
 }
 
 #[cfg(test)]
@@ -2236,18 +2266,18 @@ pub(crate) fn current_view_frame(
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
 #[derive(Clone, Copy)]
-struct View {
+pub(crate) struct View {
     /// Camera space to the world, and back.
-    to_world: M4,
-    from_world: M4,
+    pub(crate) to_world: M4,
+    pub(crate) from_world: M4,
     /// Camera space to clip space without jitter, and back.
-    to_clip: M4,
-    from_clip: M4,
-    near: f32,
-    far: f32,
+    pub(crate) to_clip: M4,
+    pub(crate) from_clip: M4,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
     /// Radians.
-    fov: f32,
-    aspect: f32,
+    pub(crate) fov: f32,
+    pub(crate) aspect: f32,
 }
 
 impl View {
@@ -4957,6 +4987,7 @@ pub(crate) mod recreate_test {
             depth_inverted: true,
             vectors_jittered: false,
             vectors_at_output: false,
+            consumed: Default::default(),
             camera: Some(Camera {
                 matrix: [
                     [1.0, 0.0, 0.0, 0.0],

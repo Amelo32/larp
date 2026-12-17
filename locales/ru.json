@@ -503,6 +503,8 @@
     "setting.frame_generation.label": "Генерация кадров",
     "setting.frame_generator.about": "Выбирает генератор кадров: DLSS FG, FSR, MVFG (до 6× на любой видеокарте) или DittoSR (frame_gen=1 в его .ini). Выбор генератора не привязан к апскейлеру.",
     "setting.frame_generator.label": "Генератор кадров",
+    "setting.frame_warp.about": "Experimental. NVIDIA Reflex 2 Frame Warp turns the finished picture to your newest stick aim just before it is shown, with the HUD left as it was, so aiming feels quicker. Needs nvngx_latewarp.dll in the dlss or streamline folder beside larp.exe (not included); without it nothing changes. Stands down while frame generation makes frames. Off by default. Cost: about 0.1 to 0.3 ms of GPU time a frame while on. AI-written description: costs are estimates.",
+    "setting.frame_warp.label": "Reflex 2 Frame Warp",
     "setting.frame_rate.about": "Задаёт предел FPS и влияет на минимальный шаг игрового таймера.",
     "setting.frame_rate.label": "Лимит FPS",
     "setting.fur_display_quality.about": "Качество отображения меха.",

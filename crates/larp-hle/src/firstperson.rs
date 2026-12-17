@@ -61,6 +61,7 @@ thread_local! {
 pub fn set(on: bool) {
     NATIVE_SYNC.store(SYNC_NONE, Ordering::Release);
     ON.store(on, Ordering::Release);
+    larp_gpu::framewarp::set_first_person(on);
 }
 
 pub fn on() -> bool {
