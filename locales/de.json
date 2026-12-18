@@ -264,6 +264,8 @@
         "setting.frame_generation.label": "Frame-Generierung",
         "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler.",
         "setting.frame_generator.label": "Frame-Generator",
+        "setting.fg_shadow_motion.about": "Experimentell: In den Bildern der Frame-Generierung bewegt sich der Rand eines Schattens, der über den Boden wandert (etwa der eines Autos in der Sonne), mit dem, was ihn wirft, statt mit dem Boden darunter. So zieht er nicht mehr nach, verdoppelt sich nicht und verschmiert nicht. Nur die Bewegung der Frame-Generierung ändert sich, nicht das hochskalierte Bild. Braucht DLSS-Hochskalierung.",
+        "setting.fg_shadow_motion.label": "Frame-Generierung: bewegte Schatten",
         "setting.frame_rate.about": "Angestrebte Bilder pro Sekunde: setzt das Frame-Intervall und den kleinsten Spielzeitschritt.",
         "setting.frame_rate.label": "FPS-Limit",
         "setting.fur_display_quality.about": "Qualität von Fell.",

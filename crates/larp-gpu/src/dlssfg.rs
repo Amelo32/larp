@@ -109,7 +109,7 @@ const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
-const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+pub(crate) const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// The state our pictures (the kept frame and the generated ones) are in
 /// between the lists that use them: the two they are shown from, a copy
@@ -902,6 +902,9 @@ pub(crate) struct Dispatched {
     /// The title's depth and motion vector textures.
     pub depth: This,
     pub vectors: This,
+    /// The colour the upscaler read, for `crate::shadowmotion`; null where
+    /// the upscaler names none to it.
+    pub color: This,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
@@ -924,6 +927,9 @@ struct InputCopies {
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
+    /// Whether `vectors` takes unordered access (`crate::shadowmotion`
+    /// writes it).
+    writable: bool,
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -1039,16 +1045,20 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 }
 
 /// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+/// ones there are if they fit, else new ones. With `writable`, the vectors'
+/// copy takes unordered access where its format lets `crate::shadowmotion`
+/// write it; copies made without it do not fit then.
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource, writable: bool) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
+    let writable = writable && crate::shadowmotion::writable(vectors_desc.Format).is_some();
     let for_skodar = skodar_asked() && crate::skodar::ready();
     let (pool, limit) = if for_skodar { (&SKODAR_COPIES, MAX_SKODAR_COPIES) } else { (&COPIES, MAX_COPIES) };
     let mut set = held(pool);
     let keys = [depth_key, vectors_key];
-    set.retain(|c| c.made_for == keys || Arc::strong_count(c) > 1);
-    if let Some(index) = set.iter().position(|c| c.made_for == keys && Arc::strong_count(c) == 1) {
+    let fits = |c: &InputCopies| c.made_for == keys && (c.writable || !writable);
+    set.retain(|c| fits(c) || Arc::strong_count(c) > 1);
+    if let Some(index) = set.iter().position(|c| fits(c) && Arc::strong_count(c) == 1) {
         let copies = set.remove(index)?;
         set.push_back(copies.clone());
         return Some(copies);
@@ -1065,8 +1075,16 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     };
     let made = Arc::new(InputCopies {
         depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
+        vectors: texture(
+            &D3D12_RESOURCE_DESC {
+                Flags: like(vectors_desc).Flags
+                    | if writable { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+                ..like(vectors_desc)
+            },
+            INPUT_REST,
+        )?,
         made_for: [depth_key, vectors_key],
+        writable,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -1084,8 +1102,9 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
-/// dispatch stands, and its camera is read.
-pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+/// dispatch stands, and its camera is read. Where `crate::shadowmotion` runs
+/// it records into `list` with `state`, which it leaves to be set again.
+pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, title_list: This, d: &Dispatched) {
     // Streamline (`crate::slfg`) and Intel XeSS FG (`crate::xefg`) tag the same copies.
     if !wants_inputs() {
         return;
@@ -1095,7 +1114,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         pending_input(title_list, None);
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else {
+    let shadow_motion = crate::shadowmotion::wanted();
+    let Some(copies) = input_copies(depth, vectors, shadow_motion) else {
         pending_input(title_list, None);
         return;
     };
@@ -1119,6 +1139,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
+    }
+    if shadow_motion && copies.writable {
+        crate::shadowmotion::record(list, state, d, &copies.vectors);
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
