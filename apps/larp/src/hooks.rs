@@ -2510,6 +2510,82 @@ thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The [`GLOBAL_TABLE_SHARDS`] this thread holds (a nested bind of a held block runs as is).
+    static HELD_GLOBAL_SHARDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// One lock a block (`LARP_LOCK_SHARD`, from larp-more-better): the title's 62 blocks are
+/// rewritten by 8 recording threads, which all waited on one lock for any block. Each on a
+/// cache line of its own.
+#[repr(align(64))]
+struct AlignedMutex(std::sync::Mutex<()>);
+static GLOBAL_TABLE_SHARDS: [AlignedMutex; 64] = [const { AlignedMutex(std::sync::Mutex::new(())) }; 64];
+
+/// `LARP_LOCK_SHARD` (on unless `0`, `off`, `false` or `no`), and lists not written down
+/// (`LARP_DEFER_LISTS`, whose drain wants one rewrite at a time).
+fn lock_shard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_LOCK_SHARD").ok().map(|v| v.trim().to_ascii_lowercase());
+        let on = !matches!(asked.as_deref(), Some("0" | "off" | "false" | "no")) && !larp_hle::thin_on();
+        if on {
+            tracing::info!("global tables: one bind lock a block (LARP_LOCK_SHARD)");
+        }
+        on
+    })
+}
+
+/// Clears this thread's bit of a shard when the bind returns or unwinds.
+struct ShardMaskGuard(u64);
+
+impl Drop for ShardMaskGuard {
+    fn drop(&mut self) {
+        let _ = HELD_GLOBAL_SHARDS.try_with(|m| m.set(m.get() & !self.0));
+    }
+}
+
+/// Whether block `index`'s byte says its table is written this frame (then read after).
+fn global_block_written(index: usize) -> bool {
+    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    if written {
+        std::sync::atomic::fence(Ordering::Acquire);
+    }
+    written
+}
+
+/// [`global_table_bound`] with a lock a block: blocks below 64 of a build with at most 64
+/// (one block, one shard, so nested setters of other blocks cannot deadlock).
+fn global_table_bound_sharded(index: usize, context: u64, block: u64, original: extern "system" fn(u64, u64) -> u64) -> u64 {
+    if global_block_written(index) {
+        return original(context, block);
+    }
+    let bit = 1u64 << index;
+    let held_mask = HELD_GLOBAL_SHARDS.get();
+    if held_mask & bit != 0 {
+        return original(context, block);
+    }
+    let lock = &GLOBAL_TABLE_SHARDS[index].0;
+    let held = match lock.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            lock.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    };
+    if global_block_written(index) {
+        drop(held);
+        return original(context, block);
+    }
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    HELD_GLOBAL_SHARDS.set(held_mask | bit);
+    let mask = ShardMaskGuard(bit);
+    let result = original(context, block);
+    drop(mask);
+    drop(held);
+    result
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -2533,6 +2609,9 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
+    if lock_shard_enabled() && GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed) <= 64 && index < 64 && !GLOBAL_TABLE_INSIDE.get() {
+        return global_table_bound_sharded(index, context, block, original);
+    }
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
@@ -4263,5 +4342,28 @@ mod own_upscaler_size_tests {
         let kept = own_sizes_if_both(2560, 1440);
         larp_hle::dlss::ask_own_scale(None);
         assert_eq!(kept, None);
+    }
+}
+
+#[cfg(test)]
+mod lock_shard_tests {
+    use super::{HELD_GLOBAL_SHARDS, global_table_bound_sharded};
+
+    extern "system" fn nested(context: u64, block: u64) -> u64 {
+        // A block's setter binding itself and another block, as the title's may.
+        if context == 0 {
+            let same = global_table_bound_sharded(block as usize, 1, block, nested);
+            let other = global_table_bound_sharded(block as usize + 1, 1, block + 1, nested);
+            return same + other + HELD_GLOBAL_SHARDS.get();
+        }
+        100
+    }
+
+    #[test]
+    fn a_nested_bind_of_a_held_block_runs_and_another_block_takes_its_own_lock() {
+        // Block 3 held while its setter runs; the nested bind of 3 runs as is, the one of 4
+        // takes shard 4 and releases it.
+        assert_eq!(global_table_bound_sharded(3, 0, 3, nested), 100 + 100 + (1 << 3));
+        assert_eq!(HELD_GLOBAL_SHARDS.get(), 0);
     }
 }
