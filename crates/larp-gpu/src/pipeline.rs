@@ -498,6 +498,9 @@ impl Shader {
                 if stripped.heat_haze {
                     tracing::info!(stage = self.stage, hash = %self.hash, "screen effects: heat haze left out of this program (LARP_HEAT_HAZE=1 keeps it)");
                 }
+                if stripped.gradient {
+                    tracing::info!(stage = self.stage, hash = %self.hash, "screen effects: dark screen edges left out of this program (LARP_DARK_EDGES=0)");
+                }
                 let active = crate::shader_replace::has_active_replacement(&self.hash, self.stage) && !stripped.any();
                 let save = std::env::var_os("LARP_SHADER_SAVE");
                 let mut done = if active && save.is_none() && let Some(t) = self.direct_replacement() {
