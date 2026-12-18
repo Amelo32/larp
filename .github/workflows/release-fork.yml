@@ -178,16 +178,31 @@ jobs:
             $notes = (Get-Content -Raw -Encoding utf8 -LiteralPath $written).TrimEnd() + "`n`nSHA-256:`n$fence`n" + $sums.TrimEnd() + "`n$fence`n"
           }
           $files = @(Get-ChildItem dist/*.zip, dist/SHA256SUMS.txt* | ForEach-Object { $_.FullName })
-          # A release made by hand before the build (a test zip for testers) takes the built files
-          # and the notes; the files it had before stay until removed.
+          # A release made by hand before the build (a draft with the larp-more-better zip and its
+          # notes) takes the built files and is published: approving this run is the last step, no
+          # edit after it. Its notes are kept when there is no tools/release-notes file: the text
+          # written on the draft, without an earlier SHA-256 list, then this build's list. The files
+          # it had before stay until removed.
           gh release view '${{ github.ref_name }}' --repo '${{ github.repository }}' *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload '${{ github.ref_name }}' @files --clobber --repo '${{ github.repository }}'
-            if ($v.Contains('-')) {
-              gh release edit '${{ github.ref_name }}' --prerelease --title "Fork $v pre-release (Windows, NVIDIA)" --notes $notes --repo '${{ github.repository }}'
-            } else {
-              gh release edit '${{ github.ref_name }}' --prerelease=false --title "Fork $v (Windows, NVIDIA)" --notes $notes --repo '${{ github.repository }}'
+            if (-not (Test-Path -LiteralPath $written)) {
+              $drafted = (gh release view '${{ github.ref_name }}' --repo '${{ github.repository }}' --json body --jq .body) -join "`n"
+              $drafted = ($drafted -split '(?m)^SHA-256:\s*$', 2)[0].TrimEnd()
+              if ($drafted -and -not $drafted.StartsWith('LarpCity fork (branch')) {
+                $fence = '```'
+                $notes = $drafted + "`n`nSHA-256:`n$fence`n" + $sums.TrimEnd() + "`n$fence`n"
+                Write-Host 'Release notes: the ones written on the release are kept.'
+              }
             }
+            gh release upload '${{ github.ref_name }}' @files --clobber --repo '${{ github.repository }}'
+            $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+            Set-Content -Encoding utf8 -LiteralPath $notesFile -Value $notes
+            if ($v.Contains('-')) {
+              gh release edit '${{ github.ref_name }}' --draft=false --prerelease --title "Fork $v pre-release (Windows, NVIDIA)" --notes-file $notesFile --repo '${{ github.repository }}'
+            } else {
+              gh release edit '${{ github.ref_name }}' --draft=false --prerelease=false --title "Fork $v (Windows, NVIDIA)" --notes-file $notesFile --repo '${{ github.repository }}'
+            }
+            if ($LASTEXITCODE -ne 0) { throw 'publishing the release failed' }
             exit 0
           }
           # A suffixed version (1.6.0-pre.1) is a pre-release: the launcher's Stable channel never sees it.
