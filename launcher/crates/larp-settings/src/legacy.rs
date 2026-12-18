@@ -1,7 +1,7 @@
 use crate::*;
 pub const V06: &str = "v0.6";
-pub const V06_V3: &str = "5975837e153b08bdba352c1973abfb3e2040a50aeef49e514c70227630862481";
-pub const V06_ZEN: &str = "a9ddf663594f0c72c455e65f5d6c42dad2cf881f15c581f098db9a1c100e9f57";
+pub const V06_V3: &str = "aed76b0d0c72e3a16506c40b5c14267d0e629301cc388868a14a3bda1ea71433";
+pub const V06_ZEN: &str = "47b48d1532f5344c085ef64847e35bfa7931e6891739eed8bd3b1f0684a355f2";
 
 pub const REQUIREMENT: &str = "This clean-room launcher requires a v0.6.0 runtime install.";
 
