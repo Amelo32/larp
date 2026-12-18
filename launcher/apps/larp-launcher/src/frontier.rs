@@ -240,6 +240,17 @@ fn workers(h: &Host, auto: &str) -> usize {
         }
     }
 }
+/// `rr_rt_blend = auto` with Ray Reconstruction: whether Ray Reconstruction gets the raw
+/// reflection rays (`LARP_RR_RT_BLEND=0`). At GI Ultra the game traces reflections at the full
+/// render size, dense enough for Ray Reconstruction to denoise them itself; below it they are
+/// half size and the game's spatial and temporal filters are kept. Not when GI Ultra is held
+/// at High (`LARP_RT_GI_ULTRA=0`), nor when `LARP_RR_RT_BLEND` is already given.
+fn raw_rays_at_gi_ultra(gi: &str, env: &Map<String>, inherited: &Map<String>) -> bool {
+    let given = |k: &str| env.get(k).or_else(|| inherited.get(k)).map(|v| v.trim().to_ascii_lowercase());
+    matches!(gi.trim(), "ultra" | "3")
+        && !given("LARP_RT_GI_ULTRA").is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+        && given("LARP_RR_RT_BLEND").is_none_or(|v| v.is_empty())
+}
 pub fn needs_rr_default(upscaler: &str, game: &Map<String>) -> bool {
     upscaler.trim().eq_ignore_ascii_case("dlss-rr")
         && game
@@ -635,6 +646,10 @@ pub fn scoped_env(
         set("RR_HIT_DISTANCE", "1");
         if !matches!(val("rr_rt_blend"), "auto" | "off") {
             set("RR_RT_BLEND", val("rr_rt_blend"))
+        } else if val("rr_rt_blend") == "auto"
+            && raw_rays_at_gi_ultra(&g("global_illumination_quality"), env, &h.inherited)
+        {
+            set("RR_RT_BLEND", "0")
         }
     }
     if xess {
@@ -778,5 +793,31 @@ fn option_domains_and_overrides() -> Result<()> {
         !got.contains_key("FOO") && !got.contains_key("9BAD") && !got.contains_key("LARP_OTHER")
     );
     assert!(warnings.iter().any(|s| s.contains("LARP_UNKNOWN")));
+    Ok(())
+}
+
+#[test]
+fn rr_gets_raw_reflection_rays_at_gi_ultra_only() -> Result<()> {
+    let l = legacy::load()?;
+    let d = tempfile::tempdir()?;
+    let blend = |gi: &str, rr_rt_blend: &str, env: &[(&str, &str)]| -> Result<Option<String>> {
+        let game = Map::from([
+            ("upscaler".into(), "dlss-rr".into()),
+            ("global_illumination_quality".into(), gi.into()),
+        ]);
+        let mut opt = l.plan.shipped.clone();
+        opt.insert("rr_rt_blend".into(), rr_rt_blend.into());
+        let env: Map<String> = env.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+        let (out, _) = scoped_env(d.path(), &l, &opt, &game, &env, &Host::default())?;
+        Ok(out.get("LARP_RR_RT_BLEND").cloned())
+    };
+    assert_eq!(blend("ultra", "auto", &[])?.as_deref(), Some("0"));
+    assert_eq!(blend("3", "auto", &[])?.as_deref(), Some("0"));
+    assert_eq!(blend("high", "auto", &[])?, None);
+    assert_eq!(blend("ultra", "off", &[])?, None);
+    assert_eq!(blend("ultra", "0.5", &[])?.as_deref(), Some("0.5"));
+    assert_eq!(blend("ultra", "auto", &[("LARP_RT_GI_ULTRA", "0")])?, None);
+    // env.ini's own value is kept as given.
+    assert_eq!(blend("ultra", "auto", &[("LARP_RR_RT_BLEND", "0.75")])?.as_deref(), Some("0.75"));
     Ok(())
 }

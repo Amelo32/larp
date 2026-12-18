@@ -124,6 +124,10 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<CopyWaits>,
+    /// Per host queue, a value of `copy_fence` its wait is already on the queue for, or that
+    /// the fence had reached: stored under `copy_waited` once that wait is made, read without
+    /// it ([`copy_ready_fast`]). `copy_waited`'s values only grow, so this is a lower bound.
+    copy_ready: [AtomicU64; 2],
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -2731,6 +2735,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new(CopyWaits::default()),
+            copy_ready: [const { AtomicU64::new(0) }; 2],
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -6855,6 +6860,60 @@ struct CopyWaits {
     marks: [std::collections::VecDeque<(u64, u64)>; 2],
 }
 
+/// `LARP_COPY_READY_FAST` (on unless `0`, `off`, `false` or `no`): `Host::behind_copies` for a
+/// queue already behind the copies sent answers from an atomic (`Host::copy_ready`) without
+/// `copy_waited`'s lock, only where the locked check would. Ported from the LarpCity fork (from
+/// Darner 698373f).
+fn copy_ready_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_default_on("LARP_COPY_READY_FAST"))
+}
+
+/// `LARP_FLIGHTS_INLINE` (on unless an off word): `Host::flights` gathers a queue's flights in
+/// an 8-entry array on the stack ([`with_collected`]), a `Vec` past 8, instead of a `Vec` each
+/// call. The same flights in the same order. Ported from the LarpCity fork (from Darner).
+fn flights_inline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_default_on("LARP_FLIGHTS_INLINE"))
+}
+
+/// A switch on unless set to `0`, `off`, `false` or `no`.
+fn switch_default_on(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `f` of every item of `items`, in order, as one slice: up to 8 held in an array on the
+/// stack, more in a `Vec` (`fill` pads the array's unused end and is never given to `f`).
+fn with_collected<T: Copy, R>(mut items: impl Iterator<Item = T>, fill: T, f: impl FnOnce(&[T]) -> R) -> R {
+    let mut inline = [fill; 8];
+    let mut n = 0;
+    for item in items.by_ref().take(inline.len()) {
+        inline[n] = item;
+        n += 1;
+    }
+    let Some(next) = items.next() else {
+        return f(&inline[..n]);
+    };
+    let mut all = Vec::with_capacity(n + 1 + items.size_hint().0);
+    all.extend_from_slice(&inline);
+    all.push(next);
+    all.extend(items);
+    f(&all)
+}
+
+#[cfg(test)]
+mod copy_trim_tests {
+    use super::with_collected;
+
+    #[test]
+    fn collected_items_are_the_same_in_order_on_the_stack_or_past_it() {
+        for n in [0usize, 1, 7, 8, 9, 20] {
+            let got = with_collected(0..n, usize::MAX, <[usize]>::to_vec);
+            assert_eq!(got, (0..n).collect::<Vec<_>>(), "{n}");
+        }
+    }
+}
+
 impl CopyWaits {
     fn sent(&mut self, keys: impl IntoIterator<Item = Option<usize>>) {
         let pending = self.pending.get_or_insert_with(|| CopyTargets::Copies(Vec::new()));
@@ -10199,11 +10258,22 @@ impl Host {
         }
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
+        let fast = copy_ready_fast();
+        // Acquire pairs with the Release store below, made once the wait is on the queue: a
+        // thread that returns here sends behind it.
+        if fast && value <= self.copy_ready[queue].load(Ordering::Acquire) {
+            return;
+        }
         let mut waits = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waits.waited[queue] {
             return;
         }
         self.wait_copies(&mut waits.waited[queue], queue, value);
+        if fast {
+            // After the wait is on the queue (or the fence reached it), under `copy_waited`, so
+            // the values stored only grow. Release: pairs with the Acquire load above.
+            self.copy_ready[queue].store(value, Ordering::Release);
+        }
     }
 
     fn signal_copies(&self) -> Option<u64> {
@@ -12626,14 +12696,14 @@ impl Host {
             return None;
         }
         let line = line();
-        let flights: Vec<(u64, Option<&Touch>)> = line
-            .line
-            .iter()
-            .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
-                _ => None,
-            })
-            .collect();
+        let flights = line.line.iter().filter_map(|item| match item {
+            Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
+            _ => None,
+        });
+        if flights_inline() {
+            return with_collected(flights, (0, None), |flights| (!flights.is_empty()).then(|| f(flights, waited)));
+        }
+        let flights: Vec<(u64, Option<&Touch>)> = flights.collect();
         if flights.is_empty() {
             return None;
         }

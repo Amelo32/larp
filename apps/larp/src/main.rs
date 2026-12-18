@@ -33,6 +33,7 @@ mod shader;
 mod subrender;
 mod thread_policy;
 mod title_opt;
+mod title_waits;
 mod tupdate_trace;
 mod translate;
 mod vehfree;

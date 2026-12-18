@@ -252,12 +252,19 @@ fn keep_game_taa() -> bool {
     })
 }
 
-fn gi_ultra_allowed(opt_in: Option<&str>) -> bool {
-    opt_in.is_some_and(|v| v.trim() == "1")
+/// GI Ultra is let through unless `LARP_RT_GI_ULTRA` is `0`, `off`, `false` or `no`.
+///
+/// Ultra is the only tier at which the title traces its reflections at the full
+/// render size (`rtultra::sync_upscale`); below it they are traced at half size,
+/// one ray per 2 x 2 block a frame, and stay noisy on cars under any upscaler.
+/// The hold was for an outdoor white fog not seen in the 2026-12-18 play test
+/// (frontier build, RTX 5080), so `LARP_RT_GI_ULTRA=0` keeps it as a way back.
+fn gi_ultra_allowed(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Holds `global_illumination_quality` at High even when `rtultra::q3_ready()` is true
-/// unless `LARP_RT_GI_ULTRA=1` is explicitly set (prevents outdoor white fog at Ultra GI).
+/// Holds `global_illumination_quality` at High when [`gi_ultra_allowed`] is
+/// false (`LARP_RT_GI_ULTRA=0`), for the outdoor white fog once seen at Ultra GI.
 fn clamp_gi_ultra(
     written: Option<f64>,
     title: Option<f64>,
@@ -267,7 +274,7 @@ fn clamp_gi_ultra(
     if !gi_ultra_free && written.or(title).is_some_and(|v| v >= 3.0) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            println!("settings       global_illumination_quality Ultra held at High: above it outdoor white fog appears (LARP_RT_GI_ULTRA=1 overrides)");
+            println!("settings       global_illumination_quality Ultra held at High by LARP_RT_GI_ULTRA=0 (unset it for full-size reflections)");
         });
         return Some(2.0);
     }
@@ -2041,22 +2048,25 @@ mod tests {
     }
 
     #[test]
-    fn gi_ultra_stays_clamped_at_high_even_when_q3_ready_unless_opted_in() {
+    fn gi_ultra_is_let_through_unless_turned_off() {
         use super::{clamp_gi_ultra, clamp_ultra_setting, gi_ultra_allowed};
-        assert!(!gi_ultra_allowed(None));
-        assert!(!gi_ultra_allowed(Some("0")));
-        assert!(!gi_ultra_allowed(Some("false")));
+        assert!(gi_ultra_allowed(None));
         assert!(gi_ultra_allowed(Some("1")));
-        assert!(gi_ultra_allowed(Some(" 1 ")));
-        // Default holds Ultra GI at High (2.0) even when rtultra::q3_ready() is true.
+        assert!(gi_ultra_allowed(Some("")));
+        assert!(!gi_ultra_allowed(Some("0")));
+        assert!(!gi_ultra_allowed(Some(" 0 ")));
+        assert!(!gi_ultra_allowed(Some("off")));
+        assert!(!gi_ultra_allowed(Some("FALSE")));
+        assert!(!gi_ultra_allowed(Some("no")));
+        // Let through (the default): Ultra stays Ultra, with or without the Q3 row.
+        assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, true), Some(3.0));
+        assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, true), Some(3.0));
+        // LARP_RT_GI_ULTRA=0: Ultra written or kept by the title is held at High (2.0).
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), false, true), Some(2.0));
         assert_eq!(clamp_gi_ultra(None, Some(3.0), false, true), Some(2.0));
         assert_eq!(clamp_gi_ultra(Some(2.0), Some(2.0), false, true), Some(2.0));
         assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(2.0));
-        // Explicit LARP_RT_GI_ULTRA=1 opt-in permits Ultra GI.
-        assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, true), Some(3.0));
-        assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, false), Some(3.0));
-        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, true), Some(3.0));
     }
 
     #[test]
