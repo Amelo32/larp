@@ -282,6 +282,10 @@ pub fn run(
     // (+0xC32642), and the vehicle buffer pool's free-list walks capped (LARP_VEH_FREELIST_GUARD,
     // the 30 s watchdog freeze).
     crate::jobpool::install(&hash, image.base());
+    // From larp-more-better: the main thread's task-graph joins wake sleeping job workers for
+    // queued work (LARP_JOIN_WAKE, on for this build; each site's bytes checked first).
+    // SAFETY: the mapped image, before the title runs.
+    unsafe { larp_hle::joinwake::install(&hash, image.base(), None) };
     crate::poolfix::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);

@@ -73,6 +73,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PIPELINE_GRACE_MS",
     // The title's own pools sized and guarded at boot (`apps/larp` jobpool, poolfix, vehfree):
     // CPU memory of the title, no pipeline follows from them.
+    "LARP_JOIN_WAKE",
+    "LARP_MAIN_PRIO",
+    "LARP_JOINWAKE_5DF640",
+    "LARP_JOIN_WAKE_MS",
     "LARP_JOBPOOL_SCALE",
     "LARP_JOBPOOL_LOG",
     "LARP_RECORD_POOL",
