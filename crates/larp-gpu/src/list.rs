@@ -578,6 +578,7 @@ thread_local! {
 /// [`spare_list`].
 #[inline(never)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let ran = Ran::new(ran, lists.len(), list_membership());
     if crate::perf_flags::opt_list_reuse() {
         let (mut states, mut to_idle) = RECYCLE_SCRATCH.try_with(|s| s.take()).unwrap_or_default();
         states.clear();
@@ -590,7 +591,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 states.push(state);
             }
             drop(_uploads);
-            if !ran.contains(&i) {
+            if !ran.has(i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
@@ -654,7 +655,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !ran.has(i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -865,6 +866,80 @@ pub(crate) fn cut_list(this: This) -> bool {
     waits_in(unsafe { &*this.cast::<List>() })
 }
 
+/// `LARP_LIST_MEMBERSHIP` (on unless `0`, `off`, `false` or `no`): a submission's lists are
+/// matched in [`detach_parts`] and [`recycle`] by a map and a bit set instead of linear
+/// searches, which cost the square of the lists submitted at once. The same lists, order and
+/// recycling either way. Ported from the LarpCity fork (from Darner).
+fn list_membership() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_LIST_MEMBERSHIP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Below this many lists a linear search is as quick as a map or a set.
+const MEMBERSHIP_FROM: usize = 32;
+
+/// Which of a submission's `count` detached lists ran (`ran`, by place).
+enum Ran<'a> {
+    /// Every one, in order: nothing to look up.
+    All,
+    /// A bit per place.
+    Set(Vec<u64>),
+    /// Few: searched.
+    Listed(&'a [usize]),
+}
+
+impl<'a> Ran<'a> {
+    fn new(ran: &'a [usize], count: usize, membership: bool) -> Self {
+        if !membership {
+            return Self::Listed(ran);
+        }
+        if ran.len() == count && ran.iter().copied().eq(0..count) {
+            return Self::All;
+        }
+        if count <= MEMBERSHIP_FROM {
+            return Self::Listed(ran);
+        }
+        let mut bits = vec![0u64; count.div_ceil(64)];
+        for &i in ran.iter().filter(|&&i| i < count) {
+            bits[i / 64] |= 1 << (i % 64);
+        }
+        Self::Set(bits)
+    }
+
+    fn has(&self, i: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Set(bits) => bits.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0),
+            Self::Listed(ran) => ran.contains(&i),
+        }
+    }
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::Ran;
+
+    #[test]
+    fn ran_lookup_names_exactly_the_places_that_ran() {
+        for count in [0usize, 1, 32, 33, 64, 65, 513] {
+            let all: Vec<usize> = (0..count).collect();
+            let odd: Vec<usize> = (0..count).filter(|i| i % 2 == 1).collect();
+            let some = vec![0, 3, 2, 3, 3, 5, 9, 11, 23, 64, 999];
+            for ran in [all.clone(), all.iter().rev().copied().collect(), odd, some, Vec::new()] {
+                for membership in [false, true] {
+                    let looked = Ran::new(&ran, count, membership);
+                    for i in 0..count {
+                        assert_eq!(looked.has(i), ran.contains(&i), "count {count}, place {i}, ran {ran:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What a queue is given for submitted lists that were cut at their waits:
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.
@@ -885,11 +960,19 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    // `LARP_LIST_MEMBERSHIP`: past [`MEMBERSHIP_FROM`] lists, each taken list's place in `seen`
+    // by a map instead of a search of all taken so far.
+    let mut index = (list_membership() && lists.len() > MEMBERSHIP_FROM)
+        .then(crate::host::FastMap::<usize, usize>::default);
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        let found = match &index {
+            Some(map) => map.get(&(this as usize)).map(|&k| &seen[k]),
+            None => seen.iter().find(|(t, _)| *t == this),
+        };
+        if let Some((_, at)) = found {
             match at {
                 Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
                 _ => {
@@ -952,6 +1035,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             order.push(place);
             taken.push(detached);
             places.push(place);
+        }
+        if let Some(map) = &mut index {
+            map.insert(this as usize, seen.len());
         }
         seen.push((this, single.then(|| (parts.len() - 1, places))));
     }
