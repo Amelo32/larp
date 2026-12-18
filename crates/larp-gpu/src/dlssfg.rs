@@ -985,7 +985,9 @@ fn carry_reset<T>(
     }
 }
 
-fn wants_inputs() -> bool {
+/// Whether anything takes the frame's depth and motion vectors: the layer's
+/// own frame generation, Streamline's, Skodar's, XeSS's, or Frame Warp.
+pub(crate) fn wants_inputs() -> bool {
     generated_each() != 0
         || ((crate::slfg::live() || (skodar_asked() && crate::skodar::ready())) && asked() != 0)
         || crate::xefg::presents()

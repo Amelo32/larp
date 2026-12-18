@@ -142,7 +142,8 @@ fn said_status(asked: bool, on: &str) -> String {
     if !asked {
         return String::new();
     }
-    if crate::dlssfg::generated_each() == 0 {
+    // Streamline's frame generation takes the same copies as the layer's own.
+    if !crate::dlssfg::wants_inputs() {
         return "Waits for frame generation.".to_owned();
     }
     on.to_owned()
