@@ -52,6 +52,9 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// Frame generation's motion where shadows move over still ground
+    /// (`larp_gpu::shadowmotion`): 0 off, 1 on.
+    FgShadowMotion,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -105,6 +108,7 @@ impl Target {
             Target::HdrTonemap { field: 12 } => Some("1 (the game's hues)"),
             Target::HdrTonemap { .. } => Some("the launcher's value (no change unless set)"),
             Target::NvapiCvv => Some("off"),
+            Target::FgShadowMotion => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
         }
@@ -131,6 +135,7 @@ impl Target {
             | Target::TextureBias
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
+            | Target::FgShadowMotion
             | Target::FirstPerson
             | Target::Language => false,
         }
@@ -448,6 +453,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("skodar", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "fg_shadow_motion",
+        page: Page::Picture,
+        label: "Frame generation: moving shadows",
+        about: "Experimental: in the pictures frame generation makes, the edge of a shadow that moves over the ground (a car's, in the sun) goes with what casts it, not with the ground under it, so it no longer drags, doubles or smears. Only frame generation's motion changes, not the upscaled picture. Needs DLSS (with or without Ray Reconstruction).",
+        target: Target::FgShadowMotion,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "reflex",

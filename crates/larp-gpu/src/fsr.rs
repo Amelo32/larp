@@ -597,10 +597,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // generated at its present.
         crate::dlssfg::dispatched(
             list,
+            state,
             title_list,
             &crate::dlssfg::Dispatched {
                 depth: named[1],
                 vectors: named[2],
+                // Not named to `crate::shadowmotion` yet: the runtime's own
+                // state moves around the dispatch are not checked for it.
+                color: std::ptr::null(),
                 render: title.render,
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
