@@ -241,15 +241,20 @@ fn workers(h: &Host, auto: &str) -> usize {
     }
 }
 /// `rr_rt_blend = auto` with Ray Reconstruction: whether Ray Reconstruction gets the raw
-/// reflection rays (`LARP_RR_RT_BLEND=0`). At GI Ultra the game traces reflections at the full
-/// render size, dense enough for Ray Reconstruction to denoise them itself; below it they are
-/// half size and the game's spatial and temporal filters are kept. Not when GI Ultra is held
-/// at High (`LARP_RT_GI_ULTRA=0`), nor when `LARP_RR_RT_BLEND` is already given.
-fn raw_rays_at_gi_ultra(gi: &str, env: &Map<String>, inherited: &Map<String>) -> bool {
+/// reflection rays (`LARP_RR_RT_BLEND=0`): when the game traces reflections at the full render
+/// size, dense enough for Ray Reconstruction to denoise them itself. That is GI Ultra (unless
+/// held at High by `LARP_RT_GI_ULTRA=0`), and GI High too unless
+/// `LARP_RT_HIGH_FULL_REFLECTIONS=0`. Below that the game's spatial and temporal filters are
+/// kept. Not when `LARP_RR_RT_BLEND` is already given.
+fn raw_rays_at_full_size(gi: &str, env: &Map<String>, inherited: &Map<String>) -> bool {
     let given = |k: &str| env.get(k).or_else(|| inherited.get(k)).map(|v| v.trim().to_ascii_lowercase());
-    matches!(gi.trim(), "ultra" | "3")
-        && !given("LARP_RT_GI_ULTRA").is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
-        && given("LARP_RR_RT_BLEND").is_none_or(|v| v.is_empty())
+    let off = |k: &str| given(k).is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"));
+    let full = match gi.trim() {
+        "ultra" | "3" => !off("LARP_RT_GI_ULTRA") || !off("LARP_RT_HIGH_FULL_REFLECTIONS"),
+        "high" | "2" => !off("LARP_RT_HIGH_FULL_REFLECTIONS"),
+        _ => false,
+    };
+    full && given("LARP_RR_RT_BLEND").is_none_or(|v| v.is_empty())
 }
 pub fn needs_rr_default(upscaler: &str, game: &Map<String>) -> bool {
     upscaler.trim().eq_ignore_ascii_case("dlss-rr")
@@ -647,7 +652,7 @@ pub fn scoped_env(
         if !matches!(val("rr_rt_blend"), "auto" | "off") {
             set("RR_RT_BLEND", val("rr_rt_blend"))
         } else if val("rr_rt_blend") == "auto"
-            && raw_rays_at_gi_ultra(&g("global_illumination_quality"), env, &h.inherited)
+            && raw_rays_at_full_size(&g("global_illumination_quality"), env, &h.inherited)
         {
             set("RR_RT_BLEND", "0")
         }
@@ -797,7 +802,7 @@ fn option_domains_and_overrides() -> Result<()> {
 }
 
 #[test]
-fn rr_gets_raw_reflection_rays_at_gi_ultra_only() -> Result<()> {
+fn rr_gets_raw_reflection_rays_when_reflections_are_full_size() -> Result<()> {
     let l = legacy::load()?;
     let d = tempfile::tempdir()?;
     let blend = |gi: &str, rr_rt_blend: &str, env: &[(&str, &str)]| -> Result<Option<String>> {
@@ -813,10 +818,17 @@ fn rr_gets_raw_reflection_rays_at_gi_ultra_only() -> Result<()> {
     };
     assert_eq!(blend("ultra", "auto", &[])?.as_deref(), Some("0"));
     assert_eq!(blend("3", "auto", &[])?.as_deref(), Some("0"));
-    assert_eq!(blend("high", "auto", &[])?, None);
+    assert_eq!(blend("high", "auto", &[])?.as_deref(), Some("0"));
+    assert_eq!(blend("high", "auto", &[("LARP_RT_HIGH_FULL_REFLECTIONS", "0")])?, None);
+    assert_eq!(blend("medium", "auto", &[])?, None);
+    assert_eq!(
+        blend("ultra", "auto", &[("LARP_RT_GI_ULTRA", "0"), ("LARP_RT_HIGH_FULL_REFLECTIONS", "0")])?,
+        None
+    );
     assert_eq!(blend("ultra", "off", &[])?, None);
     assert_eq!(blend("ultra", "0.5", &[])?.as_deref(), Some("0.5"));
-    assert_eq!(blend("ultra", "auto", &[("LARP_RT_GI_ULTRA", "0")])?, None);
+    // GI Ultra held at High is still full size while High is.
+    assert_eq!(blend("ultra", "auto", &[("LARP_RT_GI_ULTRA", "0")])?.as_deref(), Some("0"));
     // env.ini's own value is kept as given.
     assert_eq!(blend("ultra", "auto", &[("LARP_RR_RT_BLEND", "0.75")])?.as_deref(), Some("0.75"));
     Ok(())
