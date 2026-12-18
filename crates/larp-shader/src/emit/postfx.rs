@@ -507,8 +507,9 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
 
 /// The effects left out by the settings, read once: heat haze (`LARP_HEAT_HAZE`) is left out
 /// unless the variable is `1`, `on`, `true` or `yes` (this fork's default: the picture without
-/// it). Depth of field and the vignette are this fork's own runtime switches (`LARP_DOF`,
-/// `LARP_VIGNETTE`), so their strips here stay off.
+/// it), and the dark screen edges (`LARP_DARK_EDGES`, the launcher's `dark_edges`) when it is
+/// `0`, `off`, `false` or `no` (kept by default). Depth of field and the vignette are this fork's
+/// own runtime switches (`LARP_DOF`, `LARP_VIGNETTE`), so their strips here stay off.
 pub fn postfx_asked() -> Strips {
     static ASKED: std::sync::OnceLock<Strips> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
@@ -518,9 +519,12 @@ pub fn postfx_asked() -> Strips {
 }
 
 fn asked_from(read: &dyn Fn(&str) -> Option<String>) -> Strips {
-    let kept = read("LARP_HEAT_HAZE")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-    Strips { heat_haze: !kept, ..Strips::default() }
+    let is = |name: &str, values: &[&str]| {
+        read(name).is_some_and(|v| values.contains(&v.trim().to_ascii_lowercase().as_str()))
+    };
+    let haze_kept = is("LARP_HEAT_HAZE", &["1", "on", "true", "yes"]);
+    let edges_off = is("LARP_DARK_EDGES", &["0", "off", "false", "no"]);
+    Strips { heat_haze: !haze_kept, gradient: edges_off, ..Strips::default() }
 }
 
 /// Patches the program `native` of `container` with what [`postfx_asked`] leaves out of it.
@@ -615,6 +619,25 @@ mod tests {
         // Frontier's own switches do not reach the shader strips.
         let others = |n: &str| matches!(n, "LARP_DOF" | "LARP_VIGNETTE" | "LARP_DEPTH_OF_FIELD").then(|| "0".to_owned());
         assert_eq!(asked_from(&others), haze);
+    }
+
+    #[test]
+    fn dark_edges_are_left_out_only_when_asked() {
+        let haze = Strips { heat_haze: true, ..Strips::default() };
+        let edges = |v: &'static str| move |n: &str| (n == "LARP_DARK_EDGES").then(|| v.to_owned());
+        for v in ["0", " Off ", "false", "no"] {
+            assert_eq!(asked_from(&edges(v)), Strips { gradient: true, ..haze }, "{v:?}");
+        }
+        for v in ["1", "on", "", "maybe"] {
+            assert_eq!(asked_from(&edges(v)), haze, "{v:?}");
+        }
+        // Both switches together.
+        let both = |n: &str| match n {
+            "LARP_DARK_EDGES" => Some("0".to_owned()),
+            "LARP_HEAT_HAZE" => Some("1".to_owned()),
+            _ => None,
+        };
+        assert_eq!(asked_from(&both), Strips { gradient: true, ..Strips::default() });
     }
 
     // Hand-written programs of the shapes looked for.
