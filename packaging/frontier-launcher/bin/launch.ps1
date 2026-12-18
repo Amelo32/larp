@@ -1285,6 +1285,18 @@ if ($curUpscaler -eq 'dlss-rr') {
     $env:LARP_RR_HIT_DISTANCE = '1'
     if ($opt['rr_rt_blend'] -notin @('auto', 'off')) {
         $env:LARP_RR_RT_BLEND = $opt['rr_rt_blend']
+    } elseif ($opt['rr_rt_blend'] -eq 'auto' -and -not $env:LARP_RR_RT_BLEND) {
+        # GI Ultra traces reflections at the full render size (one ray per 2 x 2 block, not per
+        # 4 x 4 at half size), dense enough for Ray Reconstruction to denoise the raw rays itself
+        # instead of the game's spatial + temporal filters. Below Ultra, auto keeps those filters.
+        $curGi = ''
+        try {
+            $giRow = (Read-GameSettings $gameIniPath) | Where-Object { $_.Key -eq 'global_illumination_quality' } | Select-Object -First 1
+            if ($giRow) { $curGi = $giRow.Value.Trim().ToLowerInvariant() }
+        } catch { }
+        if ($curGi -in @('ultra', '3') -and $env:LARP_RT_GI_ULTRA -notin @('0', 'off', 'false', 'no')) {
+            $env:LARP_RR_RT_BLEND = '0'
+        }
     }
 }
 # Screen surfaces kept in video memory first (WDDM priorities; default: cards over 12 GB, crates\larp-gpu\src\residency.rs).
