@@ -322,6 +322,8 @@ pub fn run(
     } else {
         larp_hle::on_frame_present(larp_loader::rea_profiler_frame);
     }
+    // SAFETY: the mapped image, before the title runs.
+    unsafe { crate::title_waits::install(&hash, image.base()) };
     unsafe {
         larp_hle::joinwake::install(
             &hash,
