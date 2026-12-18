@@ -17,7 +17,8 @@ permissions:
 jobs:
   xml-safe:
     name: Release notes have no XML-forbidden characters
-    runs-on: [self-hosted, larp-linux-fast]
+    # GitHub's runner: the fork has no self-hosted one, and a job for one stays queued.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
