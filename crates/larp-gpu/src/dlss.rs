@@ -2193,10 +2193,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             code = FFX_OK;
             crate::dlssfg::dispatched(
                 list,
+                state,
                 title_list,
                 &crate::dlssfg::Dispatched {
                     depth,
                     vectors,
+                    // Not named to `crate::shadowmotion` yet: XeSS's own
+                    // state moves around its dispatch are not checked for it.
+                    color: std::ptr::null(),
                     render,
                     upscale,
                     vectors_scale: scale,
@@ -2234,7 +2238,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_depth, title_vectors) = (depth, vectors);
+    let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
     let fov: f32 = read(desc, 0x1A4);
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
@@ -2477,10 +2481,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // generated at its present.
             crate::dlssfg::dispatched(
                 list,
+                state,
                 title_list,
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
+                    color: title_color,
                     render,
                     upscale,
                     vectors_scale: scale,

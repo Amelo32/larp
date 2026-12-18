@@ -263,6 +263,8 @@
         "setting.frame_generation.label": "幀生成",
         "setting.frame_generator.about": "選擇生成中間幀的技術：NVIDIA DLSS 幀生成或 AMD FSR。兩者可與任意超分搭配。",
         "setting.frame_generator.label": "幀生成器",
+        "setting.fg_shadow_motion.about": "實驗性：在幀生成建立的畫面中，在地面上移動的陰影（例如陽光下汽車的陰影）的邊緣會跟隨投射它的物體移動，而不是跟隨下方的地面，因此不再拖影、重影或塗抹。只改變幀生成使用的運動，不改變放大後的畫面。需要 DLSS 放大。",
+        "setting.fg_shadow_motion.label": "幀生成：移動的陰影",
         "setting.frame_rate.about": "遊戲目標每秒幀數：決定請求的幀間隔與遊戲時鐘最小步長。",
         "setting.frame_rate.label": "幀率上限",
         "setting.fur_display_quality.about": "毛髮顯示品質。",

@@ -68,6 +68,7 @@ pub mod rrhit;
 pub mod dof;
 pub mod mfg;
 pub mod slfg;
+pub mod shadowmotion;
 mod skodar;
 pub mod ffx;
 pub mod fsr;
