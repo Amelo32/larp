@@ -1286,15 +1286,20 @@ if ($curUpscaler -eq 'dlss-rr') {
     if ($opt['rr_rt_blend'] -notin @('auto', 'off')) {
         $env:LARP_RR_RT_BLEND = $opt['rr_rt_blend']
     } elseif ($opt['rr_rt_blend'] -eq 'auto' -and -not $env:LARP_RR_RT_BLEND) {
-        # GI Ultra traces reflections at the full render size (one ray per 2 x 2 block, not per
-        # 4 x 4 at half size), dense enough for Ray Reconstruction to denoise the raw rays itself
-        # instead of the game's spatial + temporal filters. Below Ultra, auto keeps those filters.
+        # At the full render size (GI Ultra, and GI High unless LARP_RT_HIGH_FULL_REFLECTIONS=0)
+        # the game traces one ray per 2 x 2 block, not per 4 x 4 at half size: dense enough for
+        # Ray Reconstruction to denoise the raw rays itself instead of the game's spatial +
+        # temporal filters. Below that, auto keeps those filters.
         $curGi = ''
         try {
             $giRow = (Read-GameSettings $gameIniPath) | Where-Object { $_.Key -eq 'global_illumination_quality' } | Select-Object -First 1
             if ($giRow) { $curGi = $giRow.Value.Trim().ToLowerInvariant() }
         } catch { }
-        if ($curGi -in @('ultra', '3') -and $env:LARP_RT_GI_ULTRA -notin @('0', 'off', 'false', 'no')) {
+        $offValues = @('0', 'off', 'false', 'no')
+        $highFull = $env:LARP_RT_HIGH_FULL_REFLECTIONS -notin $offValues
+        $fullSize = ($curGi -in @('ultra', '3') -and ($env:LARP_RT_GI_ULTRA -notin $offValues -or $highFull)) -or
+            ($curGi -in @('high', '2') -and $highFull)
+        if ($fullSize) {
             $env:LARP_RR_RT_BLEND = '0'
         }
     }
