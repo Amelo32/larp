@@ -33,13 +33,20 @@
     (0xd7db57731ada919b, Rule::LanePairs),
     // CSVegetationPtFxOBBGpuSpawn. One console wave, with no group memory.
     (0xe75ab410050ae3e0, Rule::LanePairs),
-    (0xf0c91b4d2578f5bf, Rule::LanePairs),
+    // Local-light shadow tiles, with 0xf0c91b4d2578f5bf among the WaveWide rules: run as the
+    // console runs them, two console lanes per host thread, so the tile's 64 lanes are one host
+    // wave. As WaveWide (and this one's sibling as LanePairs) the ray-traced local shadows above
+    // Low showed black squares on NVIDIA. Mapping from Fidelity (808squigg, GPL-3.0), whose
+    // WaveWide lines credit Affluentlizard.
+    (0x2620618869072a85, Rule::LanePairs),
     (0xfd46520032208bed, Rule::LanePairs),
     (0x1aa247ed3653b616, Rule::LocalWaves),
     (0x0903802745985664, Rule::WaveWide),
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
     (0x12b0005a30bc18a9, Rule::WaveWide),
-    (0x2620618869072a85, Rule::WaveWide),
+    // Local-light shadow tiles (with 0x2620618869072a85 above): the two host waves of a tile
+    // exchange its wave-wide values. From Fidelity (Affluentlizard's line).
+    (0xf0c91b4d2578f5bf, Rule::WaveWide),
     (0x6f225b641c5b0708, Rule::WaveWide),
     (0x7168dd781ca7efb9, Rule::WaveWide),
     (0xa53a7977fe762268, Rule::WaveWide),
