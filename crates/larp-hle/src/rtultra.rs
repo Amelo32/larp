@@ -28,6 +28,9 @@ const Q3_REMAP: [usize; 3] = [Q3 + 0x80, Q3 + 0x90, Q3 + 0xA0];
 const LIVE_ROUGH: [usize; 3] = [0x06B4_DF70, 0x06B4_DF80, 0x06B4_DF90];
 const LIVE_REMAP: [usize; 3] = [0x0876_E160, 0x0876_E170, 0x0876_E180];
 const GI_TIER: usize = 0x06B4_DEF4;
+/// The High row's three reflection size shifts: `SR_RESET` makes every stochastic reflection
+/// texture at the render size divided by `1 << shift` (High 1 = half, Ultra 0 = full).
+const Q2_REFL_SHIFTS: [usize; 3] = [Q2 + 0x20, Q2 + 0x24, Q2 + 0x28];
 const SR_UPSCALE: usize = 0x06B4_DF58;
 const PROBE_CLAMP: usize = 0x06B4_DC88;
 const TILE_BUF_A: usize = 0x0876_E640;
@@ -206,6 +209,20 @@ fn experimental_asked() -> bool {
 static EXPERIMENTAL: AtomicBool = AtomicBool::new(false);
 static Q3_READY: AtomicBool = AtomicBool::new(false);
 static UPSCALE_OK: AtomicBool = AtomicBool::new(false);
+/// The High row's reflection shifts were set to full size at install.
+static HIGH_FULL: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_RT_HIGH_FULL_REFLECTIONS`: reflections at the full render size at GI High too
+/// (on unless `0`, `off`, `false` or `no`).
+pub(crate) fn high_full_wanted(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether the reflections are at the full render size for GI `tier`: Ultra always, High
+/// when its row's shifts were set to full size at install.
+pub(crate) fn full_size_for(tier: i32, high_full: bool) -> bool {
+    tier == 3 || tier == 2 && high_full
+}
 
 /// Whether experimental ray tracing (Q2+) is active.
 pub fn experimental() -> bool {
@@ -308,8 +325,9 @@ unsafe fn sync_upscale(base: usize) {
     if UPSCALE_OK.load(Relaxed) {
         unsafe {
             let tier: i32 = read(base, GI_TIER);
-            write(base, SR_UPSCALE, u8::from(tier != 3));
-            larp_gpu::rrhit::set_full_res_reflections(tier == 3);
+            let full = full_size_for(tier, HIGH_FULL.load(Relaxed));
+            write(base, SR_UPSCALE, u8::from(!full));
+            larp_gpu::rrhit::set_full_res_reflections(full);
         }
     }
 }
@@ -371,6 +389,20 @@ pub fn install(base: usize) {
     UPSCALE_OK.store(upscale == 1, Relaxed);
     if upscale != 1 {
         tracing::warn!(upscale, "RT Ultra: SR_UPSCALE is not retail 1; leaving upscale switch alone");
+    }
+    if UPSCALE_OK.load(Relaxed) && high_full_wanted(std::env::var("LARP_RT_HIGH_FULL_REFLECTIONS").ok().as_deref()) {
+        let shifts = Q2_REFL_SHIFTS.map(|rva| unsafe { read::<i32>(base, rva) });
+        if shifts == [1, 1, 1] {
+            for rva in Q2_REFL_SHIFTS {
+                unsafe { write(base, rva, 0i32) };
+            }
+            HIGH_FULL.store(true, Relaxed);
+            tracing::info!(
+                "RT Ultra: reflections at the full render size at GI High too (LARP_RT_HIGH_FULL_REFLECTIONS=0 keeps half)"
+            );
+        } else {
+            tracing::warn!(?shifts, "RT Ultra: GI High's reflection size shifts are not retail [1, 1, 1]; left at half size");
+        }
     }
     let reset = unsafe { larp_loader::callhook::hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset) };
     let destroy = unsafe { larp_loader::callhook::hook_entry(base + SR_DESTROY, &SR_DESTROY_ENTRY, on_sr_destroy) };
@@ -511,6 +543,19 @@ mod tests {
             write(base, 16, SAFE_ROUGH);
             assert_eq!(read::<[f32; 4]>(base, 16), SAFE_ROUGH);
         }
+    }
+
+    #[test]
+    fn reflections_are_full_size_at_ultra_and_at_high_when_its_row_was_set() {
+        assert!(super::high_full_wanted(None));
+        assert!(super::high_full_wanted(Some("1")));
+        assert!(!super::high_full_wanted(Some("0")));
+        assert!(!super::high_full_wanted(Some(" OFF ")));
+        assert!(!super::high_full_wanted(Some("no")));
+        assert!(super::full_size_for(3, false) && super::full_size_for(3, true));
+        assert!(super::full_size_for(2, true));
+        assert!(!super::full_size_for(2, false));
+        assert!(!super::full_size_for(1, true) && !super::full_size_for(0, true));
     }
 
     #[test]

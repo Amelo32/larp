@@ -261,6 +261,8 @@
         "setting.frame_generation.label": "Frame generation",
         "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), or Skodar (NVIDIA Streamline swap chain; takes effect on next start). Each works with each upscaler.",
         "setting.frame_generator.label": "Frame generator",
+        "setting.fg_shadow_motion.about": "Experimental: in the pictures frame generation makes, the edge of a shadow that moves over the ground (a car's, in the sun) goes with what casts it, not with the ground under it, so it no longer drags, doubles or smears. Only frame generation's motion changes, not the upscaled picture. Needs DLSS (with or without Ray Reconstruction). Cost: GPU low, two small passes per game frame while frame generation runs. AI-written description: costs are estimates.",
+        "setting.fg_shadow_motion.label": "Frame generation: moving shadows",
         "setting.frame_rate.about": "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
         "setting.frame_rate.label": "Frame-rate cap",
         "setting.fur_display_quality.about": "Quality of fur.",
