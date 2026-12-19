@@ -195,6 +195,7 @@ jobs:
               }
             }
             gh release upload '${{ github.ref_name }}' @files --clobber --repo '${{ github.repository }}'
+            if ($LASTEXITCODE -ne 0) { throw 'uploading the release files failed; the release stays in draft' }
             $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
             Set-Content -Encoding utf8 -LiteralPath $notesFile -Value $notes
             if ($v.Contains('-')) {
