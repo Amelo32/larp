@@ -28,7 +28,12 @@ param(
     # Shader replacements our branch changed (hashes): their compiled .dxil, in both heap-size
     # folders, come from -ShaderDir (the build's target\shader-replace); the rest stay upstream's.
     [string]$ShaderDir,
-    [string[]]$Shaders = @()
+    [string[]]$Shaders = @(),
+    # The whole compiled shader-replace folder from -ShaderDir instead of upstream's (the branch builds
+    # every replacement): upstream's entries there are dropped, every file of the folder is added.
+    [switch]$AllShaders,
+    # The LarpSandwich release the zip starts from, for BUILD.txt.
+    [string]$Base = 'v0.1.6-beta'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
@@ -50,7 +55,16 @@ foreach ($h in $Shaders) {
         $replaced["bin/shader-replace/$sub$h.compute.dxil"] = [IO.File]::ReadAllBytes((Resolve-Path $file))
     }
 }
-$required = @($replaced.Keys | Where-Object { $_ -like 'bin/shader-replace/*' })
+if ($AllShaders) {
+    if (-not $ShaderDir) { throw '-AllShaders needs -ShaderDir' }
+    $dir = (Resolve-Path $ShaderDir).Path
+    foreach ($f in Get-ChildItem -LiteralPath $dir -File -Recurse) {
+        $rel = $f.FullName.Substring($dir.Length).TrimStart('\', '/') -replace '\\', '/'
+        $replaced["bin/shader-replace/$rel"] = [IO.File]::ReadAllBytes($f.FullName)
+    }
+    if (-not ($replaced.Keys | Where-Object { $_ -like 'bin/shader-replace/*.dxil' })) { throw "no compiled shaders in $dir" }
+}
+$required = if ($AllShaders) { @() } else { @($replaced.Keys | Where-Object { $_ -like 'bin/shader-replace/*' }) }
 $sha = [Security.Cryptography.SHA256]::Create()
 function Hex([byte[]]$b) { -join ($sha.ComputeHash($b) | ForEach-Object { $_.ToString('x2') }) }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
@@ -75,6 +89,7 @@ try {
         if ($rel -match '(^|/)\.\.(/|$)' -or $rel.StartsWith('/') -or $rel -match ':') { throw "unsafe path in the original zip: $full" }
         if ($rel -eq 'SHA256SUMS.txt' -or $rel -eq 'BUILD.txt') { continue }   # written anew below
         if ($rel -like 'bin/dlss/*' -or $rel -like 'bin/streamline/*') { continue }
+        if ($AllShaders -and $rel -like 'bin/shader-replace/*' -and -not $replaced.ContainsKey($rel)) { continue }
         if ($seen.ContainsKey($rel)) { throw "the original zip has $rel twice" }
         $seen[$rel] = $true
         if ($replaced.ContainsKey($rel)) { Put $rel $replaced[$rel]; $replaced.Remove($rel); continue }
@@ -87,7 +102,7 @@ try {
     foreach ($rel in @($replaced.Keys)) { Put $rel $replaced[$rel] }   # bin/larp-znver5.exe is new
     $build = @(
         "LarpSandwich for $Tag - Windows x64, NVIDIA"
-        "Base: MishuMocha/LarpSandwich v0.1.6-beta (from larp-more-better), with the fork's changes"
+        "Base: MishuMocha/LarpSandwich $Base (from larp-more-better), with the fork's changes"
         "Source: LarpSandwich commit $Commit (GPL-3.0-or-later)"
         "bin\larp.exe: Cargo release, target-cpu=x86-64-v3"
         "bin\larp-znver5.exe: Cargo release-znver5, target-cpu=znver5 (picked automatically on Zen 5)"
