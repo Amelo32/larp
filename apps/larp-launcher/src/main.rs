@@ -136,9 +136,9 @@ struct App {
     /// The tag the player picked, and that release once its security review is done.
     picked_tag: Option<String>,
     picked: Arc<Mutex<Option<update::Release>>>,
-    /// Which build the picker installs: larp-more-better (into [`update::more_better_dir`]) or
-    /// LarpCity (this folder).
-    pick_more_better: bool,
+    /// What the release picker installs: LarpSandwich (into [`update::sandwich_dir`]) or this
+    /// launcher's own update (the release's UPDATE zip, into this folder).
+    pick_sandwich: bool,
     game_running: bool,
     /// Tuned rows the player keeps out of Apply (their own choice stays).
     skip: std::collections::BTreeSet<&'static str>,
@@ -209,7 +209,7 @@ impl App {
             picked_tag: None,
             picked: Arc::new(Mutex::new(None)),
             // larp-more-better is the build offered first (since 1.6.4).
-            pick_more_better: true,
+            pick_sandwich: true,
             game_running: false,
             skip: std::collections::BTreeSet::new(),
             skip_seeded: false,
@@ -555,20 +555,20 @@ impl App {
             Some(Ok(list)) => list,
         };
         ui.horizontal(|ui| {
-            ui.label("Build:");
-            ui.radio_value(&mut self.pick_more_better, true, "larp-more-better (recommended)");
-            ui.radio_value(&mut self.pick_more_better, false, "LarpCity (this folder)");
+            ui.label("Install:");
+            ui.radio_value(&mut self.pick_sandwich, true, "LarpSandwich (the game)");
+            ui.radio_value(&mut self.pick_sandwich, false, "LarpLauncher (this launcher)");
         });
-        let more_better = self.pick_more_better;
-        let mb_dir = update::more_better_dir(&self.paths.root);
-        if more_better {
-            ui.label(RichText::new(format!("larp-more-better is a separate build of the layer (larp-frontier line) with its own launcher and settings. It is installed in {} and uses the same game folder; its shader cache is its own, so its first start compiles its pipelines.", mb_dir.display())).weak());
+        let sandwich = self.pick_sandwich;
+        let sw_dir = update::sandwich_dir(&self.paths.root);
+        if sandwich {
+            ui.label(RichText::new(format!("LarpSandwich is the game build this launcher installs, with its own launcher and settings, in {}. It uses the same game folder; its shader cache is its own, so its first start compiles its pipelines.", sw_dir.display())).weak());
         }
-        let mb_have = mb_dir.join("VERSION.txt").exists().then(|| update::installed(&mb_dir));
-        let installed = if more_better { mb_have.as_deref().and_then(update::installed_tag) } else { update::installed_tag(have) };
-        let list: Vec<update::Release> = list.into_iter().filter(|r| !more_better || r.more_better.is_some()).collect();
-        if more_better && list.is_empty() {
-            ui.label("No release of the fork has a larp-more-better build yet.");
+        let sw_have = sw_dir.join("VERSION.txt").exists().then(|| update::installed(&sw_dir));
+        let installed = if sandwich { sw_have.as_deref().and_then(update::installed_tag) } else { update::installed_tag(have) };
+        let list: Vec<update::Release> = list.into_iter().filter(|r| !sandwich || r.sandwich.is_some()).collect();
+        if sandwich && list.is_empty() {
+            ui.label("No release of the fork has a LarpSandwich build yet.");
             return;
         }
         let mut chosen = self.picked_tag.clone().filter(|t| list.iter().any(|r| &r.tag == t));
@@ -598,8 +598,8 @@ impl App {
                 });
             }
         }
-        if more_better && mb_dir.join("larp-launcher.exe").is_file() && ui.button("Open larp-more-better's launcher").clicked() {
-            let _ = std::process::Command::new(mb_dir.join("larp-launcher.exe")).current_dir(&mb_dir).spawn();
+        if sandwich && sw_dir.join(update::SANDWICH_EXE).is_file() && ui.button("Open LarpSandwich").clicked() {
+            let _ = std::process::Command::new(sw_dir.join(update::SANDWICH_EXE)).current_dir(&sw_dir).spawn();
         }
         let Some(tag) = chosen else { return };
         if installed.as_deref() == Some(tag.as_str()) {
@@ -611,14 +611,14 @@ impl App {
             None => {
                 ui.label(format!("Checking {tag}…"));
             }
-            Some(rel) if more_better => self.install_more_better_offer(ui, ctx, rel),
+            Some(rel) if sandwich => self.install_sandwich_offer(ui, ctx, rel),
             Some(rel) => self.install_offer(ui, ctx, rel),
         }
     }
 
-    /// [`Self::install_offer`] for a release's larp-more-better build: the same signature,
-    /// security review and scan, installed by [`update::install_more_better`].
-    fn install_more_better_offer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rel: update::Release) {
+    /// [`Self::install_offer`] for a release's LarpSandwich build: the same signature, security
+    /// review and scan, installed by [`update::install_sandwich`].
+    fn install_sandwich_offer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rel: update::Release) {
         ui.label(RichText::new(&rel.notes).weak());
         if rel.sig_url.is_none() {
             ui.colored_label(RED, RichText::new("⚠ This release is not signed: install refused.").strong());
@@ -632,13 +632,15 @@ impl App {
         if ui
             .add_enabled(
                 self.job.is_none() && !self.game_running && checked,
-                egui::Button::new("Install larp-more-better (verified)"),
+                egui::Button::new("Install LarpSandwich (verified)"),
             )
             .clicked()
         {
-            let (root, scan) = (self.paths.root.clone(), self.cfg.scan_updates);
-            self.job = Some(Job::spawn(ctx, "larp-more-better", move |say| {
-                update::install_more_better(&root, &rel, scan, say)
+            let (root, scan, game, larpcity) =
+                (self.paths.root.clone(), self.cfg.scan_updates, self.paths.game_dir(), self.paths.title_data());
+            self.job = Some(Job::spawn(ctx, "LarpSandwich", move |say| {
+                let done = update::install_sandwich(&root, &rel, scan, game.as_deref(), say)?;
+                Ok(format!("{done} {}", sync_saves_into_sandwich(&root, &larpcity)))
             }));
         }
     }
@@ -1130,24 +1132,15 @@ impl App {
     // ------------------------------------------------------------------ tabs
 
     fn tab_play(&mut self, ui: &mut egui::Ui) {
-        let mb_dir = update::more_better_dir(&self.paths.root);
-        let mb_installed = mb_dir.join("larp-launcher.exe").is_file();
-        let mut more_better = self.cfg.play_more_better.unwrap_or(mb_installed);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Build:").strong());
-            let before = more_better;
-            ui.radio_value(&mut more_better, true, "larp-more-better (recommended)");
-            ui.radio_value(&mut more_better, false, "LarpCity");
-            if more_better != before {
-                self.cfg.play_more_better = Some(more_better);
-                self.cfg.save(&self.paths.config_file());
-            }
-        });
-        ui.add_space(4.0);
-        if more_better {
-            self.play_more_better(ui, &mb_dir, mb_installed);
-            return;
-        }
+        let dir = update::sandwich_dir(&self.paths.root);
+        let installed = dir.join(update::SANDWICH_EXE).is_file();
+        self.play_sandwich(ui, &dir, installed);
+    }
+
+    /// The Play tab of the LarpCity build in this folder, from before LarpSandwich took its place
+    /// (1.6.7): no longer shown, kept for a release while the switch settles.
+    #[allow(dead_code)]
+    fn tab_play_larpcity(&mut self, ui: &mut egui::Ui) {
         ui.heading("LarpCity fork");
         ui.label(RichText::new(self.hw.summary()).weak());
         ui.add_space(8.0);
@@ -1276,122 +1269,58 @@ impl App {
         }
     }
 
-    /// The Play tab with larp-more-better chosen: install it (the latest release's build, checked
-    /// as [`update::install_more_better`] checks it), play it through its own launcher's `--play`
-    /// (its settings, its checks), or open that launcher for its settings.
-    fn play_more_better(&mut self, ui: &mut egui::Ui, dir: &std::path::Path, installed: bool) {
-        ui.heading("larp-more-better");
-        ui.label(RichText::new(format!("A separate build of the layer (larp-frontier line) with its own settings, in {}. It uses the same game folder.", dir.display())).weak());
+    /// The Play tab: install LarpSandwich (from [`update::latest_sandwich`], checked as
+    /// [`update::install_sandwich`] checks it), or open its own launcher, where its settings are
+    /// and whose Play starts the game.
+    fn play_sandwich(&mut self, ui: &mut egui::Ui, dir: &std::path::Path, installed: bool) {
+        ui.heading("LarpSandwich");
+        ui.label(RichText::new(format!("The game build this launcher installs and keeps up to date, in {}. It uses the same game folder.", dir.display())).weak());
+        ui.label(RichText::new(self.hw.summary()).weak());
         ui.add_space(8.0);
         let ctx = ui.ctx().clone();
         if !installed {
             ui.label("Not installed yet.");
             if ui
-                .add_enabled(self.job.is_none(), egui::Button::new(RichText::new("Install larp-more-better").size(18.0)))
+                .add_enabled(self.job.is_none(), egui::Button::new(RichText::new("Install LarpSandwich").size(18.0)))
                 .clicked()
             {
-                let (root, scan, channel) = (self.paths.root.clone(), self.cfg.scan_updates, self.cfg.channel);
-                self.job = Some(Job::spawn(&ctx, "larp-more-better", move |say| {
-                    say("Finding the latest release with a larp-more-better build…".into());
-                    let rel = update::latest(channel)?;
-                    update::install_more_better(&root, &rel, scan, say)
+                let (root, scan, channel, game, larpcity) = (
+                    self.paths.root.clone(),
+                    self.cfg.scan_updates,
+                    self.cfg.channel,
+                    self.paths.game_dir(),
+                    self.paths.title_data(),
+                );
+                self.job = Some(Job::spawn(&ctx, "LarpSandwich", move |say| {
+                    say("Finding the newest release with a LarpSandwich build…".into());
+                    let rel = update::latest_sandwich(channel)?;
+                    let done = update::install_sandwich(&root, &rel, scan, game.as_deref(), say)?;
+                    Ok(format!("{done} {}", sync_saves_into_sandwich(&root, &larpcity)))
                 }));
             }
-            ui.label(RichText::new("Downloads the fork's signed larp-more-better build and NVIDIA's DLSS and Streamline files it is made with (copied from this install where they match).").weak());
+            ui.label(RichText::new("Downloads the fork's signed LarpSandwich build and NVIDIA's DLSS and Streamline files it is made with (copied from this install where they match), and gives it the game folder this launcher found.").weak());
         } else {
             let running = self.mb_child.is_some() || self.child.is_some() || self.game_running;
-            let label = if running { "Game running" } else { "▶  Play" };
+            let label = if running { "Running" } else { "\u{25B6}  Play" };
             if ui
                 .add_enabled(!running, egui::Button::new(RichText::new(label).size(22.0)).min_size(egui::vec2(220.0, 48.0)))
                 .clicked()
             {
-                let synced = self.sync_saves(true);
-                if let Err(e) = play::prepare_more_better(dir, &self.cfg) {
-                    self.message = Some((false, format!("larp-more-better's options not written: {e}")));
-                    return;
-                }
-                match std::process::Command::new(dir.join("larp-launcher.exe")).arg("--play").current_dir(dir).spawn() {
+                let synced = sync_saves_into_sandwich(&self.paths.root, &self.paths.title_data());
+                match std::process::Command::new(dir.join(update::SANDWICH_EXE)).current_dir(dir).spawn() {
                     Ok(child) => {
                         self.mb_child = Some(child);
-                        self.message = Some((true, format!("{synced}larp-more-better started. Its first start compiles its shaders.")));
+                        self.message = Some((true, format!("{synced}LarpSandwich opened: check your settings there and press its Play. Its first start compiles its shaders.")));
                     }
-                    Err(e) => self.message = Some((false, format!("larp-more-better did not start: {e}"))),
+                    Err(e) => self.message = Some((false, format!("LarpSandwich did not open: {e}"))),
                 }
             }
-            if ui.add_enabled(!running, egui::Button::new("larp-more-better settings…")).clicked() {
-                let _ = std::process::Command::new(dir.join("larp-launcher.exe")).current_dir(dir).spawn();
-            }
-            ui.label(RichText::new("Graphics, upscaler and frame generation are set in larp-more-better's own launcher (the settings button); Play starts the game with them, and with the two options below.").weak());
-            ui.add_space(8.0);
-            self.more_better_options(ui);
+            ui.label(RichText::new("Graphics, upscaler, frame generation and controls are set in LarpSandwich's own launcher, which Play opens. Updates come from this launcher's Updates tab.").weak());
         }
         if let Some(job) = &self.job {
             for l in job.lines.lock().unwrap().iter() {
                 ui.label(l);
             }
-        }
-    }
-
-    /// larp-more-better's options LarpLauncher sets (written into its `env.ini` at Play,
-    /// [`play::prepare_more_better`]): ultrawide / any output size, and the render size as a
-    /// percentage.
-    fn more_better_options(&mut self, ui: &mut egui::Ui) {
-        let before = (self.cfg.mb_ultrawide, self.cfg.mb_ultrawide_size, self.cfg.mb_upscale);
-        ui.group(|ui| {
-            ui.checkbox(&mut self.cfg.mb_ultrawide, RichText::new("Ultrawide / any resolution (DSR and DLDSR too)").strong())
-                .on_hover_text("VI-Ultrawide by outcome, built into larp-more-better: the game outputs at the size below (21:9, 32:9, 16:10…, or a DSR / DLDSR size larger than your monitor) with the HUD, menus, map and loading art laid out for it. Sets larp-more-better's own Resolution to default, which it needs. Options (FOV, HUD size) are in LarpMoreBetter\\ultrawide\\uw-options.ini.");
-            if self.cfg.mb_ultrawide {
-                let desk = self.hw.display;
-                // DLDSR's two factors are 1.78x and 2.25x the pixels: 4/3 and 3/2 a side.
-                let scaled = |num: u32, den: u32| ((desk.0 * num / den) & !1, (desk.1 * num / den) & !1);
-                let (dl178, dl225) = (scaled(4, 3), scaled(3, 2));
-                let label = |s: Option<(u32, u32)>| match s {
-                    None => format!("Desktop size {}x{}", desk.0, desk.1),
-                    Some(v) if v == dl178 => format!("{}x{} (DLDSR 1.78x)", v.0, v.1),
-                    Some(v) if v == dl225 => format!("{}x{} (DLDSR 2.25x)", v.0, v.1),
-                    Some((w, h)) => format!("{w}x{h}"),
-                };
-                ui.horizontal(|ui| {
-                    ui.label("Output:");
-                    egui::ComboBox::from_id_salt("mb-uw-size").selected_text(label(self.cfg.mb_ultrawide_size)).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.cfg.mb_ultrawide_size, None, label(None));
-                        ui.selectable_value(&mut self.cfg.mb_ultrawide_size, Some(dl178), label(Some(dl178)));
-                        ui.selectable_value(&mut self.cfg.mb_ultrawide_size, Some(dl225), label(Some(dl225)));
-                        let custom = self.cfg.mb_ultrawide_size.filter(|s| *s != dl178 && *s != dl225);
-                        if ui.selectable_label(custom.is_some(), "Custom size").clicked() && custom.is_none() {
-                            self.cfg.mb_ultrawide_size = Some(desk);
-                        }
-                    });
-                });
-                if let Some((mut w, mut h)) = self.cfg.mb_ultrawide_size.filter(|s| *s != dl178 && *s != dl225) {
-                    ui.horizontal(|ui| {
-                        ui.label("Custom:");
-                        ui.add(egui::DragValue::new(&mut w).range(1280..=7680).speed(8));
-                        ui.label("x");
-                        ui.add(egui::DragValue::new(&mut h).range(720..=4320).speed(8));
-                    });
-                    self.cfg.mb_ultrawide_size = Some((w & !1, h & !1));
-                }
-                ui.label(RichText::new("A size larger than your monitor (DSR / DLDSR) is drawn at that size and shown scaled to the screen: sharper, and more GPU work.").weak());
-            }
-        });
-        ui.group(|ui| {
-            let mut own = self.cfg.mb_upscale.is_none();
-            ui.checkbox(&mut own, "Upscaling: larp-more-better's own mode (Quality, Balanced…)");
-            if own {
-                self.cfg.mb_upscale = None;
-            } else {
-                let mut pct = self.cfg.mb_upscale.unwrap_or(67);
-                ui.horizontal(|ui| {
-                    ui.label("Render size:");
-                    ui.add(egui::Slider::new(&mut pct, 33..=100).suffix("%"));
-                });
-                self.cfg.mb_upscale = Some(pct);
-                ui.label(RichText::new("Each side of the picture the game renders, as a percentage of the output, before DLSS, FSR or XeSS upscales it: 67% is Quality, 58% Balanced, 50% Performance, 100% native (DLAA).").weak());
-            }
-        });
-        if before != (self.cfg.mb_ultrawide, self.cfg.mb_ultrawide_size, self.cfg.mb_upscale) {
-            self.cfg.save(&self.paths.config_file());
         }
     }
 
@@ -2068,21 +1997,21 @@ impl App {
                     } else if update::newer(&rel.tag, &have) {
                         ui.label(RichText::new(format!("{} is available", rel.tag)).strong());
                     }
-                    // The release's larp-more-better build, offered first, while the one installed
+                    // The release's LarpSandwich build, offered first, while the one installed
                     // beside this folder (if any) is not this release's.
-                    let mb_dir = update::more_better_dir(&self.paths.root);
-                    let mb_have = mb_dir.join("VERSION.txt").exists().then(|| update::installed(&mb_dir));
-                    if rel.more_better.is_some() && mb_have.as_deref().and_then(update::installed_tag).as_deref() != Some(rel.tag.as_str()) {
-                        ui.label(RichText::new(format!("larp-more-better {} (recommended)", rel.tag)).strong());
-                        ui.label(RichText::new(format!("A separate build of the layer with its own launcher, installed in {} with the same game folder and the NVIDIA files it is made with.", mb_dir.display())).weak());
-                        self.install_more_better_offer(ui, ctx, rel.clone());
+                    let sw_dir = update::sandwich_dir(&self.paths.root);
+                    let sw_have = sw_dir.join("VERSION.txt").exists().then(|| update::installed(&sw_dir));
+                    if rel.sandwich.is_some() && sw_have.as_deref().and_then(update::installed_tag).as_deref() != Some(rel.tag.as_str()) {
+                        ui.label(RichText::new(format!("LarpSandwich {}", rel.tag)).strong());
+                        ui.label(RichText::new(format!("The game build, installed in {} with the same game folder and the NVIDIA files it is made with. Your LarpSandwich settings and saves stay.", sw_dir.display())).weak());
+                        self.install_sandwich_offer(ui, ctx, rel.clone());
                         ui.add_space(6.0);
                     }
                     if back || update::newer(&rel.tag, &have) {
-                        ui.label(RichText::new("LarpCity").strong());
+                        ui.label(RichText::new("LarpLauncher").strong());
                         self.install_offer(ui, ctx, rel);
                     } else {
-                        ui.label(format!("LarpCity up to date ({}).", rel.tag));
+                        ui.label(format!("LarpLauncher up to date ({}).", rel.tag));
                     }
                 }
             }
@@ -2197,6 +2126,26 @@ impl eframe::App for App {
 
 /// With VI-Ultrawide on, the resolution is left to it (`default`): larp's own ultrawide output
 /// would take over otherwise.
+/// The saves of the LarpCity folder (`larpcity`, its title data) or of an older larp-more-better
+/// install, taken into LarpSandwich (beside `root`) when they were saved later
+/// ([`saves::sync_newer`]); the ones replaced are kept in LarpSandwich's `data\\save-backups`.
+/// Run after LarpSandwich is installed or updated and before it opens. What was done, as the
+/// start of a message (empty when nothing was).
+fn sync_saves_into_sandwich(root: &std::path::Path, larpcity: &std::path::Path) -> String {
+    let data = update::sandwich_dir(root).join("data");
+    let (own, backups) = (data.join(paths::TITLE), data.join("save-backups"));
+    let mb = update::more_better_dir(root).join("data").join(paths::TITLE);
+    let mut said = String::new();
+    for (other, name) in [(larpcity, "LarpCity"), (mb.as_path(), "larp-more-better")] {
+        match saves::sync_newer(&own, other, &backups, &util::stamp()) {
+            Ok(Some(done)) => said.push_str(&format!("Saves from {name} (saved later): {done} ")),
+            Ok(None) => {}
+            Err(e) => said.push_str(&format!("Saves from {name} not taken ({e}). ")),
+        }
+    }
+    said
+}
+
 fn plan_for(hw: &hw::Hardware, base: &tune::Baseline, cfg: &Config) -> tune::Plan {
     // The real output: VI-Ultrawide renders at the chosen size, the desktop's (a DSR / DLDSR one
     // included) unless another is picked; without it the game takes the standard size.
