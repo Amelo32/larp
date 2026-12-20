@@ -24,7 +24,11 @@ param(
     [Parameter(Mandatory)] [string]$Readme,
     [Parameter(Mandatory)] [string]$Tag,
     [Parameter(Mandatory)] [string]$Commit,
-    [string]$Out = 'dist-sandwich'
+    [string]$Out = 'dist-sandwich',
+    # Shader replacements our branch changed (hashes): their compiled .dxil, in both heap-size
+    # folders, come from -ShaderDir (the build's target\shader-replace); the rest stay upstream's.
+    [string]$ShaderDir,
+    [string[]]$Shaders = @()
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
@@ -36,6 +40,17 @@ $replaced = @{
     'LarpSandwich.exe'    = [IO.File]::ReadAllBytes((Resolve-Path $Launcher))
     'README.md'           = [IO.File]::ReadAllBytes((Resolve-Path $Readme))
 }
+$Shaders = @($Shaders | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })   # -File passes a list as one string
+if ($Shaders.Count -and -not $ShaderDir) { throw '-Shaders needs -ShaderDir' }
+foreach ($h in $Shaders) {
+    if ($h -notmatch '^[0-9a-f]{16}$') { throw "not a shader hash: $h" }
+    foreach ($sub in '', 'heap-2097152/') {
+        $file = Join-Path $ShaderDir ($sub + "$h.compute.dxil")
+        if (-not (Test-Path -LiteralPath $file)) { throw "no compiled shader: $file" }
+        $replaced["bin/shader-replace/$sub$h.compute.dxil"] = [IO.File]::ReadAllBytes((Resolve-Path $file))
+    }
+}
+$required = @($replaced.Keys | Where-Object { $_ -like 'bin/shader-replace/*' })
 $sha = [Security.Cryptography.SHA256]::Create()
 function Hex([byte[]]$b) { -join ($sha.ComputeHash($b) | ForEach-Object { $_.ToString('x2') }) }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
@@ -67,6 +82,8 @@ try {
         $s = $entry.Open(); try { $s.CopyTo($ms) } finally { $s.Dispose() }
         Put $rel $ms.ToArray()
     }
+    $unmatched = @($required | Where-Object { $replaced.ContainsKey($_) })
+    if ($unmatched) { throw "the original zip has no $($unmatched -join ', ') to replace" }
     foreach ($rel in @($replaced.Keys)) { Put $rel $replaced[$rel] }   # bin/larp-znver5.exe is new
     $build = @(
         "LarpSandwich for $Tag - Windows x64, NVIDIA"
