@@ -12,6 +12,28 @@
 
 **Saves:** after every LarpSandwich install or update, and before it opens, saves from the LarpCity folder or an older larp-more-better install are copied in when they were saved later than LarpSandwich's own. The ones they replace are kept in `LarpSandwich\data\save-backups`.
 
+## NVIDIA App: two settings to force (do this once)
+
+> [!IMPORTANT]
+> **Force these in the NVIDIA App on both of LarpSandwich's engines.** The launcher starts `larp-znver5.exe` on Zen 5 processors and `larp.exe` on every other one, so add both. NVIDIA App > **Graphics** > **Program settings** > **Add** > pick `LarpSandwich\bin\larp.exe` (then again for `LarpSandwich\bin\larp-znver5.exe`), and set for each:
+> 1. **DLSS Override - Model Presets** > **Custom** > **Frame Generation: Preset B** (leave Super Resolution and Ray Reconstruction on "Use 3D app setting"). The game cannot pick the frame generation preset itself; it has to be forced here.
+> 2. **Vertical Sync: On** (not Fast). Frame generation goes through **NVIDIA Streamline**, and without V-Sync its generated frames tear (lines across the picture that look out of sync).
+
+<p><img src="docs/screenshots/00-nvidia-app-larp-exe.webp" width="900" alt="NVIDIA App, Program settings for larp.exe: DLSS Override - Model Presets Custom with Frame Generation preset B, Vertical Sync On"></p>
+
+## DLDSR: a sharper picture
+
+1. NVIDIA App > Graphics > **Global Settings** > **DSR - Factors**: under **DL Scaling** tick **1.78** and **2.25** (on a 3440x1440 monitor: 4587x1920 and 5160x2160), leave every **Legacy Scaling** factor unticked, and set **DSR Smoothness 33**. These are the tested settings: play at 1.78x; 2.25x is there to try if your card has room.
+
+   ![NVIDIA App, Global Settings: DSR - Factors 1.78x and 2.25x, Smoothness 33%](https://raw.githubusercontent.com/Amelo32/larp/local-131/docs/images/dldsr-nvidia-app-global-settings.png)
+
+   ![DSR - Factors: DL Scaling 1.78 and 2.25 ticked, Legacy Scaling unticked, DSR Smoothness 33](https://raw.githubusercontent.com/Amelo32/larp/local-131/docs/images/dldsr-factors.png)
+
+2. Windows > Settings > Display > **Display resolution**: **set your desktop to the DLDSR resolution** (for example **4587x1920** on a 3440x1440 monitor, 3413x1920 on a 2560x1440 one). The game takes the desktop's size when it starts.
+3. LarpSandwich's launcher > **Resolution** > **desktop**: the game then outputs at your Windows resolution, the DLDSR one included (the size itself is listed there too). Keep Windows at that resolution whenever you press Play.
+
+**It is expensive**, but often the better picture: a **higher output resolution with a lower DLSS mode** (Balanced or Performance) usually looks sharper and steadier than the monitor's own size at Quality. It is **worth turning other settings down for it** (reflections, lighting, ray-traced shadows) if your card cannot hold your frame rate.
+
 ## What the fork adds to LarpSandwich
 
 - **Ray Reconstruction done properly:** light through volumetric fog no longer breaks into a grid in motion (the colour before and after the fog goes to RR separately), the surface guides come only from the pass that drew the frame, and car reflections keep a little of the game's own history so they are less noisy.
@@ -27,7 +49,7 @@ LarpSandwich's source with these changes is attached to each release (GPL-3.0-or
 
 ## Reference: LarpLauncher and the LarpCity build (until 1.6.6)
 
-The sections below describe LarpLauncher's other tabs and the LarpCity build this fork shipped until 1.6.6. They are kept for reference: the tuning, NVIDIA App and DLDSR notes apply to that build, not to LarpSandwich, whose own launcher sets those things.
+The sections below describe LarpLauncher's other tabs and the LarpCity build this fork shipped until 1.6.6. They are kept for reference: the tuning notes there apply to that build, not to LarpSandwich, whose own launcher sets those things. The NVIDIA App and DLDSR steps for LarpSandwich are above.
 
 ## LarpLauncher.exe
 
