@@ -29,7 +29,6 @@ use config::{Config, Console, Controls};
 enum Tab {
     Play,
     Setup,
-    Graphics,
     Performance,
     Updates,
 }
@@ -515,9 +514,6 @@ impl App {
                     });
                     self.settings_at = long_ago();
                 }
-                if ui.button("Review in Graphics").clicked() {
-                    self.tab = Tab::Graphics;
-                }
             });
             ui.label(
                 RichText::new(if self.game_running {
@@ -681,6 +677,62 @@ impl App {
                 }));
             }
         }
+    }
+
+    /// One button for the whole update: `rel`'s LarpSandwich build (where the one beside this folder
+    /// is not this release's) and, when `launcher`, LarpLauncher's own (the UPDATE zip), with every
+    /// check each gets alone: refused unsigned, held for the player's review where it changes the
+    /// updater's security code, verified and scanned. LarpSandwich goes first (and the saves after
+    /// it), then the launcher, which restarts.
+    fn update_all_offer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rel: update::Release, launcher: bool) {
+        let sw_dir = update::sandwich_dir(&self.paths.root);
+        let sw_have = sw_dir.join("VERSION.txt").exists().then(|| update::installed(&sw_dir));
+        let game = rel.sandwich.is_some() && sw_have.as_deref().and_then(update::installed_tag).as_deref() != Some(rel.tag.as_str());
+        if !game && !launcher {
+            ui.label(format!("Everything is up to date ({}).", rel.tag));
+            return;
+        }
+        let what = match (game, launcher) {
+            (true, true) => format!("LarpSandwich (the game, in {}) and LarpLauncher", sw_dir.display()),
+            (true, false) => format!("LarpSandwich (the game, in {})", sw_dir.display()),
+            _ => "LarpLauncher".to_owned(),
+        };
+        ui.label(RichText::new(format!("{} updates: {what}", rel.tag)).strong());
+        ui.label(RichText::new(&rel.notes).weak());
+        if rel.sig_url.is_none() {
+            ui.colored_label(RED, RichText::new("⚠ This release is not signed: automatic update refused.").strong());
+            return;
+        }
+        let flagged = launcher && rel.review.as_ref().is_none_or(update::Review::needs_review);
+        if flagged {
+            self.security_review_box(ui, rel.review.as_ref(), &rel.tag);
+        }
+        let checked = !flagged || self.reviewed.as_deref() == Some(rel.tag.as_str());
+        if ui
+            .add_enabled(
+                self.job.is_none() && !self.game_running && checked,
+                egui::Button::new(RichText::new("Update now (verified)").size(18.0)),
+            )
+            .clicked()
+        {
+            self.installing_flagged = flagged.then(|| rel.tag.clone());
+            let (root, scan, gamedir, larpcity) =
+                (self.paths.root.clone(), self.cfg.scan_updates, self.paths.game_dir(), self.paths.title_data());
+            // "Update" restarts the launcher once done; a game-only update does not.
+            let title = if launcher { "Update" } else { "LarpSandwich" };
+            self.job = Some(Job::spawn(ctx, title, move |say| {
+                let mut done = Vec::new();
+                if game {
+                    done.push(update::install_sandwich(&root, &rel, scan, gamedir.as_deref(), say)?);
+                    done.push(sync_saves_into_sandwich(&root, &larpcity));
+                }
+                if launcher {
+                    done.push(update::install(&root, &rel, scan, say)?);
+                }
+                Ok(done.join(" "))
+            }));
+        }
+        ui.label(RichText::new("Your LarpSandwich settings, saves and shader cache stay; the replaced files are kept in backups\\.").weak());
     }
 
     fn security_review_box(&mut self, ui: &mut egui::Ui, review: Option<&update::Review>, tag: &str) {
@@ -1601,6 +1653,9 @@ impl App {
         }
     }
 
+    /// The Graphics tab of the LarpCity build, from before LarpSandwich took its place: no longer
+    /// shown (LarpSandwich's own launcher sets the graphics since 1.6.8).
+    #[allow(dead_code)]
     fn tab_graphics(&mut self, ui: &mut egui::Ui) {
         ui.heading("Graphics: tuned to this PC");
         ui.label(RichText::new(self.hw.summary()).weak());
@@ -1998,22 +2053,8 @@ impl App {
                     } else if update::newer(&rel.tag, &have) {
                         ui.label(RichText::new(format!("{} is available", rel.tag)).strong());
                     }
-                    // The release's LarpSandwich build, offered first, while the one installed
-                    // beside this folder (if any) is not this release's.
-                    let sw_dir = update::sandwich_dir(&self.paths.root);
-                    let sw_have = sw_dir.join("VERSION.txt").exists().then(|| update::installed(&sw_dir));
-                    if rel.sandwich.is_some() && sw_have.as_deref().and_then(update::installed_tag).as_deref() != Some(rel.tag.as_str()) {
-                        ui.label(RichText::new(format!("LarpSandwich {}", rel.tag)).strong());
-                        ui.label(RichText::new(format!("The game build, installed in {} with the same game folder and the NVIDIA files it is made with. Your LarpSandwich settings and saves stay.", sw_dir.display())).weak());
-                        self.install_sandwich_offer(ui, ctx, rel.clone());
-                        ui.add_space(6.0);
-                    }
-                    if back || update::newer(&rel.tag, &have) {
-                        ui.label(RichText::new("LarpLauncher").strong());
-                        self.install_offer(ui, ctx, rel);
-                    } else {
-                        ui.label(format!("LarpLauncher up to date ({}).", rel.tag));
-                    }
+                    let launcher = back || update::newer(&rel.tag, &have);
+                    self.update_all_offer(ui, ctx, rel, launcher);
                 }
             }
             ui.add_space(8.0);
@@ -2076,7 +2117,6 @@ impl eframe::App for App {
                 for (tab, name) in [
                     (Tab::Play, "Play"),
                     (Tab::Setup, "Setup"),
-                    (Tab::Graphics, "Graphics"),
                     (Tab::Performance, "Performance"),
                     (Tab::Updates, "Updates"),
                 ] {
@@ -2107,7 +2147,6 @@ impl eframe::App for App {
                     .show(ui, |ui| self.tab_play(ui));
             }
             Tab::Setup => self.tab_setup(ui, &ctx),
-            Tab::Graphics => self.tab_graphics(ui),
             Tab::Performance => {
                 ui.heading("Performance advisor");
                 self.reports_section(ui, &ctx);
