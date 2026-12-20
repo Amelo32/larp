@@ -1,37 +1,33 @@
-# LarpCity fork: tuned for high-end PCs
+# LarpSandwich, installed and updated by LarpLauncher
 
-**LarpCity (latest `main`, past v1.3.1) with the rickster fork's DLSS Ray Reconstruction and zeldapkmn's ray-traced sun shadow fixes.** Settings optimized for **NVIDIA RTX 40 / 50 series or higher with at least 12 GB of VRAM**, focused on image clarity for a cleaner DLSS experience.
+**From 1.6.7 the fork's game build is [LarpSandwich](https://github.com/MishuMocha/LarpSandwich)** (MishuMocha's build of larp-more-better) **with the fork's fixes on top.** `LarpLauncher.exe` installs it, keeps it up to date from this repository's signed releases, and moves your saves into it. It no longer offers the LarpCity or larp-more-better builds; existing folders of those are left alone. Made for **NVIDIA RTX PCs**. No game files are included.
 
-> [!IMPORTANT]
-> **Two settings must be forced in the NVIDIA App, on `larp.exe`.** Open the NVIDIA App > **Graphics** > **Program settings** > **Add** > pick `Larp\bin\larp.exe`, then set:
-> 1. **DLSS Override - Model Presets** > **Custom** > **Frame Generation: Preset B** (leave Super Resolution and Ray Reconstruction on "Use 3D app setting"). larp cannot pick the frame generation preset itself; it has to be forced here.
-> 2. **Vertical Sync: On** (not Fast). Frame generation goes through **NVIDIA Streamline**, and without V-Sync its generated frames tear (lines across the picture that look out of sync).
->
-> **NVIDIA's files are not included and must be downloaded.** The easy way: **LarpLauncher.exe > Setup > Download** (or `scripts\0-Setup-Required-Files.bat`) once. It downloads them from NVIDIA's official GitHub, checks their signatures and puts each file in the right folder. Without them there is no DLSS, no Ray Reconstruction and no frame generation. To place them by hand, put them here, inside the `Larp` folder:
->
-> | Folder | Files | From |
-> |---|---|---|
-> | `Larp\bin\dlss\` | `nvngx_dlss.dll` (DLSS), `nvngx_dlssd.dll` (Ray Reconstruction), `nvngx_dlssg.dll` (Frame Generation) | [NVIDIA DLSS](https://github.com/NVIDIA/DLSS/releases), folder `lib\Windows_x86_64\rel\` |
-> | `Larp\bin\streamline\` | `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` | [NVIDIA Streamline](https://github.com/NVIDIA-RTX/Streamline/releases) zip, folder `bin\x64\` |
-> | `Larp\bin\D3D12\` | `D3D12Core.dll`, `d3d12SDKLayers.dll` | [DirectX 12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12) package, folder `build\native\bin\x64\` |
->
-> The rest of the NVIDIA settings are in [the setup below](#this-fork-tuned-for-high-end-pcs-branch-local-131).
+## Setup in three steps
 
-<p><img src="docs/screenshots/00-nvidia-app-larp-exe.webp" width="900" alt="NVIDIA App, Program settings for larp.exe: DLSS Override - Model Presets Custom with Frame Generation preset B, Vertical Sync On"></p>
+1. **Download** the [latest release](https://github.com/Amelo32/larp/releases) (1.6.7 is a pre-release: turn on the Pre-release channel in the launcher's Updates tab, or pick it on the releases page). Extract the **FULL** zip and start **`LarpLauncher.exe`**.
+2. **Play tab > Install LarpSandwich.** It downloads the signed LarpSandwich build into a `LarpSandwich` folder beside `Larp`, adds NVIDIA DLSS 310.9.16 and Streamline 2.14.16 from NVIDIA's own downloads (or copies them from your install where they match), gives it the game folder the launcher found, and copies in your saves from LarpCity or larp-more-better.
+3. **Play** opens LarpSandwich's own launcher: graphics, upscaler, frame generation and controls are set there, and its Play starts the game. The first start compiles the shaders and takes a while.
 
-**Download:** [latest release](https://github.com/Amelo32/larp/releases/latest). Extract the FULL zip and start **`LarpLauncher.exe`**: it is the only thing to launch.
+**Updates:** the Updates tab offers each new LarpSandwich build first, then LarpLauncher's own update. Your LarpSandwich settings, saves and shader cache stay. Every update is checked against the release's signed checksums before anything is written.
 
-### DLDSR: a sharper picture
-- **What DLDSR is and how to set it up** (full guide in the README):
-  1. NVIDIA App › Graphics › **Global Settings** › **DSR - Factors**: under **DL Scaling** tick **1.78** and **2.25** (on a 3440x1440 monitor: 4587x1920 and 5160x2160), leave every **Legacy Scaling** factor unticked, and set **DSR Smoothness 33**. These are the tested settings: play at 1.78x; 2.25x is there to try if your card has room.
+**Saves:** after every LarpSandwich install or update, and before it opens, saves from the LarpCity folder or an older larp-more-better install are copied in when they were saved later than LarpSandwich's own. The ones they replace are kept in `LarpSandwich\data\save-backups`.
 
-     ![NVIDIA App, Global Settings: DSR - Factors 1.78x and 2.25x, Smoothness 33%](https://raw.githubusercontent.com/Amelo32/larp/local-131/docs/images/dldsr-nvidia-app-global-settings.png)
+## What the fork adds to LarpSandwich
 
-     ![DSR - Factors: DL Scaling 1.78 and 2.25 ticked, Legacy Scaling unticked, DSR Smoothness 33](https://raw.githubusercontent.com/Amelo32/larp/local-131/docs/images/dldsr-factors.png)
+- **Ray Reconstruction done properly:** light through volumetric fog no longer breaks into a grid in motion (the colour before and after the fog goes to RR separately), the surface guides come only from the pass that drew the frame, and car reflections keep a little of the game's own history so they are less noisy.
+- **Full-resolution reflections at GI High**, not only at GI Ultra.
+- **Frame pacing** from LarpCity for capped frame rates, and Streamline frame generation on its own present queue.
+- **A Zen 5 build** (`larp-znver5.exe`), picked automatically on Zen 5 CPUs.
+- **Settings that stay:** LarpSandwich's launcher keeps your settings between starts, settings shown as "(clamped)" in F10 have switches, texture streaming Ultra is kept, and DSR / DLDSR output at your desktop size works.
+- **Defaults as larp-more-better had them:** the game's own Series X quality levels, DLSS Super Resolution Quality (model K), 2x DLSS frame generation, Reflex Boost, 16x anisotropic filtering and the weather fix. Cards with 8 GB or less start on LarpSandwich's 6 GB / 8 GB presets.
 
-  2. Windows › Settings › Display › **Display resolution**: **set your desktop to the DLDSR resolution** (e.g. **4587x1920** on a 3440x1440 monitor, 3413x1920 on a 2560x1440 one). Required: the game takes the desktop's size when it starts.
-  3. LarpLauncher › Play › **Ultrawide on**(Always keep on with DSR even if 16:9), Output: **Desktop size**. Ultrawide is what outputs a DLDSR size, on any screen (16:9 too): the game alone only outputs a few fixed sizes. (From the next update the launcher turns it on by itself for a DLDSR desktop.)
-- **It is expensive**, but often the better picture: a **higher output resolution with a lower render percentage** usually looks sharper and steadier than the monitor's own size at a higher percentage. It is **worth turning other settings down for it** (reflections, lighting, ray-traced shadows) if your card cannot hold 30 fps.
+LarpSandwich's source with these changes is attached to each release (GPL-3.0-or-later). Release notes: [`tools/release-notes`](tools/release-notes) and the [releases page](https://github.com/Amelo32/larp/releases).
+
+---
+
+## Reference: LarpLauncher and the LarpCity build (until 1.6.6)
+
+The sections below describe LarpLauncher's other tabs and the LarpCity build this fork shipped until 1.6.6. They are kept for reference: the tuning, NVIDIA App and DLDSR notes apply to that build, not to LarpSandwich, whose own launcher sets those things.
 
 ## LarpLauncher.exe
 
