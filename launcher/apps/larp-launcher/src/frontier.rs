@@ -1,18 +1,45 @@
-//! Pure Frontier run-v1 environment projection. Never modifies the owner's files.
+//! Pure Frontier & v0.7.0 `lmb.toml` environment projection, smart guardrails,
+//! resolution clamping, and dynamic cache path management. Never mutates owner files.
+mod pipeline;
 mod v06;
 use super::*;
 use larp_settings::{
     Value,
     conflicts::solve_mode,
     legacy::{self, Legacy},
+    lmb_config::LmbConfig,
     resolve::{Layers, resolve},
     store::Ini,
 };
+pub use pipeline::{
+    effective_pipeline, override_for, pipeline_features, pipeline_intent, system_caps,
+};
+
+pub const RESOLUTION_WHITELIST: &[&str] = &[
+    "1280x720",
+    "1664x936",
+    "1920x1080",
+    "1920x1200",
+    "2560x1080",
+    "2560x1440",
+    "2560x1600",
+    "3440x1440",
+    "3840x1600",
+    "3840x2160",
+    "5120x1440",
+    "5120x2160",
+];
+
+pub const HEATWAVE_PIPELINES: [&str; 3] =
+    ["0ae87df57872cddb", "a9f81cb27f8acf70", "731a39171b568298"];
 
 #[derive(Default)]
 pub struct Host {
     pub logical: usize,
     pub intel_hybrid: bool,
+    pub p_cores: usize,
+    pub p_lps: usize,
+    pub lpe_cores: usize,
     pub ram: u64,
     pub free: Option<u64>,
     pub gpu: discover::Hardware,
@@ -28,7 +55,10 @@ impl Host {
             inherited: std::env::vars_os()
                 .filter_map(|(k, v)| {
                     let k = k.to_str()?.to_ascii_uppercase();
-                    if !k.starts_with("LARP_") && k != "MIMALLOC_PURGE_DELAY" {
+                    if !k.starts_with("LARP_")
+                        && k != "MIMALLOC_PURGE_DELAY"
+                        && k != crate::large_pages::ENV_MIMALLOC_LARGE_PAGES
+                    {
                         return None;
                     }
                     Some((k, v.into_string().ok()?))
@@ -38,11 +68,15 @@ impl Host {
         }
     }
     pub fn probe(root: &Path, series_s: bool, gpu: discover::Hardware) -> Self {
+        let topo = hybrid_topology_probe();
         Self {
             logical: std::thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(0),
-            intel_hybrid: intel_hybrid(),
+            intel_hybrid: topo.intel_hybrid,
+            p_cores: topo.p_cores,
+            p_lps: topo.p_lps,
+            lpe_cores: topo.lpe_cores,
             ram: gpu.ram_mib,
             free: fs2::available_space(root).ok().map(|b| b >> 30),
             gpu,
@@ -116,6 +150,132 @@ fn efficiency_classes() -> Vec<u8> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HybridProbe {
+    pub intel_hybrid: bool,
+    pub p_cores: usize,
+    pub p_lps: usize,
+    pub lpe_cores: usize,
+}
+
+#[cfg(any(windows, test))]
+fn classify_hybrid_cores(cores: &[(u8, u64)], l3_masks: &[u64]) -> HybridProbe {
+    let classes: Vec<u8> = cores.iter().map(|&(c, _)| c).collect();
+    if !mixed_classes(&classes) {
+        return HybridProbe::default();
+    }
+    let max_class = classes.into_iter().max().unwrap_or(0);
+    let mut p_cores = 0usize;
+    let mut p_lps = 0usize;
+    let mut p_mask = 0u64;
+    for &(class, mask) in cores {
+        if class == max_class {
+            p_cores += 1;
+            p_lps += mask.count_ones() as usize;
+            p_mask |= mask;
+        }
+    }
+    let p_l3_mask = l3_masks
+        .iter()
+        .copied()
+        .filter(|&m| (m & p_mask) != 0)
+        .fold(0u64, |acc, m| acc | m);
+    let lpe_cores = if p_l3_mask == 0 {
+        0
+    } else {
+        cores
+            .iter()
+            .filter(|&&(class, mask)| class < max_class && mask != 0 && (mask & p_l3_mask) == 0)
+            .count()
+    };
+    HybridProbe {
+        intel_hybrid: true,
+        p_cores,
+        p_lps,
+        lpe_cores,
+    }
+}
+
+#[cfg(not(windows))]
+fn hybrid_topology_probe() -> HybridProbe {
+    HybridProbe::default()
+}
+
+#[cfg(windows)]
+fn hybrid_topology_probe() -> HybridProbe {
+    use windows::Win32::System::SystemInformation::*;
+    if !std::env::var("PROCESSOR_IDENTIFIER").is_ok_and(|id| intel_identifier(&id)) {
+        return HybridProbe::default();
+    }
+    let query = |rel: LOGICAL_PROCESSOR_RELATIONSHIP| -> Vec<u8> {
+        unsafe {
+            let mut n = 0;
+            let _ = GetLogicalProcessorInformationEx(rel, None, &mut n);
+            if n == 0 || n > 1 << 20 {
+                return Vec::new();
+            }
+            let mut data = vec![0u64; (n as usize).div_ceil(8)];
+            if GetLogicalProcessorInformationEx(rel, Some(data.as_mut_ptr().cast()), &mut n)
+                .is_err()
+            {
+                return Vec::new();
+            }
+            std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), n as usize).to_vec()
+        }
+    };
+    let core_bytes = query(RelationProcessorCore);
+    let mut cores = Vec::new();
+    let mut b = core_bytes.as_slice();
+    while b.len() >= 48 {
+        let rel = u32::from_le_bytes(b[0..4].try_into().unwrap());
+        let size = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+        if rel != 0 || size < 48 || size > b.len() {
+            break;
+        }
+        let eff_class = b[9];
+        let group_count = u16::from_le_bytes(b[30..32].try_into().unwrap()) as usize;
+        let mut mask = 0u64;
+        if group_count >= 1 && size >= 48 {
+            let group = u16::from_le_bytes(b[40..42].try_into().unwrap());
+            if group == 0 {
+                mask = u64::from_le_bytes(b[32..40].try_into().unwrap());
+            }
+        }
+        cores.push((eff_class, mask));
+        b = &b[size..];
+    }
+    let cache_bytes = query(RelationCache);
+    let mut l3_masks = Vec::new();
+    let mut cb = cache_bytes.as_slice();
+    while cb.len() >= 56 {
+        let rel = u32::from_le_bytes(cb[0..4].try_into().unwrap());
+        let size = u32::from_le_bytes(cb[4..8].try_into().unwrap()) as usize;
+        if rel != 2 || size < 56 || size > cb.len() {
+            break;
+        }
+        let level = cb[8];
+        if level == 3 {
+            let group = u16::from_le_bytes(cb[48..50].try_into().unwrap());
+            if group == 0 {
+                let mask = u64::from_le_bytes(cb[40..48].try_into().unwrap());
+                if mask != 0 {
+                    l3_masks.push(mask);
+                }
+            }
+        }
+        cb = &cb[size..];
+    }
+    let probe = classify_hybrid_cores(&cores, &l3_masks);
+    if probe.intel_hybrid {
+        probe
+    } else {
+        HybridProbe {
+            intel_hybrid: intel_hybrid(),
+            ..Default::default()
+        }
+    }
+}
+
 pub(crate) fn launch_options(ini: &Ini) -> Map<String> {
     let mut options = ini.values("");
     let mut effective = "fast";
@@ -125,7 +285,7 @@ pub(crate) fn launch_options(ini: &Ini) -> Map<String> {
             && key.trim().eq_ignore_ascii_case("cpu_cores")
         {
             declared = value.trim();
-            if ["title", "free", "fast"]
+            if ["title", "free", "no-lpe", "fast"]
                 .iter()
                 .any(|v| declared.eq_ignore_ascii_case(v))
             {
@@ -150,16 +310,26 @@ pub(crate) fn core_placement(
     out: &mut Map<String>,
     hybrid: bool,
 ) {
+    core_placement_with_lpe(opt, env, out, hybrid, 0);
+}
+
+pub(crate) fn core_placement_with_lpe(
+    opt: &Map<String>,
+    env: &Map<String>,
+    out: &mut Map<String>,
+    hybrid: bool,
+    lpe_cores: usize,
+) {
     const KEY: &str = "LARP_CORES";
     if env.contains_key(KEY) {
         return;
     }
     let raw = opt.get("cpu_cores").map_or("", |v| v.trim());
     match raw.to_ascii_lowercase().as_str() {
-        value @ ("title" | "free") => {
+        value @ ("title" | "free" | "no-lpe") => {
             out.insert(KEY.into(), value.into());
         }
-        "" | "default" | "fast" if hybrid => {
+        "" | "default" | "fast" if hybrid && lpe_cores == 0 => {
             out.entry(KEY.into()).or_insert_with(|| "free".into());
         }
         _ => {}
@@ -204,23 +374,12 @@ pub fn memory_summary(low_ram: bool, vars: &Map<String>) -> String {
         if low_ram { "Low RAM" } else { "Auto" }
     )
 }
+
+/// Parse legacy `env.ini` stripping `#` and `;` comments outside quotes and outer quotes.
 pub fn overrides(ini: &Ini) -> Map<String> {
-    ini.text()
-        .split(['\r', '\n'])
-        .filter_map(|line| {
-            let (k, v) = line.split('#').next()?.split_once('=')?;
-            let k = k.trim();
-            if k.is_empty()
-                || !k.bytes().enumerate().all(|(i, b)| {
-                    b == b'_' || b.is_ascii_alphabetic() || i > 0 && b.is_ascii_digit()
-                })
-            {
-                return None;
-            }
-            Some((k.to_ascii_uppercase(), v.trim().into()))
-        })
-        .collect()
+    crate::migrate::parse_legacy_env_ini(ini.text())
 }
+
 pub fn env_file(root: &Path) -> Result<Map<String>> {
     let p = root.join("env.ini");
     clean(&p)?;
@@ -229,9 +388,20 @@ pub fn env_file(root: &Path) -> Result<Map<String>> {
     }
     Ok(overrides(&Ini::decode(&read(&p, 4 << 20)?)?))
 }
+
 fn workers(h: &Host, auto: &str) -> usize {
     if auto == "off" {
         8
+    } else if h.intel_hybrid && h.p_cores > 0 {
+        // Size from P-cores / P-LPs so 6P hybrids (12600K/13600K/14600KF/185H/285H)
+        // and 8P no-HT Arrow Lake (265K/275HX/285K) avoid E-core / LP-E barrier stragglers.
+        if h.p_cores <= 6 {
+            5
+        } else if h.p_cores >= 10 || (h.p_cores >= 8 && h.p_lps >= 16) {
+            8
+        } else {
+            6
+        }
     } else {
         match h.logical {
             0..=12 => 5,
@@ -240,32 +410,102 @@ fn workers(h: &Host, auto: &str) -> usize {
         }
     }
 }
-pub fn needs_rr_default(upscaler: &str, game: &Map<String>) -> bool {
-    upscaler.trim().eq_ignore_ascii_case("dlss-rr")
-        && game
-            .get("rr_mode")
-            .is_none_or(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("default"))
+
+/// `rr_mode = default` follows `upscaler_mode` in the engine; never force `balanced` (#147).
+pub fn needs_rr_default(_upscaler: &str, _game: &Map<String>) -> bool {
+    false
 }
-fn resolution<'a>(
-    choice: &'a str,
-    screen: Option<&'a str>,
-    series_s: bool,
-) -> (Option<&'a str>, Option<&'a str>) {
-    let size = match choice {
-        "monitor" => screen,
-        "default" | "" => None,
-        other => Some(other),
+
+pub fn parse_resolution(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.trim().split_once(['x', 'X'])?;
+    let w = w.parse::<u32>().ok()?;
+    let h = h.parse::<u32>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+pub fn is_ultrawide(res: &str) -> bool {
+    parse_resolution(res).is_some_and(|(w, h)| w * 9 > h * 16)
+}
+
+pub fn is_16_10(res: &str) -> bool {
+    parse_resolution(res).is_some_and(|(w, h)| w * 10 == h * 16)
+}
+
+/// Clamp `match_monitor` (or explicit resolution on Series S) to a supported mode
+/// matching engine `crates/larp-gpu/src/monitor.rs` (commit `81990ae`):
+/// - On Series X (`!series_s`), native 16:10 outputs `1920x1200` and `2560x1600` pass through
+///   unchanged; unsupported 16:10 sizes (`2880x1800 -> 2560x1440`, `3840x2400 -> 3840x2160`)
+///   clamp to the largest inscribed 16:9 standard mode.
+/// - On `series_s`, 16:10 and ultrawide (`w * 9 > h * 16`) clamp to the largest inscribed 16:9
+///   standard mode at or below `2560x1440`.
+pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
+    let Some((w, h)) = parse_resolution(screen) else {
+        return screen.trim().to_string();
     };
+    const STANDARD_16_9: [(u32, u32, &str); 5] = [
+        (3840, 2160, "3840x2160"),
+        (2560, 1440, "2560x1440"),
+        (1920, 1080, "1920x1080"),
+        (1664, 936, "1664x936"),
+        (1280, 720, "1280x720"),
+    ];
+    let is_16_10_mode = w * 10 == h * 16;
+    let is_native_16_10 = matches!((w, h), (1920, 1200) | (2560, 1600));
+    if !series_s && is_native_16_10 {
+        return format!("{w}x{h}");
+    }
+    let is_uw = w * 9 > h * 16;
+    if is_16_10_mode || (series_s && is_uw) {
+        let cap_w = if series_s && is_uw { w.min(2560) } else { w };
+        let cap_h = if series_s && is_uw { h.min(1440) } else { h };
+        if let Some(&(_, _, mode)) = STANDARD_16_9
+            .iter()
+            .find(|&&(mw, mh, _)| mw <= cap_w && mh <= cap_h)
+        {
+            return mode.to_string();
+        }
+        return "1280x720".to_string();
+    }
+    format!("{w}x{h}")
+}
+
+/// The configured resolution after applying the monitor and console constraints.
+pub fn effective_resolution(cfg: &LmbConfig, hw: &discover::Hardware) -> Option<String> {
+    let screen = hw.selected_resolution(&cfg.display.monitor);
+    display_resolution(
+        &cfg.display.resolution,
+        screen.as_deref(),
+        cfg.effective_console() == "series-s",
+    )
+}
+
+fn display_resolution(choice: &str, screen: Option<&str>, series_s: bool) -> Option<String> {
+    match choice {
+        "monitor" | "match_monitor" => screen.map(|s| clamp_match_monitor(s, series_s)),
+        "default" | "" => None,
+        res if series_s && (is_ultrawide(res) || is_16_10(res)) => {
+            Some(clamp_match_monitor(res, true))
+        }
+        res => Some(res.into()),
+    }
+}
+
+fn resolution(
+    choice: &str,
+    screen: Option<&str>,
+    series_s: bool,
+) -> (Option<String>, Option<String>) {
+    let clamped = display_resolution(choice, screen, series_s);
     let listed = matches!(
-        size,
+        clamped.as_deref(),
         Some("3840x2160" | "2560x1440" | "1920x1080" | "1664x936" | "1280x720")
     );
     if listed {
-        (None, size)
+        (None, clamped)
     } else if series_s {
         (None, None)
     } else {
-        (size, None)
+        (clamped, None)
     }
 }
 
@@ -281,7 +521,7 @@ pub(crate) fn game_seeds(
             .get("resolution")
             .is_none_or(|v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("default"))
     {
-        seeds.insert("resolution".into(), size.into());
+        seeds.insert("resolution".into(), size);
     }
     let upscaler = vars
         .get("LARP_UPSCALER")
@@ -298,15 +538,45 @@ pub fn xess_ready(root: &Path) -> bool {
         .iter()
         .all(|name| root.join("bin/xess").join(name).is_file())
 }
+
+pub fn streamline_ready(root: &Path) -> bool {
+    v06::streamline(root, &Map::new())
+}
+
+pub fn dlss_nr_ready(root: &Path, build: &str, hw: &discover::Hardware) -> bool {
+    v06::find_dlss_nr_dir(root, build, hw).is_some()
+}
+
 pub fn custom_rate(v: &str) -> bool {
     v.bytes().all(|b| b.is_ascii_digit()) && v.parse::<u16>().is_ok_and(|n| (1..=1000).contains(&n))
 }
+
+pub(crate) fn legacy_nr_fraction(raw: &str) -> Option<f32> {
+    let raw = raw.trim();
+    let value: f32 = raw.trim_end_matches('%').parse().ok()?;
+    if !(0.0..=100.0).contains(&value) {
+        return None;
+    }
+    Some(if value > 1.0 || raw.ends_with('%') {
+        value / 100.0
+    } else {
+        value
+    })
+}
+
 pub fn validated(l: &Legacy, opt: &Map<String>) -> Result<Map<String>> {
     let mut o = Map::new();
     for (k, [default, pattern]) in &l.plan.options {
         let mut v = default.clone();
         if let Some(raw) = opt.get(k) {
-            let raw = raw.to_ascii_lowercase();
+            let mut raw = raw.to_ascii_lowercase();
+            if matches!(
+                k.as_str(),
+                "dlss_nr_intensity" | "dlss_nr_structure" | "dlss_nr_tone" | "dlss_nr_skin"
+            ) && let Some(fraction) = legacy_nr_fraction(&raw)
+            {
+                raw = fraction.to_string();
+            }
             if regex::Regex::new(pattern)
                 .with_context(|| format!("option {k}"))?
                 .is_match(&raw)
@@ -330,6 +600,7 @@ fn warp_backend<'a>(o: &'a Map<String>, opt: &Map<String>) -> &'a str {
         &o["reflex2"]
     }
 }
+
 fn live_xess(xess: bool, warp: &str, env: &Map<String>) -> bool {
     xess && env.get("LARP_XESS_FG").map_or_else(
         || {
@@ -339,16 +610,74 @@ fn live_xess(xess: bool, warp: &str, env: &Map<String>) -> bool {
         |v| matches!(v.trim(), "2" | "3" | "4"),
     )
 }
-fn facts(gpu: &discover::Hardware, xefg: bool, mfg: &v06::Mfg) -> Map<Value> {
+
+/// Populate all hardware, install, display, and runtime facts for conflict solving & UI inspection.
+pub fn build_facts(
+    root: &Path,
+    gpu: &discover::Hardware,
+    monitor_sel: &str,
+    xefg: bool,
+    mfg_verified: bool,
+    mfg_installed: bool,
+) -> Map<Value> {
     let mut facts = Map::new();
-    facts.insert("rtx50".into(), v06::rtx50(gpu).into());
-    facts.insert("unlock_verified".into(), mfg.verified.into());
+    let is_rtx50 = v06::rtx50(gpu);
+    let vendor = gpu.vendor_name();
+    let arch = gpu.arch_name();
+    let vram = gpu.dedicated_mib.unwrap_or(0) as u64;
+    let sr_dir = root.join("bin/shader-replace");
+    let sr_installed = holds_dxil(&sr_dir);
+    let sl_installed = streamline_ready(root);
+    let xess_installed = xess_ready(root);
+    let dlss_nr_installed = dlss_nr_ready(root, "auto", gpu);
+    let hdr_capable = gpu.selected_hdr_capable(monitor_sel).unwrap_or(false);
+
+    facts.insert("rtx50".into(), is_rtx50.into());
+    facts.insert("unlock_verified".into(), mfg_verified.into());
     facts.insert("xefg".into(), xefg.into());
-    if let Some(hz) = gpu.refresh {
+    if let Some(hz) = gpu.selected_refresh(monitor_sel) {
         facts.insert("hz".into(), hz.into());
+    }
+    facts.insert("vram_mib".into(), vram.into());
+    facts.insert("gpu_vendor".into(), vendor.into());
+    facts.insert("gpu_arch".into(), arch.into());
+    if let Some(drv) = &gpu.driver_version {
+        facts.insert("driver_version".into(), drv.clone().into());
+    }
+    facts.insert("streamline_installed".into(), sl_installed.into());
+    facts.insert("xess_installed".into(), xess_installed.into());
+    facts.insert("dlss_nr_installed".into(), dlss_nr_installed.into());
+    facts.insert("mfg_unlocker_installed".into(), mfg_installed.into());
+    facts.insert("shader_replace_installed".into(), sr_installed.into());
+    facts.insert("hdr_capable".into(), hdr_capable.into());
+    facts.insert("ram_mib".into(), gpu.ram_mib.into());
+    if let Some(pf) = gpu.pagefile_mib {
+        facts.insert("pagefile_mib".into(), pf.into());
+    }
+    if let Some(hags) = gpu.hags_enabled {
+        facts.insert("hags_enabled".into(), hags.into());
     }
     facts
 }
+
+fn facts(
+    root: &Path,
+    gpu: &discover::Hardware,
+    monitor_sel: &str,
+    xefg: bool,
+    mfg: &v06::Mfg,
+) -> Map<Value> {
+    build_facts(root, gpu, monitor_sel, xefg, mfg.verified, mfg.installed)
+}
+
+fn is_skodar_selected(game: &Map<String>, env: &Map<String>) -> bool {
+    env.get("LARP_FRAME_GENERATOR")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| game.get("frame_generator").map(String::as_str))
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("skodar"))
+}
+
 pub fn preview(
     root: &Path,
     l: &Legacy,
@@ -358,7 +687,12 @@ pub fn preview(
     gpu: &discover::Hardware,
 ) -> Result<(larp_settings::conflicts::Preview, Option<&'static str>)> {
     let o = validated(l, opt)?;
-    let mfg = v06::Mfg::detect(
+    let skodar = is_skodar_selected(game, env);
+    let warp_on = warp_backend(&o, opt) != "off"
+        || env
+            .get("LARP_FRAME_WARP")
+            .is_some_and(|v| v06::warp_enabled(v));
+    let mfg = v06::Mfg::detect_with_context(
         root,
         &o["mfg_unlocker"],
         env,
@@ -366,9 +700,18 @@ pub fn preview(
             gpu: gpu.clone(),
             ..Host::environment()
         },
+        skodar,
+        warp_on,
     );
     let xess = o["xess_fg"] != "off" && xess_ready(root);
-    let facts = facts(gpu, live_xess(xess, warp_backend(&o, opt), env), &mfg);
+    let monitor_sel = opt.get("monitor").map(String::as_str).unwrap_or("primary");
+    let facts = facts(
+        root,
+        gpu,
+        monitor_sel,
+        live_xess(xess, warp_backend(&o, opt), env),
+        &mfg,
+    );
     let (preview, _) = solve(l, &o, game, env, &facts)?;
     let notice = if preview.findings.iter().any(|id| id == "fg.unlock") {
         Some(if facts["rtx50"] == true {
@@ -383,6 +726,7 @@ pub fn preview(
     };
     Ok((preview, notice))
 }
+
 fn solve(
     l: &Legacy,
     o: &Map<String>,
@@ -416,15 +760,18 @@ fn solve(
             }
         }
     }
-    // Frame Warp owns the native path. The stock Streamline toggle is dormant here.
-    if o["frame_warp"] == "on" {
-        layers.owner.insert("streamline".into(), "off".into());
-    }
-    let resolved = resolve(&l.catalog, &layers, facts)?;
+    // Filter extended v0.7 metadata facts to those declared in the catalog schema
+    // before passing into the strict v0.6 conflict resolver.
+    let catalog_facts: Map<Value> = facts
+        .iter()
+        .filter(|(k, _)| l.catalog.facts.contains_key(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    // Note: Do NOT suppress `fg.warp` by forcibly overwriting `streamline = off` before solve()!
+    // Expose the real conflict whenever Frame Warp + Streamline/FG is active.
+    let resolved = resolve(&l.catalog, &layers, &catalog_facts)?;
     let mut rules = l.rules.clone();
-    // A catalog multiplier restriction is not a hardware observation. Defer the
-    // combined hardware check until the adapter exposes support or a real limit.
-    if !facts.contains_key("supported") && !facts.contains_key("max_multiplier") {
+    if !catalog_facts.contains_key("supported") && !catalog_facts.contains_key("max_multiplier") {
         rules.rules.retain(|r| r.id != "fg.hardware");
         if matches!(
             resolved.effective["frame_generation"].as_str(),
@@ -437,12 +784,13 @@ fn solve(
         &l.catalog,
         &rules,
         &resolved.effective,
-        facts,
+        &catalog_facts,
         &resolved.pins,
         true,
     )?;
     Ok((preview, warnings))
 }
+
 pub(crate) const SHADER_REPLACE: &str = "LARP_SHADER_REPLACE";
 
 pub(crate) fn shader_overrides(
@@ -487,7 +835,7 @@ pub(crate) fn shader_overrides(
     Ok(())
 }
 
-fn holds_dxil(folder: &Path) -> bool {
+pub(crate) fn holds_dxil(folder: &Path) -> bool {
     fs::read_dir(folder).is_ok_and(|entries| {
         entries.flatten().any(|e| {
             e.file_type().is_ok_and(|t| t.is_file())
@@ -497,6 +845,605 @@ fn holds_dxil(folder: &Path) -> bool {
         })
     })
 }
+
+// ---------------------------------------------------------------------------
+// Smart Guardrails & Auto-Fix API (v0.7.0 `lmb.toml`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardrailSeverity {
+    Info,
+    Warning,
+    Conflict,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuardrailFixAction {
+    Pipeline(larp_settings_core::pipeline::FixPatch),
+    SetMovies(String),
+    SetShaderReplace(String),
+    DisableTreeTessellation,
+    DisableRtGiUltra,
+    ModConflictFix(crate::mods::ConflictFix),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardrailFix {
+    pub label: String,
+    pub action: GuardrailFixAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Guardrail {
+    pub id: String,
+    pub severity: GuardrailSeverity,
+    pub title: String,
+    pub detail: String,
+    pub fixes: Vec<GuardrailFix>,
+}
+
+pub fn apply_guardrail_fix(cfg: &mut LmbConfig, action: &GuardrailFixAction) {
+    match action {
+        GuardrailFixAction::Pipeline(patch) => pipeline::apply_pipeline_fix(cfg, *patch),
+        GuardrailFixAction::SetMovies(v) => {
+            cfg.graphics.movies = v.clone();
+        }
+        GuardrailFixAction::SetShaderReplace(v) => {
+            cfg.graphics.shader_replace = v.clone();
+        }
+        GuardrailFixAction::DisableTreeTessellation => {
+            cfg.graphics.tree_tessellation_enabled = false;
+        }
+        GuardrailFixAction::DisableRtGiUltra => {
+            cfg.graphics.rt_gi_ultra = false;
+        }
+        GuardrailFixAction::ModConflictFix(_) => {}
+    }
+}
+
+/// Apply either a config guardrail fix or a filesystem-backed mod conflict auto-fix.
+pub fn apply_guardrail_fix_with_root(
+    root: &Path,
+    cfg: &mut LmbConfig,
+    action: &GuardrailFixAction,
+) -> Result<Option<String>> {
+    match action {
+        GuardrailFixAction::ModConflictFix(fix) => {
+            let synthetic = crate::mods::ModConflict {
+                id: String::new(),
+                kind: crate::mods::ConflictKind::DualCopy,
+                severity: crate::mods::ConflictSeverity::Warning,
+                title: String::new(),
+                detail: String::new(),
+                fix_label: None,
+                fix: Some(fix.clone()),
+                related_mod_id: None,
+            };
+            let note = crate::mods::inventory::resolve_conflict(root, &synthetic, cfg)?;
+            Ok(Some(note))
+        }
+        other => {
+            apply_guardrail_fix(cfg, other);
+            Ok(None)
+        }
+    }
+}
+
+/// Check the shared engine pipeline and launcher-specific installation issues.
+pub fn evaluate_guardrails(
+    root: &Path,
+    cfg: &LmbConfig,
+    hw: &discover::Hardware,
+) -> Vec<Guardrail> {
+    guardrails_for_pipeline(root, cfg, hw, &effective_pipeline(root, cfg, hw))
+}
+
+pub fn guardrails_for_pipeline(
+    root: &Path,
+    cfg: &LmbConfig,
+    hw: &discover::Hardware,
+    effective: &larp_settings_core::pipeline::EffectivePipeline,
+) -> Vec<Guardrail> {
+    let mut out = pipeline::pipeline_guardrails(effective, cfg);
+
+    if cfg.graphics.rt_gi_ultra
+        && let Some(vram) = hw.dedicated_mib.filter(|vram| *vram < 12288)
+    {
+        out.push(Guardrail {
+            id: "rt_gi_ultra".into(),
+            severity: GuardrailSeverity::Warning,
+            title: "Ultra RT GI may exceed GPU VRAM".into(),
+            detail: format!("Detected {vram} MiB VRAM. Ultra RT GI can add significant VRAM use."),
+            fixes: vec![GuardrailFix {
+                label: "Turn off Ultra RT GI".into(),
+                action: GuardrailFixAction::DisableRtGiUltra,
+            }],
+        });
+    }
+
+    // movies = off warning (breaks in-game TVs)
+    if cfg.graphics.movies == "off" {
+        out.push(Guardrail {
+            id: "movies.off".into(),
+            severity: GuardrailSeverity::Warning,
+            title: "Movies = Off breaks in-game TVs".into(),
+            detail: "Turning off all movies causes black or silent in-game television screens. Use 'intro' to skip only startup logos.".into(),
+            fixes: vec![GuardrailFix {
+                label: "Set Movies to Skip Intro Only".into(),
+                action: GuardrailFixAction::SetMovies("intro".into()),
+            }],
+        });
+    }
+
+    // 6. shader_replace = on with missing/empty bin/shader-replace
+    if cfg.graphics.shader_replace == "on" && !holds_dxil(&root.join("bin/shader-replace")) {
+        out.push(Guardrail {
+            id: "shader_replace.missing".into(),
+            severity: GuardrailSeverity::Warning,
+            title: "Shader Replace is On but bin/shader-replace is empty or missing".into(),
+            detail: "No .dxil files were found in bin/shader-replace. Switch to Auto to use translated shaders cleanly.".into(),
+            fixes: vec![GuardrailFix {
+                label: "Set Shader Replace to Auto".into(),
+                action: GuardrailFixAction::SetShaderReplace("auto".into()),
+            }],
+        });
+    }
+
+    // 8. tree_tessellation_enabled carryover warning
+    if cfg.graphics.tree_tessellation_enabled {
+        out.push(Guardrail {
+            id: "graphics.tree_tessellation".into(),
+            severity: GuardrailSeverity::Warning,
+            title: "Tree Tessellation is enabled".into(),
+            detail: "Tree Tessellation causes severe GPU overhead on foliage and is disabled by default in v0.7.0.".into(),
+            fixes: vec![GuardrailFix {
+                label: "Disable Tree Tessellation".into(),
+                action: GuardrailFixAction::DisableTreeTessellation,
+            }],
+        });
+    }
+
+    // 10. Live mod & proxy conflict guardrails
+    if !cfg.mods.clean_launch {
+        let mod_inv = crate::mods::inventory::scan(root, cfg, None);
+        for c in mod_inv.conflicts {
+            if matches!(
+                c.kind,
+                crate::mods::ConflictKind::ViseMnkCollision
+                    | crate::mods::ConflictKind::ExternalViceHook
+                    | crate::mods::ConflictKind::DuplicatePlugin
+                    | crate::mods::ConflictKind::ProxySlotConflict
+                    | crate::mods::ConflictKind::ForeignXinput
+                    | crate::mods::ConflictKind::DualCopy
+            ) {
+                let severity = match c.severity {
+                    crate::mods::ConflictSeverity::Error => GuardrailSeverity::Conflict,
+                    crate::mods::ConflictSeverity::Warning => GuardrailSeverity::Warning,
+                    crate::mods::ConflictSeverity::Info => GuardrailSeverity::Info,
+                };
+                let fixes = match (c.fix_label, c.fix) {
+                    (Some(label), Some(fix)) => vec![GuardrailFix {
+                        label,
+                        action: GuardrailFixAction::ModConflictFix(fix),
+                    }],
+                    _ => Vec::new(),
+                };
+                out.push(Guardrail {
+                    id: c.id,
+                    severity,
+                    title: c.title,
+                    detail: c.detail,
+                    fixes,
+                });
+            }
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Cache Path Resolution, Migration, Clear & Move
+// ---------------------------------------------------------------------------
+
+pub fn resolved_cache_dir(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> PathBuf {
+    if !cfg.meta.cache_dir.trim().is_empty() {
+        return PathBuf::from(cfg.meta.cache_dir.trim());
+    }
+    if let Some(ovr) = cfg
+        .overrides
+        .get("LARP_CACHE_DIR")
+        .filter(|s| !s.trim().is_empty())
+    {
+        return PathBuf::from(ovr.trim());
+    }
+    managed_cache_dir(root, cfg, local_app_data)
+}
+
+fn managed_cache_dir(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> PathBuf {
+    let slot = cfg.meta.cache_slot.trim();
+    if valid_cache_epoch(slot) {
+        let name = format!("cache-{slot}");
+        return match local_app_data.filter(|p| p.is_absolute()) {
+            Some(local) => local.join("larp-more-better").join(name),
+            None => root.join(name),
+        };
+    }
+    if let Some(local) = local_app_data.filter(|p| p.is_absolute()) {
+        let v07 = local.join("larp-more-better/cache-v07");
+        if v06::has_pack(&v07, true) {
+            return v07;
+        }
+        // Automatic discovery/reuse of populated v06 cache packs when v07 is not yet populated
+        for legacy_dir in [
+            local.join("larp-more-better/cache-v06"),
+            local.join("larp-epoch3-frontier/cache-v06"),
+            root.join("cache-v07"),
+            root.join("cache-v06"),
+        ] {
+            if v06::has_pack(&legacy_dir, true) {
+                return legacy_dir;
+            }
+        }
+        return v07;
+    }
+    let local_v07 = root.join("cache-v07");
+    if v06::has_pack(&local_v07, true) {
+        return local_v07;
+    }
+    let local_v06 = root.join("cache-v06");
+    if v06::has_pack(&local_v06, true) {
+        return local_v06;
+    }
+    local_v07
+}
+
+pub const DEFAULT_CACHE_EPOCH: &str = "v070";
+
+pub fn valid_cache_epoch(epoch: &str) -> bool {
+    (1..=32).contains(&epoch.len())
+        && epoch.as_bytes()[0].is_ascii_alphanumeric()
+        && !epoch.ends_with('.')
+        && epoch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReleaseShaders<'a> {
+    pub version: &'a str,
+    pub cache_epoch: Option<&'a str>,
+    pub shader_hash: Option<&'a str>,
+}
+
+impl<'a> ReleaseShaders<'a> {
+    pub fn of(release: &'a discover::Release) -> Self {
+        let info = release.version_info.as_ref();
+        Self {
+            version: &release.version,
+            cache_epoch: info.and_then(|i| i.cache_epoch.as_deref()),
+            shader_hash: info.and_then(|i| i.shader_hash.as_deref()),
+        }
+    }
+
+    pub fn epoch(&self) -> &'a str {
+        self.cache_epoch
+            .map(str::trim)
+            .filter(|e| valid_cache_epoch(e))
+            .unwrap_or(DEFAULT_CACHE_EPOCH)
+    }
+
+    fn hash(&self) -> &'a str {
+        self.shader_hash.map(str::trim).unwrap_or_default()
+    }
+
+    pub fn acknowledge(&self, cfg: &mut LmbConfig) {
+        cfg.meta.cache_epoch = self.epoch().into();
+        cfg.meta.shader_hash = self.hash().into();
+        cfg.meta.last_version = self.version.into();
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CacheReconcile {
+    pub changed: bool,
+    pub notice: Option<String>,
+}
+
+fn cleanable_cache(root: &Path, local_app_data: Option<&Path>, dir: &Path) -> bool {
+    let named = dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.strip_prefix("cache-")
+            .is_some_and(|slot| valid_cache_epoch(slot) && !slot.eq_ignore_ascii_case("v06"))
+    });
+    let managed = local_app_data
+        .filter(|p| p.is_absolute())
+        .map(|local| local.join("larp-more-better"));
+    named
+        && dir
+            .parent()
+            .is_some_and(|parent| parent == root || managed.as_deref() == Some(parent))
+}
+
+pub fn old_cache_dir(
+    root: &Path,
+    cfg: &LmbConfig,
+    local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    let old = PathBuf::from(cfg.meta.old_cache_dir.trim());
+    (old.is_absolute()
+        && cleanable_cache(root, local_app_data, &old)
+        && old != resolved_cache_dir(root, cfg, local_app_data))
+    .then_some(old)
+}
+
+pub fn remove_old_cache(old: &Path) -> Result<u64> {
+    let bytes = clear_cache(old)?;
+    if old.try_exists()? {
+        fs::remove_dir(old)?;
+    }
+    Ok(bytes)
+}
+
+pub fn reconcile_cache_epoch(
+    root: &Path,
+    cfg: &mut LmbConfig,
+    release: ReleaseShaders,
+    local_app_data: Option<&Path>,
+) -> CacheReconcile {
+    let epoch = release.epoch();
+    let recorded = cfg.meta.cache_epoch.trim().to_owned();
+    if recorded.is_empty() || cfg.meta.last_version.trim().is_empty() {
+        release.acknowledge(cfg);
+        return CacheReconcile {
+            changed: true,
+            notice: None,
+        };
+    }
+    let bumped = cfg.meta.last_version != release.version;
+    let same_hash = !release.hash().is_empty()
+        && release
+            .hash()
+            .eq_ignore_ascii_case(cfg.meta.shader_hash.trim());
+    if recorded == epoch || same_hash {
+        if bumped {
+            return CacheReconcile {
+                changed: false,
+                notice: Some(format!(
+                    "Updated to {} — saves, settings, and shader cache kept (no recompile needed).",
+                    release.version
+                )),
+            };
+        }
+        let before = cfg.meta.clone();
+        release.acknowledge(cfg);
+        return CacheReconcile {
+            changed: cfg.meta != before,
+            notice: None,
+        };
+    }
+    let custom = !cfg.meta.cache_dir.trim().is_empty()
+        || cfg
+            .overrides
+            .get("LARP_CACHE_DIR")
+            .is_some_and(|s| !s.trim().is_empty());
+    let mut changed = false;
+    if cfg.meta.cache_slot != epoch {
+        let old = managed_cache_dir(root, cfg, local_app_data);
+        cfg.meta.cache_slot = epoch.into();
+        if cleanable_cache(root, local_app_data, &old)
+            && old.is_dir()
+            && let Some(old) = old.to_str()
+        {
+            cfg.meta.old_cache_dir = old.into();
+        }
+        changed = true;
+    }
+    let notice = if custom {
+        format!(
+            "New shader version ({epoch}) — custom shader cache folder kept; shaders recompile on next launch."
+        )
+    } else if old_cache_dir(root, cfg, local_app_data).is_some() {
+        format!(
+            "New shader version ({epoch}) — started a fresh shader cache; old cache can be cleaned up in Tools."
+        )
+    } else {
+        format!("New shader version ({epoch}) — started a fresh shader cache.")
+    };
+    CacheReconcile {
+        changed,
+        notice: Some(notice),
+    }
+}
+
+fn ensure_safe_managed_cache(path: &Path) -> Result<()> {
+    // Never touch a bare "cache" directory or any symlink/reparse point.
+    clean(path)?;
+    ensure!(path.is_absolute(), "Cache path must be absolute");
+    Ok(())
+}
+
+fn dir_size_and_clear(dir: &Path, delete: bool) -> Result<u64> {
+    if !dir.try_exists()? {
+        return Ok(0);
+    }
+    ensure_safe_managed_cache(dir)?;
+    let mut total = 0u64;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        no_link(&p)?;
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            total = total.saturating_add(dir_size_and_clear(&p, delete)?);
+            if delete {
+                let _ = fs::remove_dir(&p);
+            }
+        } else if ft.is_file() {
+            total = total.saturating_add(entry.metadata()?.len());
+            if delete {
+                fs::remove_file(&p)?;
+            }
+        }
+    }
+    Ok(total)
+}
+
+pub fn clear_cache(cache_dir: &Path) -> Result<u64> {
+    ensure_safe_managed_cache(cache_dir)?;
+    dir_size_and_clear(cache_dir, true)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
+    ensure_safe_managed_cache(src)?;
+    ensure_safe_managed_cache(dst)?;
+    fs::create_dir_all(dst)?;
+    let mut bytes = 0u64;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let sp = entry.path();
+        no_link(&sp)?;
+        let dp = dst.join(entry.file_name());
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            bytes = bytes.saturating_add(copy_dir_recursive(&sp, &dp)?);
+        } else if ft.is_file() {
+            fs::copy(&sp, &dp)?;
+            let size = fs::metadata(&dp)?.len();
+            ensure!(size == entry.metadata()?.len(), "Incomplete cache copy");
+            bytes = bytes.saturating_add(size);
+        }
+    }
+    Ok(bytes)
+}
+
+/// Portable shader cache directory placed directly beside the launcher (`<root>/cache-<slot>`
+/// or `<root>/cache-v07`, avoiding bare `cache` excluded by `no_cache`).
+pub fn portable_cache_dir(root: &Path, cfg: &LmbConfig) -> PathBuf {
+    let slot = cfg.meta.cache_slot.trim();
+    if valid_cache_epoch(slot) {
+        root.join(format!("cache-{slot}"))
+    } else {
+        root.join("cache-v07")
+    }
+}
+
+/// Recursively sum regular file sizes inside `cache_dir` (read-only, skips symlinks).
+pub fn cache_size_bytes(cache_dir: &Path) -> u64 {
+    fn walk(dir: &Path, depth: usize) -> u64 {
+        if depth > 16 {
+            return 0;
+        }
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            return 0;
+        };
+        if meta.is_symlink() || !meta.is_dir() {
+            return 0;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if m.is_symlink() {
+                continue;
+            }
+            if m.is_dir() {
+                total = total.saturating_add(walk(&p, depth + 1));
+            } else if m.is_file() {
+                total = total.saturating_add(m.len());
+            }
+        }
+        total
+    }
+    walk(cache_dir, 0)
+}
+
+/// Move shader cache contents safely from `src` to `dst` (cross-volume safe).
+pub fn move_cache(src: &Path, dst: &Path) -> Result<u64> {
+    ensure_safe_managed_cache(src)?;
+    ensure_safe_managed_cache(dst)?;
+    if src == dst || !src.try_exists()? {
+        return Ok(0);
+    }
+    ensure!(
+        !dst.starts_with(src) && !src.starts_with(dst),
+        "Source and destination cache folders must not overlap"
+    );
+    let copied = copy_dir_recursive(src, dst)?;
+    let _ = dir_size_and_clear(src, true);
+    Ok(copied)
+}
+
+// ---------------------------------------------------------------------------
+// v0.7.0 Launch Environment Builder (Zero Two-Masters)
+// ---------------------------------------------------------------------------
+
+/// Build the minimal process bootstrap + explicit `[overrides]` environment for v0.7.0 `lmb.toml`
+/// launches.
+///
+/// Provide bootstrap paths and explicit user overrides. Normal settings travel via --config.
+pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>, Vec<String>)> {
+    let mut out = Map::from([
+        (
+            "LARP_CACHE_DIR".into(),
+            resolved_cache_dir(root, cfg, host.local.as_deref())
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "LARP_DATA_DIR".into(),
+            root.join("data").to_string_lossy().into_owned(),
+        ),
+    ]);
+    // Enable 2 MiB OS large pages for mimalloc v3 by default unless low_memory
+    // mode is active (preferring conservative 4 KiB paging) or explicitly set
+    // in the parent environment / [overrides]. Mimalloc silently falls back to
+    // 4 KiB pages when SeLockMemoryPrivilege is absent.
+    let low_memory = cfg.graphics.low_memory.trim().eq_ignore_ascii_case("on")
+        || (cfg.graphics.low_memory.trim().eq_ignore_ascii_case("auto")
+            && (1..=16384).contains(&host.ram));
+    if let Some(inherited) = host
+        .inherited
+        .get(crate::large_pages::ENV_MIMALLOC_LARGE_PAGES)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        out.insert(
+            crate::large_pages::ENV_MIMALLOC_LARGE_PAGES.into(),
+            inherited.into(),
+        );
+    } else if !low_memory {
+        out.insert(
+            crate::large_pages::ENV_MIMALLOC_LARGE_PAGES.into(),
+            "1".into(),
+        );
+    }
+    for (key, value) in &cfg.overrides {
+        let key = key.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            continue;
+        }
+        if value.is_empty() {
+            out.remove(&key);
+        } else {
+            out.insert(key, value.clone());
+        }
+    }
+    let warnings = evaluate_guardrails(root, cfg, &host.gpu)
+        .into_iter()
+        .filter(|guard| guard.severity != GuardrailSeverity::Info)
+        .map(|guard| format!("{}: {}", guard.title, guard.detail))
+        .collect();
+    Ok((out, warnings))
+}
+
+// ---------------------------------------------------------------------------
+// Legacy v0.6 scoped_env (preserved for v0.6 installs and existing test suite)
+// ---------------------------------------------------------------------------
 
 pub fn scoped_env(
     root: &Path,
@@ -542,9 +1489,21 @@ pub fn scoped_env(
         }
         out.entry(k.clone()).or_insert_with(|| path(v));
     }
-    let mfg = v06::Mfg::detect(root, &o["mfg_unlocker"], env, h);
+    let skodar = is_skodar_selected(game, env);
+    let warp_on = warp_backend(&o, opt) != "off"
+        || env
+            .get("LARP_FRAME_WARP")
+            .is_some_and(|v| v06::warp_enabled(v));
+    let mfg = v06::Mfg::detect_with_context(root, &o["mfg_unlocker"], env, h, skodar, warp_on);
     let xess = o["xess_fg"] != "off" && xess_ready(root);
-    let facts = facts(&h.gpu, live_xess(xess, warp_backend(&o, opt), env), &mfg);
+    let monitor_sel = opt.get("monitor").map(String::as_str).unwrap_or("primary");
+    let facts = facts(
+        root,
+        &h.gpu,
+        monitor_sel,
+        live_xess(xess, warp_backend(&o, opt), env),
+        &mfg,
+    );
     let mut warnings = {
         let (preview, mut warnings) = solve(l, &o, game, env, &facts)?;
         warnings.extend(preview.findings);
@@ -609,13 +1568,14 @@ pub fn scoped_env(
     {
         set("FRAME_PACING_FPS", val("pacing_fps"))
     }
-    if let (Some(size), _) = resolution(val("resolution"), h.gpu.resolution.as_deref(), h.series_s)
+    let selected_screen = h.gpu.selected_resolution(monitor_sel);
+    if let (Some(size), _) = resolution(val("resolution"), selected_screen.as_deref(), h.series_s)
         && !h
             .inherited
             .get("LARP_RESOLUTION")
             .is_some_and(|v| !v.is_empty())
     {
-        set("RESOLUTION", size);
+        set("RESOLUTION", &size);
     }
     let mode = |s: &str| match s {
         "on" | "borderless" => Some("borderless"),
@@ -633,7 +1593,7 @@ pub fn scoped_env(
     }
     if g("upscaler") == "dlss-rr" {
         set("RR_HIT_DISTANCE", "1");
-        if !matches!(val("rr_rt_blend"), "auto" | "off") {
+        if !matches!(val("rr_rt_blend"), "" | "auto" | "default") {
             set("RR_RT_BLEND", val("rr_rt_blend"))
         }
     }
@@ -662,7 +1622,44 @@ pub fn scoped_env(
     {
         out.insert("LARP_PREWARM_TIER".into(), tier);
     }
+    // Earlier installations used named strengths and lightbar colors. Keep those
+    // projections, and accept the percentage and boolean forms on explicit input.
+    if let Some(gain) = opt
+        .get("ds_haptics_gain")
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| (-12..=24).contains(v))
+    {
+        out.insert("LARP_HAPTICS_GAIN_DB".into(), gain.to_string());
+    }
+    if let Some(strength) = opt
+        .get("ds_trigger_strength")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v <= 100)
+    {
+        out.insert("LARP_DS_TRIGGER_STRENGTH".into(), strength.to_string());
+    }
+    for (option, key, disabled) in [
+        ("ds_trigger_rumble", "LARP_DS_TRIGGER_RUMBLE", "0"),
+        ("ds_lightbar", "LARP_DS_LIGHTBAR", "off"),
+    ] {
+        if opt.get(option).is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "off"
+            )
+        }) {
+            out.insert(key.into(), disabled.into());
+        }
+    }
     v06::options(&o, &mut out, &mfg);
+    v06::dlss_nr(root, &o, &h.gpu, &mut out);
+    if opt
+        .get("rt_gi_ultra")
+        .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+    {
+        out.entry("LARP_RT_GI_ULTRA".into())
+            .or_insert_with(|| "1".into());
+    }
     let mut ids = vec![];
     for id in val("owned_addons").split(',') {
         let id = id.trim().to_ascii_uppercase();
@@ -686,7 +1683,7 @@ pub fn scoped_env(
     if mfg.dual {
         warnings.push(v06::DUAL_WARNING.into());
     }
-    core_placement(opt, env, &mut out, h.intel_hybrid);
+    core_placement_with_lpe(opt, env, &mut out, h.intel_hybrid, h.lpe_cores);
     v06::finish(root, h, (&o, &mfg), game, env, &mut out, xess);
     const SKIP: &str = "LARP_SKIP_PIPELINES";
     if opt
@@ -701,7 +1698,7 @@ pub fn scoped_env(
             .into_iter()
             .chain(out.get(SKIP))
             .flat_map(|v| v.split(','))
-            .chain(["0ae87df57872cddb", "a9f81cb27f8acf70", "731a39171b568298"])
+            .chain(HEATWAVE_PIPELINES)
         {
             let hash = item.trim().to_ascii_lowercase();
             if !hash.is_empty() && !hashes.contains(&hash) {
@@ -712,6 +1709,7 @@ pub fn scoped_env(
     }
     Ok((out, warnings))
 }
+
 pub fn matrix() -> Result<()> {
     let l = legacy::load()?;
     ensure!(l.plan.shipped["streamline"] == "on");
@@ -734,6 +1732,7 @@ pub fn matrix() -> Result<()> {
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,6 +1746,555 @@ mod tests {
             custom_rate("75") && custom_rate("1000") && !custom_rate("0") && !custom_rate("1001")
         );
         assert_eq!(workers(&Host::default(), "on"), 5);
+        // 6P+8E+2LP-E Core Ultra 9 285H (no-HT): 6 P-cores, 6 P-LPs -> 5 workers
+        assert_eq!(
+            workers(
+                &Host {
+                    logical: 16,
+                    intel_hybrid: true,
+                    p_cores: 6,
+                    p_lps: 6,
+                    lpe_cores: 2,
+                    ..Default::default()
+                },
+                "on"
+            ),
+            5
+        );
+        // 6P+8E i5-14600KF (HT): 6 P-cores, 12 P-LPs -> 5 workers
+        assert_eq!(
+            workers(
+                &Host {
+                    logical: 20,
+                    intel_hybrid: true,
+                    p_cores: 6,
+                    p_lps: 12,
+                    lpe_cores: 0,
+                    ..Default::default()
+                },
+                "on"
+            ),
+            5
+        );
+        // 8P+16E Core Ultra 9 285K / 275HX (no-HT): 8 P-cores, 8 P-LPs -> 6 workers
+        assert_eq!(
+            workers(
+                &Host {
+                    logical: 24,
+                    intel_hybrid: true,
+                    p_cores: 8,
+                    p_lps: 8,
+                    lpe_cores: 0,
+                    ..Default::default()
+                },
+                "on"
+            ),
+            6
+        );
+        // 8P+16E i9-14900K (HT): 8 P-cores, 16 P-LPs -> 8 workers
+        assert_eq!(
+            workers(
+                &Host {
+                    logical: 32,
+                    intel_hybrid: true,
+                    p_cores: 8,
+                    p_lps: 16,
+                    lpe_cores: 0,
+                    ..Default::default()
+                },
+                "on"
+            ),
+            8
+        );
+    }
+
+    #[test]
+    fn core_ultra_lpe_leaves_placement_to_the_engine_and_rr_mode_never_seeds_balanced() {
+        for lpe_cores in [2, 4] {
+            let mut out = Map::new();
+            core_placement_with_lpe(&Map::new(), &Map::new(), &mut out, true, lpe_cores);
+            assert_eq!(out.get("LARP_CORES"), None, "lpe_cores={lpe_cores}");
+
+            let declared = Map::from([("cpu_cores".into(), "no-lpe".into())]);
+            let mut asked = Map::new();
+            core_placement_with_lpe(&declared, &Map::new(), &mut asked, true, lpe_cores);
+            assert_eq!(asked.get("LARP_CORES").map(String::as_str), Some("no-lpe"));
+        }
+
+        let mut out_no_lpe = Map::new();
+        core_placement_with_lpe(&Map::new(), &Map::new(), &mut out_no_lpe, true, 0);
+        assert_eq!(
+            out_no_lpe.get("LARP_CORES").map(String::as_str),
+            Some("free")
+        );
+
+        // Hybrid core classification separates P-cores, Ring-E (shared L3), and LP-E (no L3 overlap)
+        let cores = vec![
+            (1, 0b0000_0001u64),
+            (1, 0b0000_0010u64),
+            (0, 0b0000_0100u64),
+            (0, 0b0000_1000u64),
+        ];
+        let l3 = vec![0b0000_0111u64]; // LP 3 has no L3 overlap -> LP-E
+        let probe = classify_hybrid_cores(&cores, &l3);
+        assert_eq!(
+            probe,
+            HybridProbe {
+                intel_hybrid: true,
+                p_cores: 2,
+                p_lps: 2,
+                lpe_cores: 1
+            }
+        );
+
+        // rr_mode = default must never be seeded to balanced when upscaler = dlss-rr
+        let game = Map::from([
+            ("upscaler".into(), "dlss-rr".into()),
+            ("rr_mode".into(), "default".into()),
+        ]);
+        assert!(!needs_rr_default("dlss-rr", &game));
+        let seeds = game_seeds("default", None, &game, &Map::new());
+        assert!(!seeds.contains_key("rr_mode"));
+    }
+
+    #[test]
+    fn match_monitor_16_10_clamp_2560x1080_and_series_s_guard() {
+        assert!(RESOLUTION_WHITELIST.contains(&"1920x1200"));
+        assert!(RESOLUTION_WHITELIST.contains(&"2560x1080"));
+        assert!(RESOLUTION_WHITELIST.contains(&"2560x1600"));
+        // Native 16:10 passes through on Series X and clamps to 16:9 on Series S (engine 81990ae).
+        assert_eq!(clamp_match_monitor("1920x1200", false), "1920x1200");
+        assert_eq!(clamp_match_monitor("2560x1600", false), "2560x1600");
+        assert_eq!(clamp_match_monitor("1920x1200", true), "1920x1080");
+        assert_eq!(clamp_match_monitor("2560x1600", true), "2560x1440");
+        assert_eq!(clamp_match_monitor("2880x1800", false), "2560x1440");
+        assert_eq!(clamp_match_monitor("3840x2400", false), "3840x2160");
+        assert_eq!(clamp_match_monitor("2560x1080", false), "2560x1080");
+        // Ultrawide must NEVER leak onto Series S!
+        assert_eq!(clamp_match_monitor("3440x1440", true), "2560x1440");
+        assert_eq!(clamp_match_monitor("2560x1080", true), "1920x1080");
+    }
+
+    #[test]
+    fn mfg_detect_disables_unlocker_under_auto_for_skodar_and_frame_warp() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::create_dir_all(root.join("bin/mfg"))?;
+        fs::write(root.join("bin/mfg/MFGUnlocker.dll"), b"dll")?;
+        let host = Host {
+            gpu: discover::Hardware {
+                vendor: Some(0x10de),
+                gpu: Some("NVIDIA GeForce RTX 4090".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Normal DLSS -> auto enables when DLL present on non-RTX 50
+        let normal = v06::Mfg::detect_with_context(root, "auto", &Map::new(), &host, false, false);
+        assert_eq!(normal.flag.as_deref(), Some("1"));
+        // Skodar -> MUST stay disabled even when DLL exists on disk!
+        let skodar = v06::Mfg::detect_with_context(root, "auto", &Map::new(), &host, true, false);
+        assert!(skodar.flag.is_none());
+        // Frame Warp -> MUST stay disabled even when DLL exists on disk!
+        let warp = v06::Mfg::detect_with_context(root, "auto", &Map::new(), &host, false, true);
+        assert!(warp.flag.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn v07_menu_settings_and_pacing_have_one_owner() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut cfg = LmbConfig::default();
+        cfg.display.vsync = true;
+        cfg.display.set_hdr_brightness(1.5);
+        cfg.graphics.sharpen_mode = "cas".into();
+        cfg.display.frame_pacing = "auto_vrr".into();
+        let mut host = Host::default();
+        host.gpu.refresh = Some(144);
+        let (vars, _) = v07_env(root.path(), &cfg, &host)?;
+        for key in [
+            "LARP_VSYNC",
+            "LARP_SHARPEN_MODE",
+            "LARP_SHARPENING",
+            "LARP_HDR_BRIGHTNESS",
+        ] {
+            assert!(!vars.contains_key(key));
+            cfg.overrides.insert(key.into(), "1".into());
+        }
+        assert!(!vars.contains_key("LARP_FRAME_RATE"));
+        assert!(!vars.contains_key("LARP_FRAME_PACING"));
+        cfg.overrides
+            .insert("larp_frame_pacing".into(), "static".into());
+        let (vars, _) = v07_env(root.path(), &cfg, &host)?;
+        for key in [
+            "LARP_VSYNC",
+            "LARP_SHARPEN_MODE",
+            "LARP_SHARPENING",
+            "LARP_HDR_BRIGHTNESS",
+        ] {
+            assert_eq!(vars[key], "1");
+        }
+        assert_eq!(vars["LARP_FRAME_PACING"], "static");
+        assert!(!vars.contains_key("LARP_FRAME_RATE"));
+        Ok(())
+    }
+
+    #[test]
+    fn v07_env_keeps_game_data_beside_the_launcher_unless_overridden() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let host = Host {
+            local: Some(root.join("localapp")),
+            ..Default::default()
+        };
+        let mut cfg = LmbConfig::default();
+        let (vars, _) = v07_env(root, &cfg, &host)?;
+        assert_eq!(Path::new(&vars["LARP_DATA_DIR"]), root.join("data"));
+        assert!(!Path::new(&vars["LARP_DATA_DIR"]).starts_with(root.join("localapp")));
+
+        cfg.overrides
+            .insert("larp_data_dir".into(), "E:\\Saves\\larp".into());
+        let (vars, _) = v07_env(root, &cfg, &host)?;
+        assert_eq!(vars["LARP_DATA_DIR"], "E:\\Saves\\larp");
+
+        cfg.overrides.insert("larp_data_dir".into(), String::new());
+        let (vars, _) = v07_env(root, &cfg, &host)?;
+        assert!(!vars.contains_key("LARP_DATA_DIR"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_frame_warp_reports_its_conflict() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let legacy = legacy::load()?;
+        let opt = Map::from([
+            ("frame_warp".into(), "on".into()),
+            ("streamline".into(), "on".into()),
+        ]);
+        let game = Map::from([("frame_generation".into(), "2x".into())]);
+        let (preview, _) = preview(
+            d.path(),
+            &legacy,
+            &opt,
+            &game,
+            &Map::new(),
+            &Default::default(),
+        )?;
+        assert!(preview.findings.iter().any(|id| id == "fg.warp"));
+        Ok(())
+    }
+
+    #[test]
+    fn v07_leaves_display_overlay_and_dualsense_values_in_the_config() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let host = Host::default();
+        let def = LmbConfig::default();
+        let (base_vars, _) = v07_env(root, &def, &host)?;
+        for menu_owned in [
+            "LARP_SYNC_INTERVAL",
+            "LARP_PERF_OVERLAY_STYLE",
+            "LARP_PANEL_CORNER",
+            "LARP_SHADER_TOAST",
+        ] {
+            assert!(
+                !base_vars.contains_key(menu_owned),
+                "default locked {menu_owned}"
+            );
+        }
+
+        let mut cfg = def;
+        cfg.display.sync_interval = 2;
+        cfg.ui.perf_overlay_style = "classic".into();
+        cfg.ui.panel_corner = "top-center".into();
+        cfg.ui.shader_toast = false;
+        cfg.controls.ds_speaker = false;
+        cfg.controls.ds_speaker_gain = 12;
+        let (vars, _) = v07_env(root, &cfg, &host)?;
+        // Menu-owned settings travel via lmb.toml so live F10 controls remain unlocked.
+        for menu_owned in [
+            "LARP_SYNC_INTERVAL",
+            "LARP_PERF_OVERLAY_STYLE",
+            "LARP_PANEL_CORNER",
+            "LARP_SHADER_TOAST",
+        ] {
+            assert!(
+                !vars.contains_key(menu_owned),
+                "normal setting locked {menu_owned}"
+            );
+        }
+        assert!(!vars.contains_key("LARP_DS_SPEAKER"));
+        assert!(!vars.contains_key("LARP_DS_SPEAKER_GAIN_DB"));
+        Ok(())
+    }
+
+    #[test]
+    fn v07_env_leaves_menu_owned_settings_to_lmb_toml() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let host = Host {
+            local: Some(root.join("localapp")),
+            ..Default::default()
+        };
+        let defaults = LmbConfig::default();
+        let (baseline, _) = v07_env(root, &defaults, &host)?;
+
+        let mut cfg = defaults.clone();
+        cfg.ui.perf_overlay = "medium".into();
+        cfg.ui.pad_chord = false;
+        cfg.graphics.frame_generation = "2x".into();
+        cfg.graphics.streamline = "on".into();
+        cfg.graphics.upscaler = "dlss".into();
+        cfg.graphics.upscaler_mode = "perf".into();
+        cfg.graphics.reflex = "off".into();
+        assert_ne!(cfg, defaults);
+        let (vars, _) = v07_env(root, &cfg, &host)?;
+
+        assert_eq!(vars, baseline);
+        for locking in [
+            "LARP_PERF_OVERLAY",
+            "LARP_OVERLAY_PAD_CHORD",
+            "LARP_FRAME_GENERATION",
+            "LARP_FRAME_GENERATOR",
+            "LARP_STREAMLINE",
+            "LARP_UPSCALER",
+            "LARP_UPSCALER_SCALE",
+            "LARP_DLSS_RR_SCALE",
+            "LARP_REFLEX",
+        ] {
+            assert!(!vars.contains_key(locking), "{locking}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_cache_resolution_clear_and_move() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let local = root.join("LocalAppData");
+        let cfg = LmbConfig::default();
+
+        // Default points to larp-more-better/cache-v07
+        let def = resolved_cache_dir(root, &cfg, Some(&local));
+        assert_eq!(def, local.join("larp-more-better/cache-v07"));
+
+        // If v06 pack exists and v07 doesn't, automatically discovers & reuses v06
+        let v06_pack = local.join("larp-epoch3-frontier/cache-v06");
+        fs::create_dir_all(&v06_pack)?;
+        fs::write(v06_pack.join("pack.data"), b"cached")?;
+        assert_eq!(resolved_cache_dir(root, &cfg, Some(&local)), v06_pack);
+
+        // Move cache to new dir and clear
+        let moved_dst = root.join("moved-cache-v07");
+        let copied = move_cache(&v06_pack, &moved_dst)?;
+        assert_eq!(copied, 6);
+        assert!(moved_dst.join("pack.data").is_file());
+        assert_eq!(cache_size_bytes(&moved_dst), 6);
+        assert!(move_cache(&moved_dst, &moved_dst.join("nested")).is_err());
+        let port = portable_cache_dir(root, &cfg);
+        assert_eq!(port, root.join("cache-v07"));
+        let freed = clear_cache(&moved_dst)?;
+        assert_eq!(freed, 6);
+        assert_eq!(cache_size_bytes(&moved_dst), 0);
+        assert!(!moved_dst.join("pack.data").exists());
+        Ok(())
+    }
+
+    fn shaders<'a>(
+        version: &'a str,
+        cache_epoch: Option<&'a str>,
+        shader_hash: Option<&'a str>,
+    ) -> ReleaseShaders<'a> {
+        ReleaseShaders {
+            version,
+            cache_epoch,
+            shader_hash,
+        }
+    }
+
+    #[test]
+    fn cache_epoch_names_are_safe_folder_suffixes() {
+        for good in ["v070", "v070-a", "v0.7.1_b", "9"] {
+            assert!(valid_cache_epoch(good), "{good}");
+        }
+        for bad in [
+            "",
+            "-a",
+            ".hidden",
+            "v070.",
+            "a/b",
+            "a\\b",
+            "..",
+            "v070 a",
+            "v070:a",
+            "é",
+            "abcdefghijklmnopqrstuvwxyz0123456",
+        ] {
+            assert!(!valid_cache_epoch(bad), "{bad}");
+        }
+        assert_eq!(shaders("v1", None, None).epoch(), "v070");
+        assert_eq!(shaders("v1", Some("../cache"), None).epoch(), "v070");
+        assert_eq!(shaders("v1", Some(" v070-a "), None).epoch(), "v070-a");
+    }
+
+    #[test]
+    fn first_sight_of_a_cache_epoch_is_recorded_without_a_notice_or_a_new_cache() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let local = root.join("LocalAppData");
+        let reused = local.join("larp-epoch3-frontier/cache-v06");
+        fs::create_dir_all(&reused)?;
+        fs::write(reused.join("pack.data"), b"cached")?;
+        let mut cfg = LmbConfig::default();
+        let first = reconcile_cache_epoch(
+            root,
+            &mut cfg,
+            shaders("v0.7.0", Some("v070-a"), Some("AA")),
+            Some(&local),
+        );
+        assert_eq!(
+            first,
+            CacheReconcile {
+                changed: true,
+                notice: None
+            }
+        );
+        assert_eq!(cfg.meta.cache_epoch, "v070-a");
+        assert_eq!(cfg.meta.shader_hash, "AA");
+        assert_eq!(cfg.meta.last_version, "v0.7.0");
+        assert!(cfg.meta.cache_slot.is_empty() && cfg.meta.old_cache_dir.is_empty());
+        assert_eq!(resolved_cache_dir(root, &cfg, Some(&local)), reused);
+        let again = reconcile_cache_epoch(
+            root,
+            &mut cfg,
+            shaders("v0.7.0", Some("v070-a"), Some("AA")),
+            Some(&local),
+        );
+        assert_eq!(again, CacheReconcile::default());
+        let text = cfg.serialize();
+        assert_eq!(LmbConfig::parse(&text)?, cfg);
+        assert!(!LmbConfig::default().serialize().contains("cache_epoch"));
+        assert!(!LmbConfig::default().serialize().contains("last_version"));
+        Ok(())
+    }
+
+    #[test]
+    fn changed_cache_epoch_rotates_only_the_managed_cache() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let local = root.join("LocalAppData");
+        let managed = local.join("larp-more-better");
+        let v07 = managed.join("cache-v07");
+        fs::create_dir_all(&v07)?;
+        fs::write(v07.join("pack.data"), b"cached")?;
+        let mut cfg = LmbConfig::default();
+        reconcile_cache_epoch(
+            root,
+            &mut cfg,
+            shaders("v0.7.0", None, Some("aa")),
+            Some(&local),
+        );
+        assert_eq!(cfg.meta.cache_epoch, "v070");
+
+        let same_hash = reconcile_cache_epoch(
+            root,
+            &mut cfg,
+            shaders("v0.7.1", Some("v070-a"), Some("AA")),
+            Some(&local),
+        );
+        assert!(!same_hash.changed);
+        assert_eq!(
+            same_hash.notice.as_deref(),
+            Some(
+                "Updated to v0.7.1 — saves, settings, and shader cache kept (no recompile needed)."
+            )
+        );
+        assert_eq!(resolved_cache_dir(root, &cfg, Some(&local)), v07);
+        shaders("v0.7.1", Some("v070-a"), Some("AA")).acknowledge(&mut cfg);
+
+        let rotated = reconcile_cache_epoch(
+            root,
+            &mut cfg,
+            shaders("v0.7.2", Some("v070-b"), Some("bb")),
+            Some(&local),
+        );
+        assert!(rotated.changed);
+        assert_eq!(
+            rotated.notice.as_deref(),
+            Some(
+                "New shader version (v070-b) — started a fresh shader cache; old cache can be cleaned up in Tools."
+            )
+        );
+        let fresh = managed.join("cache-v070-b");
+        assert_eq!(resolved_cache_dir(root, &cfg, Some(&local)), fresh);
+        assert_eq!(old_cache_dir(root, &cfg, Some(&local)), Some(v07.clone()));
+        assert_eq!(cfg.meta.cache_epoch, "v070-a");
+        let repeat = reconcile_cache_epoch(
+            root,
+            &mut cfg,
+            shaders("v0.7.2", Some("v070-b"), Some("bb")),
+            Some(&local),
+        );
+        assert!(!repeat.changed);
+        assert_eq!(repeat.notice, rotated.notice);
+
+        fs::create_dir_all(&fresh)?;
+        fs::write(fresh.join("pack.data"), b"fresh")?;
+        assert_eq!(remove_old_cache(&v07)?, 6);
+        assert!(!v07.exists() && fresh.join("pack.data").is_file());
+
+        for tampered in [
+            fresh.clone(),
+            local.join("larp-epoch3-frontier/cache-v06"),
+            managed.join("cache-v06"),
+            managed.clone(),
+            root.join("saves"),
+            root.join("nested/cache-v07"),
+            PathBuf::from("cache-v07"),
+        ] {
+            cfg.meta.old_cache_dir = tampered.to_string_lossy().into_owned();
+            assert_eq!(
+                old_cache_dir(root, &cfg, Some(&local)),
+                None,
+                "{tampered:?}"
+            );
+        }
+
+        let mut custom = LmbConfig::default();
+        shaders("v0.7.0", Some("v070-a"), None).acknowledge(&mut custom);
+        custom.meta.cache_dir = root.join("mine").to_string_lossy().into_owned();
+        let kept = reconcile_cache_epoch(
+            root,
+            &mut custom,
+            shaders("v0.7.1", Some("v070-b"), None),
+            Some(&local),
+        );
+        assert_eq!(
+            kept.notice.as_deref(),
+            Some(
+                "New shader version (v070-b) — custom shader cache folder kept; shaders recompile on next launch."
+            )
+        );
+        assert_eq!(
+            resolved_cache_dir(root, &custom, Some(&local)),
+            root.join("mine")
+        );
+        let mut overridden = LmbConfig::default();
+        shaders("v0.7.0", Some("v070-a"), None).acknowledge(&mut overridden);
+        overridden
+            .overrides
+            .insert("LARP_CACHE_DIR".into(), "E:/pinned".into());
+        reconcile_cache_epoch(
+            root,
+            &mut overridden,
+            shaders("v0.7.1", Some("v070-b"), None),
+            Some(&local),
+        );
+        assert_eq!(
+            resolved_cache_dir(root, &overridden, Some(&local)),
+            PathBuf::from("E:/pinned")
+        );
+        Ok(())
     }
 }
 
@@ -778,5 +2326,247 @@ fn option_domains_and_overrides() -> Result<()> {
         !got.contains_key("FOO") && !got.contains_key("9BAD") && !got.contains_key("LARP_OTHER")
     );
     assert!(warnings.iter().any(|s| s.contains("LARP_UNKNOWN")));
+    Ok(())
+}
+
+#[test]
+fn legacy_rr_rt_blend_off_exports_explicit_off_and_auto_omits() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let l = legacy::load()?;
+    let h = Host::default();
+    let game = Map::from([("upscaler".into(), "dlss-rr".into())]);
+
+    let mut opts_off = l.plan.shipped.clone();
+    opts_off.insert("rr_rt_blend".into(), "off".into());
+    let (got_off, _) = scoped_env(d.path(), &l, &opts_off, &game, &Map::new(), &h)?;
+    assert_eq!(
+        got_off.get("LARP_RR_RT_BLEND").map(String::as_str),
+        Some("off")
+    );
+    assert_eq!(
+        got_off.get("LARP_RR_HIT_DISTANCE").map(String::as_str),
+        Some("1")
+    );
+
+    let mut opts_auto = l.plan.shipped.clone();
+    opts_auto.insert("rr_rt_blend".into(), "auto".into());
+    let (got_auto, _) = scoped_env(d.path(), &l, &opts_auto, &game, &Map::new(), &h)?;
+    assert!(!got_auto.contains_key("LARP_RR_RT_BLEND"));
+    Ok(())
+}
+
+#[test]
+fn low_spec_preset_preserves_explicit_memory_overrides_only() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let host = Host::default();
+
+    let mut cfg = LmbConfig::default();
+    cfg.apply_profile("low-spec")?;
+    assert_eq!(cfg.graphics.stream_budget, 3600);
+    assert_eq!(cfg.graphics.upscaler, "dlss");
+    assert_eq!(cfg.graphics.upscaler_mode, "quality");
+    assert_eq!(cfg.graphics.rr_rt_blend, "off");
+
+    let (env, _) = v07_env(root, &cfg, &host)?;
+    // MIMALLOC_PURGE_DELAY stays unset so the engine's <=16 GiB detector uses 10 ms.
+    assert!(!env.contains_key("MIMALLOC_PURGE_DELAY"));
+    assert!(!env.contains_key("LARP_LARGE_PAGES"));
+
+    // User [overrides] always wins (empty value unsets cleanly)
+    cfg.overrides
+        .insert("MIMALLOC_PURGE_DELAY".into(), "10".into());
+    cfg.overrides
+        .insert("LARP_LARGE_PAGES".into(), String::new());
+    let (overridden, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        overridden.get("MIMALLOC_PURGE_DELAY").map(String::as_str),
+        Some("10")
+    );
+    assert!(!overridden.contains_key("LARP_LARGE_PAGES"));
+
+    // Switching away from low-spec stops exporting those vars
+    cfg.overrides.clear();
+    cfg.apply_profile("ps5-pro")?;
+    let (ps5_env, _) = v07_env(root, &cfg, &host)?;
+    assert!(!ps5_env.contains_key("MIMALLOC_PURGE_DELAY"));
+    assert!(!ps5_env.contains_key("LARP_LARGE_PAGES"));
+    Ok(())
+}
+
+#[test]
+fn v07_keeps_xess_fg_and_dlss_nr_in_the_config() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let host = Host::default();
+
+    // Default config leaves LARP_DLSS_NR and LARP_XESS_FG unset.
+    let base = LmbConfig::default();
+    let (base_env, _) = v07_env(root, &base, &host)?;
+    assert!(!base_env.contains_key("LARP_DLSS_NR"));
+    assert!(!base_env.contains_key("LARP_XESS_FG"));
+
+    // XeSS FG is menu-owned in lmb.toml; v07_env never exports locking LARP_XESS_FG.
+    for fg in ["off", "2x", "3x", "4x", "6x"] {
+        let mut cfg = LmbConfig::default();
+        cfg.graphics.frame_generator = "xess".into();
+        cfg.graphics.frame_generation = fg.into();
+        cfg.graphics.xess_fg = "auto".into();
+        let (env, _) = v07_env(root, &cfg, &host)?;
+        assert!(
+            !env.contains_key("LARP_XESS_FG"),
+            "must not lock LARP_XESS_FG for {fg}"
+        );
+    }
+
+    // Opt-in DLSS 5 and installed SDK binaries do not inject engine settings.
+    let nr_dir = root.join("dlssnr");
+    fs::create_dir_all(&nr_dir)?;
+    fs::write(nr_dir.join("nvngx_dlssnr.dll"), b"signed")?;
+    let mut cfg = LmbConfig::default();
+    cfg.graphics.dlss_nr = true;
+    cfg.graphics.dlss_nr_build = "fp8".into();
+    let (env, _) = v07_env(root, &cfg, &host)?;
+    assert!(!env.contains_key("LARP_DLSS_NR"));
+    assert!(!env.contains_key("LARP_DLSS_NR_BUILD"));
+    assert!(!env.contains_key("LARP_DLSS_NR_PATH"));
+    Ok(())
+}
+
+#[test]
+fn v07_env_exports_bootstrap_paths_and_explicit_overrides_only() -> Result<()> {
+    use larp_settings_core::{
+        registry::{Kind, REGISTRY},
+        toml::LmbDoc,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut doc = LmbDoc::new();
+    for def in REGISTRY {
+        let value = match def.kind {
+            Kind::Bool if def.default == "on" => "off",
+            Kind::Bool => "on",
+            Kind::Enum(choices) => {
+                choices
+                    .iter()
+                    .find(|choice| choice.text != def.default)
+                    .unwrap()
+                    .text
+            }
+            _ => def.default,
+        };
+        doc.set(def.section, def.key, value);
+    }
+    doc.set("display", "monitor", "2");
+    doc.set("addons", "extra_ids", "ABCD1234");
+    let mut cfg = LmbConfig::from_document(doc);
+    let mut host = Host::default();
+    host.gpu.refresh = Some(144);
+    host.inherited.insert("LARP_HDR".into(), "1".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["LARP_CACHE_DIR", "LARP_DATA_DIR"]
+    );
+    cfg.overrides.insert("LARP_HDR".into(), "1".into());
+    cfg.overrides.insert("LARP_CACHE_DIR".into(), "".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["LARP_DATA_DIR", "LARP_HDR"]
+    );
+    assert_eq!(vars["LARP_HDR"], "1");
+    Ok(())
+}
+
+#[test]
+fn v07_env_sets_mimalloc_large_pages_by_default_and_respects_overrides_and_low_memory() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+
+    // Default config + 32 GiB RAM: MIMALLOC_ALLOW_LARGE_OS_PAGES=1, LARP_GUEST_LARGE_PAGES unset.
+    let mut cfg = LmbConfig::default();
+    let mut host = Host::default();
+    host.ram = 32768;
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(!vars.contains_key("LARP_GUEST_LARGE_PAGES"));
+
+    // Explicit parent env =0 is respected (never overwritten with 1).
+    let mut host_zero = Host {
+        ram: 32768,
+        ..Default::default()
+    };
+    host_zero
+        .inherited
+        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), "0".into());
+    let (vars, _) = v07_env(root, &cfg, &host_zero)?;
+    assert_eq!(
+        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
+            .map(String::as_str),
+        Some("0")
+    );
+
+    // Explicit [overrides] =0 and ="" override both default and inherited parent env.
+    cfg.overrides
+        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), "0".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
+            .map(String::as_str),
+        Some("0")
+    );
+    cfg.overrides
+        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), String::new());
+    let (vars, _) = v07_env(root, &cfg, &host_zero)?;
+    assert!(!vars.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
+
+    // Explicit LARP_GUEST_LARGE_PAGES override is honored.
+    cfg.overrides.clear();
+    cfg.overrides
+        .insert("LARP_GUEST_LARGE_PAGES".into(), "off".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.get("LARP_GUEST_LARGE_PAGES").map(String::as_str),
+        Some("off")
+    );
+
+    // low_memory = "on" prefers conservative 4 KiB paging (omits default =1).
+    cfg.overrides.clear();
+    cfg.graphics.low_memory = "on".into();
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert!(!vars.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
+
+    // Explicit [overrides] =1 still wins even when low_memory = "on".
+    cfg.overrides
+        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), "1".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // low_memory = "auto" on <=16 GiB RAM also omits default =1; low_memory = "off" enables it.
+    cfg.overrides.clear();
+    cfg.graphics.low_memory = "auto".into();
+    let mut host_16g = Host::default();
+    host_16g.ram = 16384;
+    let (vars, _) = v07_env(root, &cfg, &host_16g)?;
+    assert!(!vars.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
+
+    cfg.graphics.low_memory = "off".into();
+    let (vars, _) = v07_env(root, &cfg, &host_16g)?;
+    assert_eq!(
+        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
+            .map(String::as_str),
+        Some("1")
+    );
     Ok(())
 }

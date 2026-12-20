@@ -641,9 +641,35 @@ fn loaded_layout(base: *const u8) -> Result<PeLayout, &'static str> {
     parse_pe_layout(header_bytes).ok_or("invalid PE64 header")
 }
 
-fn loaded_module_version(module: windows_sys::Win32::Foundation::HMODULE) -> Option<[u16; 4]> {
+pub(crate) fn loaded_module_version(module: windows_sys::Win32::Foundation::HMODULE) -> Option<[u16; 4]> {
     let base = module as *const u8;
     loaded_layout(base).ok().and_then(|layout| module_version(base, &layout))
+}
+
+/// Retains all local/unversioned items plus only those OTA items matching the
+/// newest discovered version so old cached 100+ MB NGX OTA `.bin` images are
+/// immediately unloaded instead of staying pinned in memory for the run.
+pub(crate) fn retain_newest_ota_providers<T>(items: Vec<(T, bool, Option<[u16; 4]>)>) -> Vec<T> {
+    let newest_ota = items
+        .iter()
+        .filter(|(_, is_ota, _)| *is_ota)
+        .filter_map(|(_, _, v)| *v)
+        .max();
+    let mut kept_unversioned_ota = false;
+    let mut out = Vec::with_capacity(items.len().min(4));
+    for (item, is_ota, version) in items {
+        if !is_ota {
+            out.push(item);
+        } else if let Some(newest) = newest_ota {
+            if version == Some(newest) {
+                out.push(item);
+            }
+        } else if !kept_unversioned_ota {
+            kept_unversioned_ota = true;
+            out.push(item);
+        }
+    }
+    out
 }
 
 fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> PatchOutcome {
@@ -774,7 +800,10 @@ pub(crate) fn is_dlssg_provider_path(full_path: &str, file_name: &str) -> bool {
         return true;
     }
     let full_path_lower = full_path.to_ascii_lowercase();
-    (full_path_lower.contains("\\models\\dlssg\\") || full_path_lower.contains("/models/dlssg/"))
+    (full_path_lower.contains("\\models\\dlssg\\")
+        || full_path_lower.contains("/models/dlssg/")
+        || full_path_lower.contains("\\models\\dlss_g\\")
+        || full_path_lower.contains("/models/dlss_g/"))
         && file_name_lower.ends_with(".bin")
 }
 
@@ -811,6 +840,11 @@ pub fn try_unlock_loaded_providers() {
 
     let mut path_buf = [0u16; 1024];
     let mut verdicts = Vec::new();
+    let mut seen_handles = Vec::new();
+
+    static INSPECTED_CACHE: std::sync::Mutex<Vec<(usize, u32, Option<[u16; 4]>, ProviderVerdict)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut cache = INSPECTED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
 
     for module in modules {
         if module.is_null() {
@@ -830,9 +864,25 @@ pub fn try_unlock_loaded_providers() {
             continue;
         }
 
+        let handle_key = module as usize;
+        let image_size = loaded_layout(module as *const u8).map_or(0, |l| l.size_of_image);
+        seen_handles.push((handle_key, image_size));
+        if image_size != 0
+            && let Some(&(_, _, version, verdict)) = cache
+                .iter()
+                .find(|&&(h, sz, _, _)| h == handle_key && sz == image_size)
+        {
+            verdicts.push((version, verdict));
+            continue;
+        }
+
         let outcome = inspect_and_patch_module(module);
         let version = loaded_module_version(module);
-        verdicts.push((version, ProviderVerdict::of(&outcome, version)));
+        let verdict = ProviderVerdict::of(&outcome, version);
+        verdicts.push((version, verdict));
+        if image_size != 0 && cache.len() < 32 {
+            cache.push((handle_key, image_size, version, verdict));
+        }
         match outcome {
             PatchOutcome::Patched { rva, max_gen } => {
                 tracing::info!(
@@ -868,6 +918,9 @@ pub fn try_unlock_loaded_providers() {
             }
         }
     }
+
+    cache.retain(|&(h, sz, _, _)| seen_handles.contains(&(h, sz)));
+    drop(cache);
 
     if let Some(summary) = summarize_providers(&verdicts) {
         GATE_MAX_GENERATED.store(summary.max_gen, Ordering::Release);
@@ -1434,5 +1487,64 @@ mod tests {
         );
         assert!(status_note_with(Arch::Blackwell, true, false, false, false, false, 5).is_some());
         assert!(status_note_with(Arch::AmpereTuring, false, true, false, false, false, 5).is_some());
+    }
+
+    #[test]
+    fn retain_newest_ota_providers_drops_stale_cached_ota_bins() {
+        let items = vec![
+            ("local_dll", false, Some([310, 2, 1, 0])),
+            ("ota_310_9", true, Some([310, 9, 16, 0])),
+            ("ota_310_5", true, Some([310, 5, 0, 0])),
+            ("ota_310_2", true, Some([310, 2, 1, 0])),
+        ];
+        assert_eq!(retain_newest_ota_providers(items), vec!["local_dll", "ota_310_9"]);
+
+        let unversioned = vec![
+            ("local_dll", false, None),
+            ("ota_a", true, None),
+            ("ota_b", true, None),
+        ];
+        assert_eq!(retain_newest_ota_providers(unversioned), vec!["local_dll", "ota_a"]);
+    }
+
+    #[test]
+    fn is_dlssg_provider_path_matches_both_dlssg_and_dlss_g_ota_folders() {
+        assert!(is_dlssg_provider_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlssg\versions\20316672\files\160_E658700.bin",
+            "160_E658700.bin",
+        ));
+        assert!(is_dlssg_provider_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss_g\versions\20316672\files\160_E658700.bin",
+            "160_E658700.bin",
+        ));
+        assert!(is_dlssg_provider_path(
+            "/ProgramData/NVIDIA/NGX/models/dlss_g/versions/20316672/files/160_E658700.bin",
+            "160_E658700.bin",
+        ));
+        assert!(!is_dlssg_provider_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions\20316672\files\160_E658700.bin",
+            "160_E658700.bin",
+        ));
+    }
+
+    #[test]
+    fn summarize_providers_ignores_older_versioned_gate_missing_when_newest_is_unlocked() {
+        let summary = summarize_providers(&[
+            (Some([310, 9, 16, 0]), ProviderVerdict::Unlocked { max_gen: 3 }),
+            (Some([310, 2, 1, 0]), ProviderVerdict::GateMissing),
+        ])
+        .expect("summary");
+        assert!(summary.patched);
+        assert!(!summary.missing);
+        assert_eq!(summary.max_gen, 3);
+
+        // Unknown-version loaded provider with missing gate conservatively holds patched = false.
+        let unknown_ver = summarize_providers(&[
+            (Some([310, 9, 16, 0]), ProviderVerdict::Unlocked { max_gen: 3 }),
+            (None, ProviderVerdict::GateMissing),
+        ])
+        .expect("summary");
+        assert!(!unknown_ver.patched);
+        assert!(unknown_ver.missing);
     }
 }
