@@ -131,12 +131,12 @@ pub fn run(p: &Paths, nvidia: bool, heap: &Option<Check>, nvidia_app_done: bool)
             fix: Some(Fix::ShaderHeap),
         }));
         out.push(Check {
-            name: "NVIDIA App: frame generation preset B and V-Sync On for larp.exe",
+            name: "NVIDIA App: frame generation preset B and V-Sync On for LarpSandwich's engines",
             state: if nvidia_app_done { State::Ok } else { State::Info },
             detail: if nvidia_app_done {
                 "marked as done".into()
             } else {
-                "NVIDIA App > Graphics > Program settings > Add bin\\larp.exe: DLSS Override - Model Presets > Custom > Frame Generation preset B, and Vertical Sync On".into()
+                "NVIDIA App > Graphics > Program settings > Add LarpSandwich\\bin\\larp.exe and LarpSandwich\\bin\\larp-znver5.exe: DLSS Override - Model Presets > Custom > Frame Generation preset B, and Vertical Sync On, for each".into()
             },
             fix: Some(Fix::NvidiaApp),
         });
@@ -144,37 +144,81 @@ pub fn run(p: &Paths, nvidia: bool, heap: &Option<Check>, nvidia_app_done: bool)
     out
 }
 
-/// The NVIDIA driver's shader heap for larp.exe (`larp.exe nv-profile`).
+/// The engine the shader heap is read and set with, and the extra program names its NVIDIA
+/// profile must also cover: LarpSandwich's own `larp.exe` with its Zen 5 engine, the one the game
+/// runs from, else this folder's `larp.exe` (before LarpSandwich is installed).
+pub fn heap_engine(p: &Paths) -> (std::path::PathBuf, &'static [&'static str]) {
+    let sandwich = crate::update::sandwich_dir(&p.root).join("bin").join("larp.exe");
+    if sandwich.is_file() { (sandwich, &["larp-znver5.exe"]) } else { (p.larp_exe(), &[]) }
+}
+
+/// `nv-profile`'s arguments for `extra` names (and the heap size to set, if any).
+pub fn heap_args(extra: &[&str], mb: Option<u32>) -> Vec<String> {
+    let mut args = vec!["nv-profile".to_owned()];
+    if let Some(mb) = mb {
+        args.extend(["--mb".to_owned(), mb.to_string()]);
+    }
+    for e in extra {
+        args.extend(["--exe".to_owned(), (*e).to_owned()]);
+    }
+    args
+}
+
+/// From `nv-profile`'s status (a line per program, `<name>: … shader heap <MiB> MiB …`): the
+/// smallest heap any listed program has, `None` when one has none or no program is listed.
+fn least_heap(text: &str) -> Option<u32> {
+    let mut least: Option<u32> = None;
+    for line in text.lines().filter(|l| l.contains(".exe:")) {
+        let mib = line
+            .split("shader heap ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<u32>().ok())?;
+        least = Some(least.map_or(mib, |l| l.min(mib)));
+    }
+    least
+}
+
+/// The NVIDIA driver's shader heap for the game's engines ([`heap_engine`], `larp.exe nv-profile`).
 pub fn shader_heap(p: &Paths) -> Check {
     let name = "NVIDIA shader heap (2048 MiB)";
-    match crate::util::run_hidden(&p.larp_exe(), &["nv-profile"]) {
-        Ok((_, text)) => {
-            let mib = text
-                .split("shader heap ")
-                .nth(1)
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(|n| n.parse::<u32>().ok());
-            match mib {
-                Some(m) if m >= 1024 => Check {
-                    name,
-                    state: State::Ok,
-                    detail: format!("{m} MiB for larp.exe"),
-                    fix: Some(Fix::ShaderHeap),
-                },
-                _ => Check {
-                    name,
-                    state: State::Missing,
-                    detail: "not set: prevents Device Lost crashes (needs Administrator once)"
-                        .into(),
-                    fix: Some(Fix::ShaderHeap),
-                },
-            }
-        }
+    let (exe, extra) = heap_engine(p);
+    let args = heap_args(extra, None);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let names = std::iter::once("larp.exe").chain(extra.iter().copied()).collect::<Vec<_>>().join(" and ");
+    match crate::util::run_hidden(&exe, &args) {
+        Ok((_, text)) => match least_heap(&text) {
+            Some(m) if m >= 1024 => Check {
+                name,
+                state: State::Ok,
+                detail: format!("{m} MiB for {names}"),
+                fix: Some(Fix::ShaderHeap),
+            },
+            _ => Check {
+                name,
+                state: State::Missing,
+                detail: format!("not set for {names}: prevents Device Lost crashes (needs Administrator once)"),
+                fix: Some(Fix::ShaderHeap),
+            },
+        },
         Err(e) => Check {
             name,
             state: State::Info,
-            detail: format!("could not run larp.exe: {e}"),
+            detail: format!("could not run {}: {e}", exe.display()),
             fix: Some(Fix::ShaderHeap),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_heap_counts_only_when_every_engine_has_one() {
+        let both = "larp.exe: profile \"Larp (shader heap)\", shader heap 2048 MiB (0x80000000)\nlarp-znver5.exe: profile \"Larp (shader heap)\", shader heap 1024 MiB (0x40000000)\n";
+        assert_eq!(super::least_heap(both), Some(1024));
+        assert_eq!(super::least_heap("larp.exe: profile \"Larp (shader heap)\", shader heap 2048 MiB\nlarp-znver5.exe: no profile\n"), None);
+        assert_eq!(super::least_heap(""), None);
+        assert_eq!(super::heap_args(&["larp-znver5.exe"], Some(2048)), ["nv-profile", "--mb", "2048", "--exe", "larp-znver5.exe"]);
+        assert_eq!(super::heap_args(&[], None), ["nv-profile"]);
     }
 }

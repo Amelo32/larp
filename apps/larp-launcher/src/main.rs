@@ -1101,7 +1101,8 @@ impl App {
                 } else {
                     1024
                 };
-                if util::run_elevated(&self.paths.larp_exe(), &format!("nv-profile --mb {mb}")) {
+                let (exe, extra) = checks::heap_engine(&self.paths);
+                if util::run_elevated(&exe, &checks::heap_args(extra, Some(mb)).join(" ")) {
                     self.message = Some((
                         true,
                         format!(
