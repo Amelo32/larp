@@ -51,6 +51,10 @@ rem Only Streamline frame generation pacing is set, as this build needs it.
 set "LARP_SETTINGS_SET=larpcity"
 set "LARP_FG_BACKEND=streamline"
 
+rem Your own LARP_* settings: env.ini, then user.env, in the Larp folder (one NAME=value
+rem per line, no spaces around "="), read last so they win. Updates never replace them.
+for %%F in (env.ini user.env) do if exist "%LARP_ROOT%\%%F" for /f "usebackq tokens=1,* delims==" %%A in (`findstr /b /i "LARP_" "%LARP_ROOT%\%%F"`) do set "%%A=%%B"
+
 echo Starting Larp (Series X, Xbox Gamepad)...
 echo Game:     %LARP_GAME_DIR%
 echo Mode:     Xbox Gamepad (A/B/X/Y prompts, mouse cursor free)

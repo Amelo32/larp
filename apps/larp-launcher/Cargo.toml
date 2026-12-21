@@ -16,6 +16,7 @@ name = "larp-sign"
 path = "src/bin/larp-sign.rs"
 
 [dependencies]
+larp-core.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
 rfd = "0.18"
 ureq = "3.6"
