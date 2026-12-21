@@ -1044,7 +1044,7 @@ impl App {
                 ui.set_max_width(460.0);
                 ui.heading("Import these saves?");
                 ui.label(format!("{what}, from {}.", from.display()));
-                ui.label(format!("They take the place of this build's saves, with the storage folder beside them (a save needs both). Your current saves and storage are not deleted: they move to {} under the date and time, so you can go back. The other build's folders are only read.", self.paths.data().join("save-backups").display()));
+                ui.label(format!("They take the place of this build's saves, with the storage folder beside them (a save needs both). Your current saves and storage are not deleted: they move to {} under the date and time, so you can go back. The other build's folders are only read.", self.paths.game_data().join("save-backups").display()));
                 ui.horizontal(|ui| {
                     let yes = ui.add_enabled(!self.game_running, egui::Button::new("Import")).clicked();
                     let no = ui.button("Cancel").clicked();
@@ -1059,7 +1059,7 @@ impl App {
                 self.confirm_import = None;
                 if yes {
                     let to = self.paths.title_data();
-                    let backups = self.paths.data().join("save-backups");
+                    let backups = self.paths.game_data().join("save-backups");
                     self.saves_at = long_ago();
                     self.job = Some(Job::spawn(ctx, "Import saves", move |say| {
                         say(format!(
@@ -1387,7 +1387,7 @@ impl App {
         let (own, other, backups, name) = if into_more_better {
             (mb, larpcity, mb_data.join("save-backups"), "LarpCity")
         } else {
-            (larpcity, mb, self.paths.data().join("save-backups"), "larp-more-better")
+            (larpcity, mb, self.paths.game_data().join("save-backups"), "larp-more-better")
         };
         match saves::sync_newer(&own, &other, &backups, &util::stamp()) {
             Ok(Some(done)) => format!("Saves from {name} (saved later): {done} "),

@@ -41,6 +41,10 @@ rem off. Remove that file if it is the suspect.
 rem larp also writes a crash marker before it starts the title; a forced
 rem termination makes the next start of the same executable try Safe Mode
 rem once. An updated executable clears the stale marker.
+rem Your own LARP_* settings: env.ini, then user.env, in the Larp folder (one NAME=value
+rem per line, no spaces around "="), read last so they win. Updates never replace them.
+for %%F in (env.ini user.env) do if exist "%LARP_ROOT%\%%F" for /f "usebackq tokens=1,* delims==" %%A in (`findstr /b /i "LARP_" "%LARP_ROOT%\%%F"`) do set "%%A=%%B"
+
 echo Starting Larp normally first. If it exits with an error, it is started
 echo once more in Safe Mode (no mods, no MFG Unlocker, no frame generation,
 echo windowed, a separate pipeline cache, conservative budgets).

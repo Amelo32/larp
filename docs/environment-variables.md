@@ -43,6 +43,8 @@ In rc.3, override the cap with `LARP_FRAME_RATE=60` in `user.env`, which the lau
 
 The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on that version, set it after the cleanup block in `Larp\bin\launch.ps1` and reapply the edit after updating that script. Running `larp.exe run` directly inherits the shell environment.
 
+In the fork's Windows package (`LarpLauncher.exe` and `scripts\*.bat`), put your overrides in `env.ini` in the `Larp\` folder, one `NAME=value` per line; `user.env` beside it is read after it. Both launchers read them last, so they win, and updates never replace them. This is also where to move the cache and data folders (`LARP_CACHE_DIR`, `LARP_DATA_DIR`); `LarpLauncher.exe` does not take those from variables set in Windows. See [launchers/README.md](launchers/README.md).
+
 Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH`, `LARP_STREAMLINE_DIR`, `LARP_CAPTURE`, `LARP_CONTROLS_INI`, `LARP_SDL_PATH`, `LARP_MFG_UNLOCKER_DLL`) may be quoted, as cmd keeps the quotes of `set LARP_DLSS_PATH="D:\My Games\dlss"`. The quotes and surrounding spaces are left out, and a value with nothing left counts as unset.
 
 A **switch word**: `1`, `on`, `true` and `yes` turn a switch on; `0`, `off`, `false`, `no` and an empty value turn it off. Case, surrounding spaces and one pair of surrounding double quotes are ignored (cmd keeps the space in `set LARP_X=0 && ...` and the quotes in `set LARP_X="0"`). Any other value reads as on, with a warning in the log.

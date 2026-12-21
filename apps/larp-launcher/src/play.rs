@@ -8,12 +8,13 @@ use crate::config::{Config, Console, Controls};
 use crate::hw::Hardware;
 use crate::paths::Paths;
 
-/// The variables the game starts with, by the player's choices and this PC.
-pub fn environment(p: &Paths, cfg: &Config, hw: &Hardware) -> Vec<(&'static str, String)> {
+/// The variables the game starts with, by the player's choices and this PC, then the player's
+/// own from `env.ini` / `user.env` ([`Paths::user_env`]), which take the place of the launcher's.
+pub fn environment(p: &Paths, cfg: &Config, hw: &Hardware) -> Vec<(String, String)> {
     let path = |sub: &std::path::Path| sub.display().to_string();
     let mut env: Vec<(&'static str, String)> = vec![
         ("LARP_CACHE_DIR", path(&p.cache())),
-        ("LARP_DATA_DIR", path(&p.data())),
+        ("LARP_DATA_DIR", path(&p.game_data())),
         ("LARP_DLSS_PATH", path(&p.bin().join("dlss"))),
         ("LARP_FSR_PATH", path(&p.bin().join("fsr"))),
         ("LARP_SHADER_REPLACE", path(&p.bin().join("shader-replace"))),
@@ -80,6 +81,12 @@ pub fn environment(p: &Paths, cfg: &Config, hw: &Hardware) -> Vec<(&'static str,
             ]);
         }
     }
+    let mut env: Vec<(String, String)> = env.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    // Each of the player's names once, its last value, in place of the launcher's.
+    for (k, v) in p.user_env() {
+        env.retain(|(o, _)| *o != k);
+        env.push((k, v));
+    }
     env
 }
 
@@ -134,7 +141,7 @@ pub fn start(
     if crate::util::process_running("larp.exe") {
         return Err("the game is already running".into());
     }
-    for dir in [p.cache(), p.data(), p.logs(), p.root.join("mods")] {
+    for dir in [p.cache(), p.data(), p.game_data(), p.logs(), p.root.join("mods")] {
         let _ = std::fs::create_dir_all(dir);
     }
     let console = match cfg.console {
@@ -168,3 +175,76 @@ pub fn start(
     Ok((child, log))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw::Vendor;
+
+    fn hw() -> Hardware {
+        Hardware {
+            gpu: "test".into(),
+            vendor: Vendor::Nvidia,
+            vram_mb: 16384,
+            ram_gb: 32,
+            threads: 16,
+            cpu: "test".into(),
+            display: (2560, 1440),
+        }
+    }
+
+    fn root(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-launcher-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn get<'a>(env: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+        env.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect()
+    }
+
+    /// Issue 24: the game's cache and data folders set in `env.ini` are the ones it starts with,
+    /// not the launcher's own `cache\` and `data\`.
+    #[test]
+    fn env_ini_folders_and_variables_take_the_place_of_the_launchers() {
+        let dir = root("envini");
+        std::fs::write(
+            dir.join("env.ini"),
+            "\u{feff}# my folders\r\n; another comment\r\n[larp]\r\nLARP_CACHE_DIR = \"D:\\Larp Cache\"\r\nlarp_data_dir=E:\\LarpData\r\nPATH=C:\\nope\r\nLARP_PROMPTS=keys\r\n",
+        )
+        .unwrap();
+        let p = Paths { root: dir.clone() };
+        let env = environment(&p, &Config::default(), &hw());
+        assert_eq!(get(&env, "LARP_CACHE_DIR"), ["\"D:\\Larp Cache\""]);
+        assert_eq!(get(&env, "LARP_DATA_DIR"), ["E:\\LarpData"]);
+        // A launcher value the file does not name stays; one it names is replaced, once.
+        assert_eq!(get(&env, "LARP_DISPLAY_MODE"), ["borderless"]);
+        assert_eq!(get(&env, "LARP_PROMPTS"), ["keys"]);
+        assert!(get(&env, "PATH").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Positive control for the test above: no `env.ini`, the install's own folders.
+    #[test]
+    fn without_env_ini_the_game_uses_the_install_folders() {
+        let dir = root("noenv");
+        let p = Paths { root: dir.clone() };
+        let env = environment(&p, &Config::default(), &hw());
+        assert_eq!(get(&env, "LARP_CACHE_DIR"), [dir.join("cache").display().to_string()]);
+        assert_eq!(get(&env, "LARP_DATA_DIR"), [dir.join("data").display().to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `user.env` is read after `env.ini`: its line wins.
+    #[test]
+    fn user_env_is_read_after_env_ini() {
+        let dir = root("userenv");
+        std::fs::write(dir.join("env.ini"), "LARP_DATA_DIR=E:\\One\n").unwrap();
+        std::fs::write(dir.join("user.env"), "LARP_DATA_DIR=F:\\Two\n").unwrap();
+        let p = Paths { root: dir.clone() };
+        let env = environment(&p, &Config::default(), &hw());
+        assert_eq!(get(&env, "LARP_DATA_DIR"), ["F:\\Two"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
