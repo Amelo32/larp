@@ -5,6 +5,114 @@ Working notes for making larp's translated shaders use an RTX 5080 better. Refer
 section. Rules for changing the translator: `docs/agents/shaders.md` (exact results, `SWITCHES`,
 `sources()`, A/B timing, wave32 and wave64).
 
+## LarpSandwich RTX 50 compiler port (2026-12-21)
+
+The RTX 5080 comparison used the 1.6.8 Sandwich engine and the shader-port build
+(`c434cc9`). GPU queue timestamps include gaps between command lists. The table
+uses the mean of logged windows with at least 3,000 draws per frame.
+
+| Run | Elapsed (s) | Selected windows | Host FPS | Graphics queue (ms/frame) |
+| --- | ---: | ---: | ---: | ---: |
+| 1.6.8, first | 140 | 13 | 30.3 | 22.36 |
+| Port, first | 191 | 13 | 32.1 | 21.67 |
+| Port, second | 301 | 6 | 26.4 | 13.82 |
+| 1.6.8, second | 196 | 30 | 32.4 | 23.20 |
+
+These runs capture different amounts of gameplay and include frame-generation
+changes. The logs do not establish a performance delta. Reported per-shader
+rows also vary with the number of calls and only include the largest entries
+in each window. The timing run covers the shader port alone.
+
+The port keeps Sandwich's Beer RR shader variants and fog guides. Beer already
+passes the current frame's raw reflection rays to RR, including its own
+handling of the GI Ultra, glass and water resolves. The v0.8.0 raw-reflection
+variant uses a separate runtime selector. Its raw sun-shadow route also has
+separate runtime wiring from Sandwich's full-rate RR sun shader. A combined
+path needs a visual comparison across GI levels, water, glass and sun shadows.
+
+Cache impact: FULL for translated shaders. The port changes the shared
+compiler. Static-view promotion stays disabled because the Sandwich runtime
+does not bind the promoted views. This comparison used native NVIDIA wave32;
+AMD wave64 and per-program DXIL changes were not measured.
+
+The v0.8.0 release audit found existing Sandwich support for distant-lamp
+cube-array handling, DLSS mip bias and 16x anisotropic filtering, large pages,
+idle-SR VRAM handling while RR runs, and splitting the oversized scattering
+and trail passes. The compiler merge carries the wide lighting tile and water
+transmission rules. The prerelease also takes the four-way lighting ordering
+change, exact-size DLAA selection and feature reuse checks, and the two
+conservative GPU defaults.
+
+The remainder includes distinct runtime and launch integrations: static
+views, AVX-512 software occlusion culling, PGO, mesh-dispatch reshaping, the
+full live DLSS transition changes, foliage constant caching, the vignette
+bilateral-grid override, water-disturber ordering, and AMD/Intel/Wine RT.
+The prerelease source also takes the mounted-path normalization and
+texture-release changes. Controller/audio/FG fixes were not established as
+equivalent. This comparison did not exercise those changes or the wider
+v0.8.0 settings and launcher migration.
+
+## larp-more-better v0.8.0 vs LarpSandwich: full engine diff (2026-12-21)
+
+v0.7.0-hotfix2 to v0.8.0 changed 445 files (+207k/-40k lines). By line match
+against Sandwich (`tmp-cpu-claude/lmb-audit.tsv`): 79 files already present,
+63 partial, 174 missing, 108 new files absent. Most absent lines are opt-in
+work: native `sga` recording steps, UMA gutting/reverse VA, persistent TLAS,
+async BLAS, lmb's own raw RR chain (`rrraw/*`), hot swap, QA/bench tooling,
+settings inbox, varied weather, and the lmb.toml settings/launcher rewrite.
+
+Default-on changes Sandwich lacks, cheapest first:
+
+- Audio: DSP fast path and silence skip on by default; XMA adaptive wait
+  (replaces a fixed 2 ms poll); 5.1 Side-to-Back remap for Windows Sonic.
+- DualSense: speaker-off fix (#163; the pad-speaker hook is placed even when
+  off, and Jack is never sent explicitly); PS5 haptic feel, Bluetooth haptics.
+- DirectStorage: 4 KiB tail recovery for short RPF pages (mod physics pages),
+  purge-and-retry on ERROR_NO_SYSTEM_RESOURCES.
+- Input: LT no longer taken by auto pad pressure (#232); map cursor back to
+  the pad on stick input; KBM binding migration (#288/#274, entangled).
+- MFG unlocker DLL not loaded on RTX 20/30 (DLSS 0xBAD00004).
+- xmem reservation pruning; relay/land threads above normal.
+- GPU correctness: root-argument cache invalidated on texture/RT write
+  epochs (likely the foliage flicker fix; inferred); view-heap caches keyed
+  by `paging_id` (ABA after heap recreation); RR guides kept out of the alias
+  pool on RR-capable hosts (likely #305; inferred); FG capture epoch and
+  copy pool 8 to 12; water reflection resolve `9a33a94e28209a2f` indirect fix.
+- DLSS/RR: preset F gated on driver 580+; RR bias mask and colour sanitize;
+  RR exposure contract; history reset after 1 s gaps; SR jitter phases.
+- Vignette off: lmb patches the bilateral grid `fd46520032208bed` CB; Sandwich
+  only disables the composite vignette.
+- Samplers: NVIDIA guide LOD bias curve as auto, aniso rules.
+- Larger perf work: AVX-512 software occlusion (larp-recomp; Sandwich's
+  recomp config defaults all off), translator thread priority/largest-first,
+  sharded texture-event readers, heap pass defer-wait, space4 static views,
+  zero-GS rectangles and mesh Z-fold (#4224).
+- Water disturber order (needs larp-loader `jmp_site`, `title_tls_block`);
+  async game saves (xasync refactor); 16:10 outputs (#238).
+- AMD/Intel/Wine only: mesh F16 intrinsic off on AMD, drop RT on unbuilt
+  TLAS, NVAPI RT native/elide off on Wine.
+
+Ported to the 1.6.9-pre.1 branch (agent/claude/sandwich-cpu): DSP defaults,
+XMA adaptive wait, 5.1 remap, relay/land priority, xmem pruning, map cursor,
+DualSense speaker/feel/Bluetooth, DirectStorage short pages and resource
+retry, MFG RTX 20/30 guard, #232, AVX-512 occlusion (default on), BLAS
+position-copy elision keyed on replacements that bind the pool (Sandwich's
+replacements don't, so the copies now go), and the anisotropy rules (not the
+new mip bias curve). Skipped as too invasive for this release: view-heap
+cache rework, NGX FG capture epochs (Streamline is the default backend),
+static views, zero-GS rects, RR mask/exposure, vignette grid, water order.
+
+Sandwich already has: rain fix (set by its launcher's Weather Fix option),
+tree quality, NV heap guard (in its launcher), packfile I/O error handling,
+RR jitter floor 32, idle SR under RR. Its translator thread count and
+DirectStorage staging floor differ on purpose.
+
+Not read: larp-gpu descriptor.rs, descriptor/host.rs, most of host.rs and
+list.rs, heaps, barriers, drivercache, gbuffer, cardmem, directslab, pager,
+wcheap, monitor, t4, sharpen, shader_cache, slfg, xefg, pieces, shadow,
+heapahead; larp-ingame-ui; the lmb settings rewrite. "Inferred" rows rest on
+code comments, not lmb's issue text.
+
 ## Nsight GPU Trace (RTX 5080, 2 frames in play, 2.3 M shader samples, 1,790 shaders)
 
 Read through Nsight's own MCP server (`ngfx-mcp.exe --transport stdio --profile native`, protocol
