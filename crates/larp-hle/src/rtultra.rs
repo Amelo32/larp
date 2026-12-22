@@ -13,7 +13,7 @@
 //! - **Live denoiser preset (`LARP_RT_ULTRA=auto|crisp|max|raw|rr|off`):** off when unset (always-on
 //!   Q3/SR_DESTROY crash guards remain active); `auto`/`crisp`/`max`/`raw`/`rr` opt into tuning.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 
 // Retail build ray-tracing quality table (stride 0x100): High (Q2) and Ultra (Q3) rows.
@@ -375,19 +375,40 @@ unsafe fn guard_q3(base: usize) -> u32 {
     n
 }
 
+/// Serializes [`sync_upscale`]'s read of the tier and write of the upscale byte across its
+/// callers (the `SR_RESET` entry hook on the render thread, the frame update hook and the
+/// settings thread), which are scheduled independently: unserialized, one could read the old
+/// tier, another change it, size the textures and write the new byte, and the first then write
+/// its stale one over it (full-size textures through the half-size upscale: the dot grid). Held
+/// only around those reads and writes: no title call or wait under it (larpcity PR 513's review;
+/// ported from the Amelo32/larp LarpSandwich build).
+static UPSCALE_SYNC: Mutex<()> = Mutex::new(());
+
 unsafe fn sync_upscale(base: usize) {
     if crate::rrtitle::armed() {
         larp_gpu::rrhit::set_full_res_reflections(true);
         return;
     }
     if UPSCALE_OK.load(Relaxed) {
-        unsafe {
-            let tier: i32 = read(base, GI_TIER);
-            let full_res = tier == 3 && q3_ready();
-            write(base, SR_UPSCALE, u8::from(!full_res));
-            larp_gpu::rrhit::set_full_res_reflections(full_res);
-        }
+        // SAFETY (both): `base` is the mapped retail image `install` checked.
+        serialized_upscale(
+            || unsafe { read(base, GI_TIER) },
+            |tier| tier == 3 && q3_ready(),
+            |full_res| {
+                unsafe { write(base, SR_UPSCALE, u8::from(!full_res)) };
+                larp_gpu::rrhit::set_full_res_reflections(full_res);
+            },
+        );
     }
+}
+
+/// Under [`UPSCALE_SYNC`]: the live tier (`read_tier`), whether its reflections are full size
+/// (`full_at`), and what follows from it (`write`), as one step; that answer.
+fn serialized_upscale(read_tier: impl FnOnce() -> i32, full_at: impl FnOnce(i32) -> bool, write: impl FnOnce(bool)) -> bool {
+    let _held = UPSCALE_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    let full = full_at(read_tier());
+    write(full);
+    full
 }
 
 #[repr(C)]
@@ -898,6 +919,44 @@ pub fn frame() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// larpcity PR 513's review: the frame condition reads High and is held up; the GI setting
+    /// moves to Ultra and the reset reads it and writes. The reset's write must come last. The
+    /// frame holds the lock while it signals, so the order is the lock's; the pause only widens
+    /// the window an unserialized version loses.
+    #[test]
+    fn a_stale_tier_read_never_lands_after_the_resets_write() {
+        use std::sync::{Arc, Mutex, mpsc};
+        let tier = Arc::new(AtomicI32::new(2));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (read, go) = mpsc::channel();
+        let frame = {
+            let (tier, writes) = (tier.clone(), writes.clone());
+            std::thread::spawn(move || {
+                serialized_upscale(
+                    || {
+                        let seen = tier.load(Relaxed);
+                        read.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        seen
+                    },
+                    |t| t == 3,
+                    |full| writes.lock().unwrap().push(("frame", full)),
+                )
+            })
+        };
+        go.recv().unwrap();
+        tier.store(3, Relaxed);
+        let reset = {
+            let (tier, writes) = (tier.clone(), writes.clone());
+            std::thread::spawn(move || {
+                serialized_upscale(|| tier.load(Relaxed), |t| t == 3, |full| writes.lock().unwrap().push(("reset", full)))
+            })
+        };
+        assert!(!frame.join().unwrap());
+        assert!(reset.join().unwrap());
+        assert_eq!(*writes.lock().unwrap(), [("frame", false), ("reset", true)]);
+    }
 
     #[test]
     fn the_presets_keep_the_values_in_range() {

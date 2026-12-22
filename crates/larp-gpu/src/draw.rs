@@ -8604,6 +8604,11 @@ impl State {
         if gather.before {
             crate::barriers::sync_wait(list);
         }
+        let fog = if crate::dlss::rr_active() {
+            self.rr_fog_color(p).and_then(|color| crate::dlss::fog::before(list, color))
+        } else {
+            None
+        };
         crate::barriers::mark_dispatch(list, read_only, resource_free);
         if x > crate::indirect::PART && let Some((param, dword)) = p.group_base {
             // More than the host runs in one dimension: in parts.
@@ -8629,6 +8634,9 @@ impl State {
                 self.flicker_batch_cull(list, p, Some([x, y, z]), None);
             }
             self.run_uber(list, Some(p), true, || unsafe { list.list.Dispatch(x, y, z) });
+        }
+        if let Some(fog) = fog {
+            fog.after(list);
         }
         if gather.after {
             crate::barriers::sync_wait(list);
@@ -8662,6 +8670,33 @@ impl State {
         let handle = crate::rrhit::checked_descriptor_handle(*base, dwords, heap_start, heap_end)?;
         let view = crate::descriptor::view_safe(handle, heap.owns_memory())?;
         Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+    }
+
+    /// The scene colour a fog composite ([`crate::dlss::fog::COMPOSITES`]) reads and writes in
+    /// place: the UAV at descriptor 11 of its table (`fog::TABLE_WORD`). `None` for any other
+    /// program, or when the descriptor is not a bound UAV.
+    fn rr_fog_color(&self, pipeline: &HostPipeline) -> Option<This> {
+        use crate::dlss::fog;
+
+        let stage = pipeline.stages.first()?;
+        if !fog::COMPOSITES.contains(&stage.shader.hash.as_str()) {
+            return None;
+        }
+        let word = stage.translated().host.user_data.iter().find(|word| word.index == fog::TABLE_WORD)?;
+        let &handle = self.heaps.first().filter(|&&handle| handle != 0)?;
+        let heap = crate::descriptor::heap(handle as This);
+        let (heap_start, heap_end) = heap.checked_view_bounds()?;
+        let root = self.roots_ref(true).get(usize::from(word.slot))?;
+        let base = match (root, word.root) {
+            (Root::Table(base), RootType::Table) => *base,
+            (Root::Constants(words), RootType::Constants) => heap_start.checked_add(u64::from(*words.get(word.dword as usize)?))?,
+            _ => return None,
+        };
+        let view = crate::rrhit::checked_descriptor_handle(base, fog::COLOR_DWORDS, heap_start, heap_end)?;
+        match crate::descriptor::view_safe(view, heap.owns_memory())? {
+            View::Unordered(resource, _, _) if resource != 0 => Some(resource as This),
+            _ => None,
+        }
     }
 
     fn raw_bind_token(&mut self, p: &HostPipeline, compute: bool) -> crate::rrraw::state::Token {
@@ -14238,6 +14273,11 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        let fog = if kind == DISPATCH && crate::dlss::rr_active() {
+            self.rr_fog_color(p).and_then(|color| crate::dlss::fog::before(list, color))
+        } else {
+            None
+        };
         list.mark_work();
         let raw_gate = if kind == DISPATCH && crate::rrraw::armed() {
             counter.as_ref().zip(p.raw_program()).and_then(|((counter, address), program)| {
@@ -14306,6 +14346,9 @@ impl State {
                 // ExecuteIndirect CONSTANT overwrote `param` on the GPU.
                 self.sent.forget(false, param);
             }
+        }
+        if let Some(fog) = fog {
+            fog.after(list);
         }
         if gather.after {
             crate::barriers::sync_wait(list);

@@ -58,6 +58,8 @@ use crate::object::This;
 
 #[path = "dlss/mask_combine.rs"]
 mod mask_combine;
+#[path = "dlss/fog.rs"]
+pub(crate) mod fog;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
@@ -692,6 +694,7 @@ fn teardown_rr_globals() {
     clear_rr_camera();
     crate::rrdecode::clear();
     crate::rrraw::clear();
+    fog::clear();
     *RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     reset_rr_denoising();
 }
@@ -701,6 +704,7 @@ fn teardown_rr_globals() {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     crate::gbuffer::clear();
+    fog::clear();
     crate::rrhit::invalidate();
     crate::rrhit::clear_camera();
     clear_rr_camera();
@@ -3962,6 +3966,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             } else {
                 None
             };
+            let fog_inputs = rr.then(|| fog::inputs(list, color, render)).flatten();
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, CARD_UPSCALING);
             let (result, reset) = {
@@ -3990,6 +3995,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     );
                 }
                 map.set_resource(c"Color", if rr { rr_color } else { color });
+                if rr {
+                    bind_rr_fog(&map, fog_inputs);
+                }
                 map.set_resource(c"Output", ngx_out);
                 map.set_resource(c"Depth", depth);
                 map.set_resource(c"MotionVectors", vectors);
@@ -4587,6 +4595,14 @@ fn evaluate_with_sr_fallback<T>(
 /// Populates all Ray Reconstruction guide resources and camera pointers on the persistent NGX
 /// parameter map, unconditionally writing `DLSSD.SpecularHitDistance` (to `null_mut()` whenever
 /// the hit-distance guide is disabled or unavailable) so stale bindings never persist (P1-RR1).
+/// The fog guides of this frame, or both entries cleared when the current color has no matching
+/// fog capture (the persistent map would otherwise keep an older frame's pair).
+fn bind_rr_fog(map: &Map, inputs: Option<[*mut c_void; 2]>) {
+    let [before, after] = inputs.unwrap_or([std::ptr::null_mut(); 2]);
+    map.set_resource(c"DLSSD.ColorBeforeFog", before);
+    map.set_resource(c"DLSSD.ColorAfterFog", after);
+}
+
 fn bind_rr_guide_params(
     map: &Map,
     guides: [*mut c_void; 3],
@@ -5588,6 +5604,14 @@ mod rr_tests {
         bind_rr_guide_params(&map, guides, tex_c, true, true, &camera);
         bind_rr_guide_params(&map, guides, tex_c, false, true, &camera);
         assert_eq!(fake.entries.get("DLSSD.SpecularHitDistance").copied(), Some(0));
+
+        // Fog guides: a frame's pair is bound; a frame without one clears both entries.
+        bind_rr_fog(&map, Some([tex_a, tex_b]));
+        assert_eq!(fake.entries.get("DLSSD.ColorBeforeFog").copied(), Some(tex_a as usize));
+        assert_eq!(fake.entries.get("DLSSD.ColorAfterFog").copied(), Some(tex_b as usize));
+        bind_rr_fog(&map, None);
+        assert_eq!(fake.entries.get("DLSSD.ColorBeforeFog").copied(), Some(0));
+        assert_eq!(fake.entries.get("DLSSD.ColorAfterFog").copied(), Some(0));
     }
 
     #[test]
