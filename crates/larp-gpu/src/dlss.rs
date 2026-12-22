@@ -2223,6 +2223,8 @@ struct Context {
     rr_feature: Mutex<FeatureSlot>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
+    /// The last Ray Reconstruction picture, for a brief miss ([`RrPicture`]).
+    last_rr: Mutex<Option<RrPicture>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -2389,6 +2391,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
+        last_rr: Mutex::new(None),
         fsr,
         xess,
         rr: upscaler == DLSS_RR,
@@ -3738,7 +3741,23 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         let mut rr_decode_why: Option<&'static str> = None;
         let mut raw_hit_recorded = false;
         let sharpened = crate::sharpen::prepare(list, out, upscale, ctx.flags & FFX_HDR != 0, !crate::nr::on());
-        let evaluated = sharpened.evaluate(list, |ngx_out| evaluate_with_sr_fallback(try_rr, |rr| {
+        // Decided before the sharpening pass: a hold evaluates nothing, and an
+        // empty result from inside it would switch sharpening to its copy path.
+        let held = active_rr && !try_rr && {
+            let last = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
+            last.is_some_and(|last| {
+                let rr_live = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
+                let sr_resident = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
+                last.can_hold(u64::from(rr_hold_frames()), dispatch, crate::queue::presented(), out as usize, rr_live, sr_resident, reset)
+            })
+        };
+        if held {
+            let n = RR_HELD.fetch_add(1, Relaxed) + 1;
+            if n <= 5 || n.is_multiple_of(100) {
+                tracing::info!(held = n, why = ?rr_why, "DLSS: kept the last Ray Reconstruction picture for a brief miss (LARP_RR_HOLD_FRAMES)");
+            }
+        }
+        let evaluated = if held { None } else { sharpened.evaluate(list, |ngx_out| evaluate_with_sr_fallback(try_rr, |rr| {
             let wanted_preset = current_preset(ngx, rr);
             let (feature, old, recreate) = {
                 let mut slot = feature_slot(rr, &ctx.feature, &ctx.rr_feature)
@@ -4044,9 +4063,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 crate::barriers::compute_uav(list);
             }
             healthy
-        }));
+        })) };
         let rr_why = rr_why.or(rr_decode_why);
-        if active_rr && (rr_why.is_some() || evaluated.is_some_and(|(rr, _)| rr)) {
+        if active_rr && !held && (rr_why.is_some() || evaluated.is_some_and(|(rr, _)| rr)) {
             rr_fell_back(rr_why);
         }
         // Restore the reactive mask to the title's state before sharpening/FG.
@@ -4067,6 +4086,8 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 note_rr_evaluated(rr);
             }
             if rr {
+                *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(RrPicture { dispatch, present: crate::queue::presented(), output: out as usize });
                 let room = sr_room_now(render, upscale);
                 idle_sr = detach_idle_sr(&ctx.feature, &SR_BACKOFF, sr_idle_release_on(), room, dispatch)
                     .map(|(feature, idle_frames)| (feature, idle_frames, room == SrRoom::Pressed));
@@ -4577,6 +4598,44 @@ fn handle_rrdecode_error(
     }
 }
 
+/// `LARP_RR_HOLD_FRAMES`: how many dispatches after the last Ray
+/// Reconstruction picture a brief guide miss keeps that picture instead of
+/// upscaling with Super Resolution, while SR is released (default 8, 0 off,
+/// at most 60). Ported from VODKA v0.9.0 8ba2f2c (@ryacos, skuza/vodka#4202).
+fn rr_hold_frames() -> u32 {
+    static FRAMES: OnceLock<u32> = OnceLock::new();
+    *FRAMES.get_or_init(|| parse_rr_hold_frames(std::env::var("LARP_RR_HOLD_FRAMES").ok().as_deref()))
+}
+
+fn parse_rr_hold_frames(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(8).min(60)
+}
+
+static RR_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Where and when Ray Reconstruction last made the output.
+#[derive(Clone, Copy, Debug)]
+struct RrPicture {
+    dispatch: u64,
+    present: u64,
+    output: usize,
+}
+
+impl RrPicture {
+    /// A guide miss right after an RR picture, with SR released (making it
+    /// again is a hitch, and its picture differs), keeps the last picture.
+    /// Never across a reset or another output, and never for more than two
+    /// presents: a loading screen presents many frames between dispatches.
+    fn can_hold(self, hold: u64, dispatch: u64, present: u64, output: usize, rr_live: bool, sr_resident: bool, reset: bool) -> bool {
+        rr_live
+            && !sr_resident
+            && !reset
+            && output == self.output
+            && dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=hold).contains(&gap))
+            && present.checked_sub(self.present).is_some_and(|gap| gap <= 2)
+    }
+}
+
 fn evaluate_with_sr_fallback<T>(
     rr: bool,
     mut attempt: impl FnMut(bool) -> Option<T>,
@@ -4847,6 +4906,26 @@ mod tests {
         assert_eq!(rendered(5120, 1440, f64::from(2.0f32 / 3.0)), (3408, 960));
         assert_eq!(rendered(5120, 1440, f64::from(0.58f32)), (2976, 832));
         assert_eq!(rendered(5120, 1440, 0.5), (2560, 720));
+    }
+
+    #[test]
+    fn rr_miss_hold_only_takes_short_misses_while_sr_is_released() {
+        let last = super::RrPicture { dispatch: 100, present: 200, output: 1 };
+        assert!(last.can_hold(8, 101, 201, 1, true, false, false));
+        assert!(last.can_hold(8, 102, 202, 1, true, false, false));
+        assert!(!last.can_hold(8, 103, 203, 1, true, false, false), "three presents since the picture");
+        assert!(!last.can_hold(60, 101, 410, 1, true, false, false), "a loading screen in between");
+        assert!(!last.can_hold(8, 109, 201, 1, true, false, false), "past the dispatch limit");
+        assert!(!last.can_hold(0, 101, 201, 1, true, false, false), "0 turns it off");
+        assert!(!last.can_hold(8, 100, 200, 1, true, false, false), "the same dispatch");
+        assert!(!last.can_hold(8, 101, 201, 2, true, false, false), "another output");
+        assert!(!last.can_hold(8, 101, 201, 1, false, false, false), "no RR feature");
+        assert!(!last.can_hold(8, 101, 201, 1, true, true, false), "SR resident: it upscales as before");
+        assert!(!last.can_hold(8, 101, 201, 1, true, false, true), "a reset");
+        assert_eq!(super::parse_rr_hold_frames(None), 8);
+        assert_eq!(super::parse_rr_hold_frames(Some(" 0 ")), 0);
+        assert_eq!(super::parse_rr_hold_frames(Some("500")), 60);
+        assert_eq!(super::parse_rr_hold_frames(Some("x")), 8);
     }
 
     #[test]
