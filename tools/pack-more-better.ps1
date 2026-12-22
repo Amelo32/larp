@@ -6,7 +6,10 @@
 # replaces what the fork's larp-more-better branch builds:
 #   bin\larp.exe         dist profile,           RUSTFLAGS=-C target-cpu=x86-64-v3
 #   bin\larp-znver5.exe  release-znver5 profile, RUSTFLAGS=-C target-cpu=znver5
-# Its own larp-launcher.exe stays: it identifies the engine by bin\version.json, not by the exes.
+#   larp-launcher.exe    with -LauncherExe only: release profile of the branch's launcher\ workspace,
+#                        built from a checkout without CRLF conversion (core.autocrlf=false), as it
+#                        checks signed data it embeds; otherwise its own launcher stays (it identifies
+#                        the engine by bin\version.json, not by the exes).
 # bin\BUILD.txt and bin\SHA256SUMS.txt get the new exes' SHA-256 (and BUILD.txt's), and FORK.txt
 # says what the fork changed and where its source is. Every other file stays byte for byte.
 #
@@ -23,6 +26,7 @@ param(
     [Parameter(Mandatory)] [string]$Original,
     [Parameter(Mandatory)] [string]$ZenExe,
     [Parameter(Mandatory)] [string]$V3Exe,
+    [string]$LauncherExe,
     [Parameter(Mandatory)] [string]$Tag,
     [Parameter(Mandatory)] [string]$Commit,
     [Parameter(Mandatory)] [string]$Branch,
@@ -47,6 +51,7 @@ $replaced = @{
     'bin/larp.exe'        = [IO.File]::ReadAllBytes((Resolve-Path $V3Exe))
     'bin/larp-znver5.exe' = [IO.File]::ReadAllBytes((Resolve-Path $ZenExe))
 }
+if ($LauncherExe) { $replaced['larp-launcher.exe'] = [IO.File]::ReadAllBytes((Resolve-Path $LauncherExe)) }
 $sha = [Security.Cryptography.SHA256]::Create()
 function Hex([byte[]]$b) { -join ($sha.ComputeHash($b) | ForEach-Object { $_.ToString('x2') }) }
 
