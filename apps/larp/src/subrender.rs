@@ -2699,6 +2699,50 @@ extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     result
 }
 
+/// The lighting phase's reflection-ray lighting, called at `0x15b62eb`.
+const REFLECTION_LIGHTING_RVA: usize = 0x0359_A320;
+
+/// Part B's waits at the reflection lighting (`0x15b62eb`), also counted in
+/// `LIGHT_PROF_B_WAIT_US` (`LARP_LIGHTING_PROF`).
+static LIGHT_PROF_REFLECTION_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Replaces `0x15b62eb: call 0x359a320`, which lights the reflection rays. It takes
+/// no arguments and the title ignores what it returns.
+///
+/// The first bind of a global block in a frame runs the block's setter on the
+/// binding thread's context. For the reflection block (`0x2F`) the title makes that
+/// bind from Part A / A2 (`0x358f643`, called from `0x15b5723`), long before Part B's
+/// first one inside `0x359a320`. Part B's wait at `0x15b6207` keeps that order only
+/// with a mirror on screen: `0x15b61f4` jumps past it otherwise. The setter could
+/// then run in the middle of Part B's pass and replace views bound there: the night
+/// glass flicker. Part A / A2 signals `PAST_46` after its bind, or when it exits.
+/// Ported from VODKA (skuza-oss/vodka 7de8424a4, #5123, traced by @Baboi2).
+extern "system" fn light_at_62eb() -> u64 {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + REFLECTION_LIGHTING_RVA` is the byte-verified target of this call.
+    let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(base + REFLECTION_LIGHTING_RVA) };
+    reflection_lighting_in_order(lighting_prof_enabled(), || f())
+}
+
+/// Runs `run`, in Part B only once Part A / A2 is past its bind of the reflection
+/// block ([`light_wait_past_46`], which returns for a stale epoch). With `prof`,
+/// adds the wait to [`LIGHT_PROF_REFLECTION_WAIT_US`].
+#[inline]
+fn reflection_lighting_in_order(prof: bool, run: impl FnOnce() -> u64) -> u64 {
+    if TLS_LIGHT_ROLE.with(|c| c.get()) != 2 {
+        return run();
+    }
+    if !prof {
+        light_wait_past_46();
+        return run();
+    }
+    let blocked = TLS_B_BLOCKED_US.with(|c| c.get());
+    light_wait_past_46();
+    let waited = TLS_B_BLOCKED_US.with(|c| c.get()).saturating_sub(blocked);
+    LIGHT_PROF_REFLECTION_WAIT_US.fetch_add(waited, Ordering::Relaxed);
+    run()
+}
+
 /// Replaces `0x15b644a: call 0x369a50` (`Marker 0x4e`). In 2-way mode, Part B
 /// waits for `PART_A_DONE`; in 3-way mode, Part C syncs at `0x15b63b4` via
 /// `LARP_LIGHTING_3WAY_SYNC` (default `none`).
@@ -3093,8 +3137,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                     let c_ms = LIGHT_PROF_C_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let wb_ms = LIGHT_PROF_B_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let wc_ms = LIGHT_PROF_C_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+                    let wr_ms = LIGHT_PROF_REFLECTION_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     tracing::info!(
-                        "LIGHTING_SPLIT_PROF (120fr): partA1={a_ms:.2}ms partA2={a2_ms:.2}ms partB={b_ms:.2}ms(wait={wb_ms:.2}ms) partC={c_ms:.2}ms(wait4e={wc_ms:.2}ms)"
+                        "LIGHTING_SPLIT_PROF (120fr): partA1={a_ms:.2}ms partA2={a2_ms:.2}ms partB={b_ms:.2}ms(wait={wb_ms:.2}ms) partC={c_ms:.2}ms(wait4e={wc_ms:.2}ms) reflection62eb(waitB={wr_ms:.2}ms)"
                     );
                 }
             }
@@ -3231,6 +3276,8 @@ fn install_lpt_scheduler(s: &Subrender, base: usize, threads: usize) {
             const AT_49B_OLD: [u8; 5] = [0xE8, 0x04, 0x23, 0xCE, 0x01];
             const AT_63B4_OLD: [u8; 5] = [0xE8, 0x27, 0xBF, 0xD1, 0x03];
             const AT_4E_OLD: [u8; 5] = [0xE8, 0x01, 0x36, 0xDB, 0xFE];
+            // `call 0x359a320` (reflection lighting): 0x15b62f0 + 0x01fe4030.
+            const AT_62EB_OLD: [u8; 5] = [0xE8, 0x30, 0x40, 0xFE, 0x01];
 
             let h1 = larp_loader::call_site(base + 0x015B_4B71, &AT_3F_OLD, larp_light_at_3f as *const () as usize);
             let h2 = larp_loader::call_site(base + 0x015B_58AE, &AT_47_OLD, light_at_47 as *const () as usize);
@@ -3240,6 +3287,10 @@ fn install_lpt_scheduler(s: &Subrender, base: usize, threads: usize) {
             match (&free_ok, h1, h2, h3, h4, h5) {
                 (Ok(()), Ok(()), Ok(()), Ok(()), Ok(()), Ok(())) => {
                     SPLIT_INSTALLED.store(true, Ordering::Release);
+                    // Part B's wait before the reflection lighting (night glass flicker).
+                    if let Err(e) = larp_loader::call_site(base + 0x015B_62EB, &AT_62EB_OLD, light_at_62eb as *const () as usize) {
+                        tracing::warn!("lighting split: reflection lighting order hook not placed ({e:?}); night glass may flicker");
+                    }
                     let h6 = larp_loader::call_site(base + 0x015B_5C14, &AT_48_OLD, light_at_48 as *const () as usize);
                     let h7 = larp_loader::call_site(base + 0x015B_63B4, &AT_63B4_OLD, larp_light_at_63b4 as *const () as usize);
                     if h6.is_ok() && h7.is_ok() {
@@ -4039,9 +4090,77 @@ mod tests {
         }
     }
 
+    /// Held by every test that drives the lighting split's static sync primitives.
+    static LIGHT_SYNC_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Part B waits for `PAST_46` before the reflection lighting (`0x15b62eb`), with
+    /// or without a mirror on screen; no other part waits there; a stale epoch
+    /// never waits (night glass flicker, VODKA #5123).
+    #[test]
+    fn only_part_b_waits_for_part_a_before_the_reflection_lighting() {
+        let _one = LIGHT_SYNC_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        fn part(role: u8, epoch: u64, prof: bool) -> (std::sync::mpsc::Receiver<u64>, std::thread::JoinHandle<()>) {
+            let (said, heard) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                TLS_LIGHT_ROLE.with(|c| c.set(role));
+                TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+                let got = reflection_lighting_in_order(prof, || 7);
+                TLS_LIGHT_ROLE.with(|c| c.set(0));
+                said.send(got).unwrap();
+            });
+            (heard, thread)
+        }
+        let soon = std::time::Duration::from_millis(80);
+        let late = std::time::Duration::from_secs(10);
+
+        for prof in [false, true] {
+            // Part B arrives first (no mirror, so nothing held it at 0x15b6207): it
+            // runs the reflection lighting only after Part A's PAST_46.
+            let epoch = light_sync_reset(true);
+            let (heard, thread) = part(2, epoch, prof);
+            assert!(heard.recv_timeout(soon).is_err(), "Part B must wait for Part A's bind");
+            light_signal_past_46();
+            assert_eq!(heard.recv_timeout(late).expect("Part B goes on after PAST_46"), 7);
+            thread.join().unwrap();
+
+            // Part A ending without its marker releases it too.
+            let epoch = light_sync_reset(true);
+            let (heard, thread) = part(2, epoch, prof);
+            assert!(heard.recv_timeout(soon).is_err());
+            light_signal_part_a_done();
+            assert_eq!(heard.recv_timeout(late).expect("released at Part A's exit"), 7);
+            thread.join().unwrap();
+
+            // Unsplit (0), Part A (1), Part C (3) and Part A2 (4) never wait here.
+            let epoch = light_sync_reset(true);
+            for role in [0, 1, 3, 4] {
+                let (heard, thread) = part(role, epoch, prof);
+                assert_eq!(heard.recv_timeout(late).expect("only Part B waits"), 7, "role {role}");
+                thread.join().unwrap();
+            }
+            assert!(!PAST_46_FAST.load(Ordering::Acquire), "no part signalled for another");
+
+            // A Part B of an earlier frame returns at once, and one made stale while
+            // it waits returns at the next frame's reset.
+            let old = light_sync_reset(true);
+            let _now = light_sync_reset(true);
+            let (heard, thread) = part(2, old, prof);
+            assert_eq!(heard.recv_timeout(late).expect("stale epoch returns"), 7);
+            thread.join().unwrap();
+            let epoch = light_sync_reset(true);
+            let (heard, thread) = part(2, epoch, prof);
+            assert!(heard.recv_timeout(soon).is_err());
+            light_sync_reset(true);
+            assert_eq!(heard.recv_timeout(late).expect("made stale while waiting"), 7);
+            thread.join().unwrap();
+        }
+        light_sync_release_all();
+    }
+
     /// One test: the cases share the lighting split's static sync primitives.
     #[test]
     fn four_way_part_c_waits_for_part_a1_and_never_deadlocks() {
+        let _one = LIGHT_SYNC_TEST.lock().unwrap_or_else(|e| e.into_inner());
         fn waiter(epoch: u64) -> (std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
             let (said, heard) = std::sync::mpsc::channel();
             let thread = std::thread::spawn(move || {
