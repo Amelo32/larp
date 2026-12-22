@@ -14,7 +14,7 @@
 //!   Q3/SR_DESTROY crash guards remain active); `auto`/`crisp`/`max`/`raw`/`rr` opt into tuning.
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 
 // Retail build ray-tracing quality table (stride 0x100): High (Q2) and Ultra (Q3) rows.
 const Q2: usize = 0x06B4_D960;
@@ -527,7 +527,56 @@ unsafe fn write_q3_row(base: usize, reset_clamp: bool) {
     }
 }
 
+/// The reflections' two tile lists, three objects each (buffers, then views): the title's
+/// first and second slot sets. Ported from VODKA v0.9.0 f00685b (@man4red, @HabibX34,
+/// skuza/vodka#5189, #5188).
+///
+/// At GI Ultra the reflections run at full resolution and the title points the second list
+/// at the first list's objects, dropping its own. Leaving Ultra, it finds the second list
+/// filled and makes nothing, so both lists share objects and the reflections break into
+/// squares. At the reset, a second slot that shares gets back the object it held before
+/// (or 0, so the title makes one); the object a second slot holds is kept for that.
+const TILE_LISTS: [(usize, usize); 2] = [(TILE_BUF_B, TILE_BUF_A), (TILE_VIEW_B, TILE_VIEW_A)];
+const TILE_KINDS: usize = 3;
+static OWN_TILES: [[AtomicU64; TILE_KINDS]; 2] = [const { [const { AtomicU64::new(0) }; TILE_KINDS] }; 2];
+static TILES_SEPARATED: AtomicU32 = AtomicU32::new(0);
+
+/// Before the title's reflection setup: gives each second slot that shares the first one's
+/// object its own back, then keeps what each second slot holds of its own. Returns how many
+/// slots were separated.
+fn separate_tiles(lists: [(&[AtomicU64; TILE_KINDS], &[AtomicU64; TILE_KINDS]); 2], own: &[[AtomicU64; TILE_KINDS]; 2]) -> u32 {
+    let mut separated = 0;
+    for ((first, second), own) in lists.into_iter().zip(own) {
+        for ((a, b), own) in first.iter().zip(second).zip(own) {
+            let shared = a.load(Relaxed);
+            if shared != 0 && b.load(Relaxed) == shared {
+                b.store(own.swap(0, Relaxed), Relaxed);
+                separated += 1;
+            }
+            let held = b.load(Relaxed);
+            own.store(if held != shared { held } else { 0 }, Relaxed);
+        }
+    }
+    separated
+}
+
+/// The title destroyed the reflections' objects: none kept is the title's any more.
+fn forget_own_tiles(own: &[[AtomicU64; TILE_KINDS]; 2]) {
+    own.iter().flatten().for_each(|o| o.store(0, Relaxed));
+}
+
+/// # Safety
+/// `base` is the mapped title image (the tile slots are 8-byte aligned title data).
+unsafe fn separate_title_tiles(base: usize) {
+    let slots = |rva: usize| unsafe { &*((base + rva) as *const [AtomicU64; TILE_KINDS]) };
+    let n = separate_tiles(TILE_LISTS.map(|(first, second)| (slots(first), slots(second))), &OWN_TILES);
+    if n != 0 && TILES_SEPARATED.fetch_add(1, Relaxed) < 4 {
+        tracing::info!(slots = n, "RT Ultra: reflection tile lists separated after GI Ultra (VODKA #5189)");
+    }
+}
+
 unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
+    unsafe { separate_title_tiles(BASE.load(Relaxed)) };
     if crate::rrtitle::armed() {
         return unsafe { on_sr_reset_armed(BASE.load(Relaxed)) };
     }
@@ -561,6 +610,7 @@ unsafe extern "C" fn on_sr_frame_update(_regs: *mut larp_loader::callhook::Regs)
 
 unsafe extern "C" fn on_sr_destroy(_regs: *mut larp_loader::callhook::Regs) {
     let base = BASE.load(Relaxed);
+    forget_own_tiles(&OWN_TILES);
     let mut cleared = 0;
     unsafe {
         for (a, b) in [(TILE_BUF_A, TILE_BUF_B), (TILE_VIEW_A, TILE_VIEW_B)] {
@@ -919,6 +969,80 @@ pub fn frame() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Slots = [AtomicU64; TILE_KINDS];
+
+    /// The title's setup as VODKA's test models it: an empty slot gets a new object, except
+    /// the second list at full resolution, which takes the first list's objects.
+    fn title_setup(first: &Slots, second: &Slots, full: bool, next: &AtomicU64) {
+        for (a, b) in first.iter().zip(second) {
+            for slot in [a, b] {
+                if slot.load(Relaxed) == 0 && !(full && std::ptr::eq(slot, b)) {
+                    slot.store(next.fetch_add(0x10, Relaxed), Relaxed);
+                }
+            }
+            if full {
+                b.store(a.load(Relaxed), Relaxed);
+            }
+        }
+    }
+
+    fn values(s: &Slots) -> [u64; TILE_KINDS] {
+        s.each_ref().map(|v| v.load(Relaxed))
+    }
+
+    #[test]
+    fn the_second_tile_list_gets_its_own_objects_back_after_gi_ultra() {
+        let slots = || [const { AtomicU64::new(0) }; TILE_KINDS];
+        let (first, second, unused, next) = (slots(), slots(), slots(), AtomicU64::new(0x100));
+        let own = [const { [const { AtomicU64::new(0) }; TILE_KINDS] }; 2];
+        let reset = |full| {
+            let n = separate_tiles([(&first, &second), (&unused, &unused)], &own);
+            title_setup(&first, &second, full, &next);
+            n
+        };
+        assert_eq!(reset(false), 0);
+        let (a, b) = (values(&first), values(&second));
+        assert!(a.iter().all(|v| !b.contains(v)));
+        for _ in 0..3 {
+            // Into Ultra: the title shares; the second list's objects are kept aside.
+            assert_eq!(reset(true), 0);
+            assert_eq!(values(&second), a);
+            // Ultra again: still shared, nothing lost.
+            assert_eq!(reset(true), 3);
+            assert_eq!(values(&second), a);
+            // Out of Ultra: the second list has its own objects again, none made anew.
+            assert_eq!(reset(false), 3);
+            assert_eq!((values(&first), values(&second)), (a, b));
+        }
+        assert_eq!(next.load(Relaxed), 0x100 + 6 * 0x10, "no object was made beyond the first six");
+        // The title destroyed them: none is given back after that.
+        forget_own_tiles(&own);
+        assert!(own.iter().flatten().all(|o| o.load(Relaxed) == 0));
+    }
+
+    #[test]
+    fn a_start_at_gi_ultra_gets_a_second_tile_list_when_leaving_it() {
+        let slots = || [const { AtomicU64::new(0) }; TILE_KINDS];
+        let (first, second, unused, next) = (slots(), slots(), slots(), AtomicU64::new(0x100));
+        let own = [const { [const { AtomicU64::new(0) }; TILE_KINDS] }; 2];
+        let reset = |full| {
+            let n = separate_tiles([(&first, &second), (&unused, &unused)], &own);
+            title_setup(&first, &second, full, &next);
+            n
+        };
+        assert_eq!(reset(true), 0);
+        assert_eq!(reset(false), 3);
+        assert!(first.iter().zip(&second).all(|(a, b)| a.load(Relaxed) != b.load(Relaxed)));
+    }
+
+    #[test]
+    fn the_tile_slots_are_three_objects_apart() {
+        let mut at = TILE_LISTS.map(|(a, b)| [a, b]).concat();
+        at.sort_unstable();
+        assert!(at.iter().all(|a| a % 8 == 0));
+        assert!(at.windows(2).all(|w| w[1] - w[0] >= TILE_KINDS * 8));
+    }
 
     /// larpcity PR 513's review: the frame condition reads High and is held up; the GI setting
     /// moves to Ultra and the reset reads it and writes. The reset's write must come last. The
