@@ -228,6 +228,8 @@ registry! {
         AimVignette, "graphics", "aim_vignette", "Aim vignette", Restart, UserPersonal, Kind::Bool, "on", Engine("LARP_AIM_VIGNETTE");
         Heatwave, "graphics", "heatwave", "Heatwave", Restart, Quality, Kind::Bool, "on", Engine("LARP_SKIP_PIPELINES");
         ViewDistance, "graphics", "view_distance", "View distance", Restart, Quality, floats(&[0.75, 1.0, 1.25, 1.5]), "1", Engine("LARP_LOD_SCALE_DEFAULT");
+        VehicleDetail, "graphics", "vehicle_detail", "Vehicle detail", Restart, Quality, choices!("default", "low", "high", "ultra"), "default", Backend::LauncherOnly;
+        TextureDistance, "graphics", "texture_distance", "Texture distance", Restart, Quality, choices!("default", "1.5", "2", "4"), "default", Backend::LauncherOnly;
         SoftShadows, "graphics", "soft_shadows", "Soft shadows", Restart, Quality, INHERITED_QUALITY, "default", block(0x5AC, I32);
         LodScale, "graphics", "lod_scale", "Object detail distance", Restart, Quality, LOD_SCALE, "default", block(0x524, F32);
         Aniso16, "graphics", "aniso_16", "16x anisotropic filtering", Restart, Quality, Kind::Bool, "on", Engine("LARP_ANISO_16");

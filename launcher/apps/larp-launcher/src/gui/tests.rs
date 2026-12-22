@@ -311,6 +311,30 @@ fn same_cache_epoch_or_shader_hash_keeps_the_cache_and_says_so_once() -> Result<
 }
 
 #[test]
+fn a_distance_row_takes_over_the_raw_values_it_covers() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut app = app(d.path())?;
+    app.save_now("Hand-set raw values", |cfg| {
+        ROWS[key("vehicle_hd_count")].set(cfg, "8");
+        ROWS[key("tex_lod_scale_buildings")].set(cfg, "2");
+        ROWS[key("lighting_quality")].set(cfg, "high");
+        Ok(())
+    })?;
+    app.save_now("Vehicle detail and texture distance", |cfg| {
+        ROWS[key("vehicle_detail")].set(cfg, "high");
+        ROWS[key("texture_distance")].set(cfg, "4");
+        Ok(())
+    })?;
+    let doc = saved(&app)?.document();
+    assert_eq!(doc.get("graphics", "vehicle_detail").and_then(|v| v.scalar_text()).as_deref(), Some("high"));
+    assert_eq!(doc.get("graphics", "texture_distance").and_then(|v| v.scalar_text()).as_deref(), Some("4"));
+    assert!(doc.get("raw_block", "vehicle_hd_count").is_none(), "the row covers it now");
+    assert!(doc.get("raw_block", "tex_lod_scale_buildings").is_none(), "the row covers it now");
+    assert!(doc.get("raw_block", "lighting_quality").is_some(), "values no row covers stay");
+    Ok(())
+}
+
+#[test]
 fn memory_and_prewarm_rows_persist_all_engine_choices() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut app = app(d.path())?;

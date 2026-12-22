@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod distance;
 pub mod lock;
 pub mod pipeline;
 pub mod presets;

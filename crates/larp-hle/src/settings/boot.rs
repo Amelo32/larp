@@ -42,9 +42,19 @@ pub struct RawStamp {
     pub value: f64,
 }
 
-/// The `[raw_block]` entries of `doc` that name a known field with an accepted value.
+/// The `[raw_block]` entries of `doc` that name a known field with an accepted value, and the
+/// values the Vehicle detail and Texture distance rows give the ones `[raw_block]` leaves out.
 pub fn raw_stamps(doc: &LmbDoc) -> Vec<RawStamp> {
-    RAW_BLOCK_REGISTRY.iter().filter_map(|raw| raw_stamp(raw, &doc.get("raw_block", raw.key)?.scalar_text()?)).collect()
+    RAW_BLOCK_REGISTRY
+        .iter()
+        .filter_map(|raw| {
+            let text = match doc.get("raw_block", raw.key) {
+                Some(value) => value.scalar_text()?,
+                None => larp_settings_core::distance::raw_value(doc, raw.key)?,
+            };
+            raw_stamp(raw, &text)
+        })
+        .collect()
 }
 
 fn raw_stamp(raw: &'static RawBlockDef, text: &str) -> Option<RawStamp> {
@@ -933,6 +943,21 @@ mod tests {
         let env = pipeline_env(&effective, Path::new("."), None);
         assert!(env.contains(&("LARP_UPSCALER", "off".to_owned())), "{env:?}");
         assert!(env.contains(&("LARP_DLSS_NR", "0".to_owned())), "{env:?}");
+    }
+
+    #[test]
+    fn the_distance_rows_stamp_what_raw_block_leaves_out_and_a_hand_set_value_wins() {
+        let doc = LmbDoc::parse(
+            "[graphics]\nvehicle_detail = \"ultra\"\ntexture_distance = \"4\"\n\n[raw_block]\nvehicle_hd_count = \"2\"\n",
+        );
+        let stamps = raw_stamps(&doc);
+        let value = |key: &str| stamps.iter().find(|s| s.key == key).map(|s| s.value);
+        assert_eq!(value("vehicle_hd_count"), Some(2.0), "the hand-set count wins");
+        assert_eq!(value("vehicle_lod_bias"), Some(-0.5));
+        assert_eq!(value("tex_lod_scale_slod4"), Some(128.0));
+        assert_eq!(value("tex_lod_scale_mat_high"), Some(1.0));
+        assert_eq!(stamps.len(), 2 + 13, "{stamps:?}");
+        assert!(raw_stamps(&LmbDoc::parse("[graphics]\nvehicle_detail = \"default\"\n")).is_empty());
     }
 
     #[test]

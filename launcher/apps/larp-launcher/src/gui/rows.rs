@@ -111,6 +111,15 @@ fn about(key: &str) -> &'static str {
         "ds_ps5_feel" => {
             "Uses PS5 engine and shake tuning on PlayStation DualSense controllers only. Auto leaves Xbox controllers on stock Xbox rumble."
         }
+        "view_distance" => {
+            "How far buildings, props and cars keep their detailed models. Costs GPU time, more so in busy streets. Car models have their own row, Vehicle detail."
+        }
+        "vehicle_detail" => {
+            "How many cars get their full model at once and how far away they keep it: Low 1, Default the game's own 2, High 4, Ultra 8 with a longer distance. Costs GPU time in traffic. Sets the advanced vehicle detail bias and high-detail vehicles."
+        }
+        "texture_distance" => {
+            "How far away textures stay sharp, as a multiple of the game's own distances (4 is the most each allows). Uses video memory, not GPU time: keep the F9 panel's VRAM under the card's budget. Sets all 13 advanced texture distance values."
+        }
         "rt_gi_ultra" => {
             "Higher-quality ray-traced indirect light, the bounce lighting in shade and interiors. Costs GPU time and video memory, so it suits high-end cards."
         }
@@ -272,6 +281,12 @@ impl Row {
                 _ => raw.into(), // The shared migration normalizes the on-disk type.
             };
             doc.set(section, key, value);
+            // The row now sets the raw values it covers: drop the ones set by hand.
+            if section == "graphics" {
+                for covered in larp_settings_core::distance::covered(key) {
+                    doc.remove("raw_block", covered);
+                }
+            }
         });
     }
 
