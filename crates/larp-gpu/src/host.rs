@@ -23733,7 +23733,9 @@ impl Host {
         if !drained(crate::dlssfg::before_resize(self, p.present_queue.as_deref(), false), frame, Some((width, height))) {
             return None;
         }
-        crate::slfg::resizing();
+        if !drained(crate::slfg::resizing(), frame, Some((width, height))) {
+            return None;
+        }
         crate::xefg::resizing();
         // SAFETY: no back buffer is held; every submission was waited for.
         let resized = unsafe {
@@ -23841,7 +23843,9 @@ impl Host {
             if !drained(crate::dlssfg::before_resize(self, p.present_queue.as_deref(), true), frame, None) {
                 return None;
             }
-            crate::slfg::resizing();
+            if !drained(crate::slfg::resizing(), frame, None) {
+                return None;
+            }
             crate::xefg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
@@ -24244,6 +24248,19 @@ impl Host {
                         crate::pacing::unpaced!(warn, "presents: skipping Present after failed staging->backbuffer copy on PresentQueue");
                         return held;
                     }
+                } else if streamline
+                    && let Some(pq) = crate::slfg::present_queue()
+                {
+                    // Everything sent to the graphics queue so far (the pre-present copy with
+                    // Streamline's tags among it) runs before this present; then the graphics
+                    // queue goes on while Streamline generates and presents on its own queue.
+                    let value = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                    pq.wait_for(&self.fences[crate::queues::GRAPHICS], value);
+                    larp_core::flight::note_present_call();
+                    let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
+                    presented(hr);
+                    pq.presented();
+                    hr
                 } else {
                     larp_core::flight::note_present_call();
                     let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
@@ -24376,8 +24393,10 @@ impl Host {
                 (intel, None)
             } else {
                 let proxied = crate::slfg::swap_chain_factory(&factory).map(|proxy| {
+                    // On a present queue of its own where one can be made (`slfg::SlPresentQueue`).
+                    let own = crate::slfg::swap_chain_queue(&self.device, &self.queues[crate::queues::GRAPHICS]);
                     proxy
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)
+                        .CreateSwapChainForHwnd(own.as_ref().unwrap_or(&self.queues[crate::queues::GRAPHICS]), hwnd, &desc, None, None)
                         .and_then(|s| s.cast::<IDXGISwapChain3>())
                 });
                 match proxied {

@@ -1108,6 +1108,128 @@ pub(crate) fn device_made(device: &ID3D12Device) {
     }
 }
 
+/// A native `DIRECT` queue the Streamline swap chain presents on, apart from the graphics queue
+/// (`LARP_SL_PRESENT_QUEUE`, default on). Streamline runs frame generation on the queue the swap
+/// chain was made with and holds it while the generated frames go out; on the graphics queue
+/// the next frame's lists wait behind that, and the generated frames' spacing follows the next
+/// frame's load (a stutter at a steady frame rate). On a queue of its own, each present waits on
+/// the GPU only for the lists sent before it (the pre-present copy with Streamline's tags among
+/// them, `ONLY_VALID_NOW`), and the graphics queue goes on. Ported from the Amelo32/larp
+/// LarpSandwich build, which made the queue through Streamline's device proxy; here the device
+/// and queues stay native (factory-only proxy) and the queue is a plain native one.
+pub(crate) struct SlPresentQueue {
+    queue: ID3D12CommandQueue,
+    /// Signalled on `queue` after each present, for [`resizing`]'s drain.
+    fence: ID3D12Fence,
+    next_value: AtomicU64,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for SlPresentQueue {}
+unsafe impl Sync for SlPresentQueue {}
+
+static SL_PRESENT_QUEUE: Mutex<Option<std::sync::Arc<SlPresentQueue>>> = Mutex::new(None);
+
+fn parse_own_present_queue(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_SL_PRESENT_QUEUE` (default on; `0` keeps presenting on the graphics queue).
+fn own_present_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_own_present_queue(std::env::var("LARP_SL_PRESENT_QUEUE").ok().as_deref()))
+}
+
+/// The queue to make the Streamline swap chain on: a new present queue (kept for
+/// [`present_queue`]) when [`own_present_queue`] and it can be made, else `None` (the graphics
+/// queue). `like` is the graphics queue, whose description the new queue takes.
+pub(crate) fn swap_chain_queue(device: &ID3D12Device, like: &ID3D12CommandQueue) -> Option<ID3D12CommandQueue> {
+    let mut slot = SL_PRESENT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+    if !FG_READY.load(Acquire) || !own_present_queue() {
+        return None;
+    }
+    // SAFETY: a live queue's description; a plain queue and fence on the native device.
+    let made = unsafe {
+        let desc = like.GetDesc();
+        device
+            .CreateCommandQueue::<ID3D12CommandQueue>(&desc)
+            .and_then(|queue| Ok((queue, device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?)))
+    };
+    match made {
+        Ok((queue, fence)) => {
+            // SAFETY: naming our own queue for captures and debuggers.
+            let _ = unsafe { queue.SetName(windows::core::w!("larp Streamline present queue")) };
+            tracing::info!(
+                "Streamline: the swap chain presents on a queue of its own (LARP_SL_PRESENT_QUEUE=0 presents on the graphics queue)"
+            );
+            *slot = Some(std::sync::Arc::new(SlPresentQueue { queue: queue.clone(), fence, next_value: AtomicU64::new(0) }));
+            Some(queue)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Streamline: no present queue of its own could be made; presenting on the graphics queue");
+            None
+        }
+    }
+}
+
+/// The present queue of the live Streamline swap chain, when it has one.
+pub(crate) fn present_queue() -> Option<std::sync::Arc<SlPresentQueue>> {
+    if !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return None;
+    }
+    SL_PRESENT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+impl SlPresentQueue {
+    /// Puts a GPU wait for `fence` reaching `value` on the present queue: the next present runs
+    /// after everything sent to the graphics queue up to that value.
+    pub(crate) fn wait_for(&self, fence: &ID3D12Fence, value: u64) {
+        // SAFETY: live queue and fence.
+        if let Err(e) = unsafe { self.queue.Wait(fence, value) } {
+            once!(warn, error = %e, "Streamline: the present queue could not wait for the frame's lists; presenting anyway");
+        }
+    }
+
+    /// After `Present`: signals the present queue's fence, which [`resizing`] drains.
+    pub(crate) fn presented(&self) {
+        let value = self.next_value.fetch_add(1, AcqRel).saturating_add(1);
+        // SAFETY: signalling our live fence on our live queue.
+        if let Err(e) = unsafe { self.queue.Signal(&self.fence, value) } {
+            once!(warn, error = %e, "Streamline: the present queue's fence could not be signalled");
+        }
+    }
+
+    fn drain(&self, timeout_ms: u32) -> crate::present_queue::DrainOutcome {
+        use crate::present_queue::{DrainOutcome, classify_drain};
+        let target = self.next_value.load(Acquire);
+        // SAFETY: reading a live fence's completed value.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            return DrainOutcome::DeviceRemoved;
+        }
+        if completed >= target {
+            return DrainOutcome::Drained;
+        }
+        // SAFETY: a plain auto-reset event, closed below.
+        let Ok(event) = (unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }) else {
+            return DrainOutcome::TimedOut;
+        };
+        // SAFETY: our fence and event.
+        let outcome = unsafe {
+            if self.fence.SetEventOnCompletion(target, event).is_err() {
+                DrainOutcome::DeviceRemoved
+            } else {
+                let waited = windows::Win32::System::Threading::WaitForSingleObject(event, timeout_ms);
+                classify_drain(waited == windows::Win32::Foundation::WAIT_OBJECT_0, self.fence.GetCompletedValue(), target)
+            }
+        };
+        // SAFETY: the event made above.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+        outcome
+    }
+}
+
 /// Streamline's proxy of `factory` for creating the swap chain with the host's
 /// native direct command queue; `None` where Streamline FG is not ready.
 pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
@@ -1150,6 +1272,10 @@ unsafe fn upgrade_factory_interface(
 
 pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
     SWAP_CHAIN_PROXIED.store(proxied, Release);
+    if !proxied {
+        // The native swap chain that follows is made on the graphics queue.
+        *SL_PRESENT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     if proxied {
         let sl_bufs = buffers();
         let sl_explicit = std::env::var("LARP_SL_BUFFERS").ok().is_some_and(|v| !v.trim().is_empty());
@@ -2549,11 +2675,19 @@ fn raise_most(state: &mut State, unlocked: u32) {
 
 /// Before the swap chain's buffers are made again: frame generation off
 /// (asked on again at the next present).
-pub(crate) fn resizing() {
+pub(crate) fn resizing() -> crate::present_queue::DrainOutcome {
+    use crate::present_queue::DrainOutcome;
     if !live() {
-        return;
+        return DrainOutcome::Drained;
     }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+    // The back buffers are made again only once the presents on our own queue have run.
+    if let Some(pq) = present_queue() {
+        let drain = pq.drain(5_000);
+        if drain != DrainOutcome::Drained {
+            return drain;
+        }
+    }
+    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return DrainOutcome::Drained };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {
         resize_off(s, || {
@@ -2565,6 +2699,7 @@ pub(crate) fn resizing() {
     }
     drop(state);
     crate::dlssfg::invalidate_inputs(true);
+    DrainOutcome::Drained
 }
 
 fn resize_off(s: &mut State, set_off: impl FnOnce() -> i32) -> bool {
@@ -3639,6 +3774,31 @@ pub(crate) mod tests {
         assert_eq!(WATCHDOG_REARMS.load(Relaxed), rearms_before + 2);
         assert!(st.on);
         assert_eq!(st.generated, 2);
+    }
+}
+
+#[cfg(test)]
+mod present_queue_tests {
+    use super::*;
+
+    #[test]
+    fn own_present_queue_defaults_on_and_respects_opt_out() {
+        for on in [None, Some("1"), Some("true"), Some(" on "), Some("")] {
+            assert!(parse_own_present_queue(on), "{on:?}");
+        }
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert!(!parse_own_present_queue(Some(off)), "{off}");
+        }
+    }
+
+    /// With no Streamline swap chain, nothing presents on a queue of its own and a resize has
+    /// nothing of ours to wait for.
+    #[test]
+    fn without_a_streamline_swap_chain_there_is_no_present_queue_to_drain() {
+        let _guard = crate::slfg::tests::SL_REARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        swap_chain_made(false, None);
+        assert!(present_queue().is_none());
+        assert_eq!(resizing(), crate::present_queue::DrainOutcome::Drained);
     }
 }
 
