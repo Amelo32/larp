@@ -32,6 +32,7 @@ pub mod achievements;
 pub mod crashguard;
 pub mod firstperson;
 pub mod rtultra;
+pub mod rt_local_shadows;
 pub mod rrtitle;
 mod host;
 pub mod joinwake;

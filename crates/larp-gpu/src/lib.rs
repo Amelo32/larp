@@ -72,6 +72,7 @@ pub mod dlssfg;
 mod present_queue;
 mod gbuffer;
 pub mod rrdecode;
+pub mod rtshadow;
 pub mod rrhit;
 pub mod rrraw;
 mod rr_sun;

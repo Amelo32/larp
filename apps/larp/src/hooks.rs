@@ -4539,6 +4539,8 @@ pub fn rt_ultra(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
         return Ok(());
     }
     let reset_hooked = larp_hle::rtultra::install(base);
+    // SAFETY: the retail image (checked above), before the title runs; every site is checked first.
+    unsafe { larp_hle::rt_local_shadows::install(base) };
     larp_hle::rrtitle::arm_at_boot(base, reset_hooked).map_err(anyhow::Error::msg)?;
     if larp_hle::settings::live() {
         return Ok(());
