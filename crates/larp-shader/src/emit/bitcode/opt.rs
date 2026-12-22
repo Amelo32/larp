@@ -4085,6 +4085,15 @@ impl Module {
         }
     }
 
+    /// Whether `f(args)` is a DXIL screen-space derivative (`dx.op.unary.*`
+    /// with opcode 83..=86: `DerivCoarseX/Y`, `DerivFineX/Y`). Declared
+    /// ReadNone, it reads the neighbouring quad lanes, so it must not cross
+    /// control flow. VODKA v0.9.0 1b022a5 (@Nik1313132, skuza/vodka#4695).
+    fn is_derivative_call(&self, f: u32, args: &[V]) -> bool {
+        self.funcs.get(f as usize).is_some_and(|func| func.name.starts_with("dx.op.unary."))
+            && args.first().and_then(|&v| self.int_k(v)).is_some_and(|(_, code)| matches!(code, 83..=86))
+    }
+
     /// What kind of instruction `i` is for merging.
     pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
@@ -4110,8 +4119,12 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => {
-                if self.is_host_table_read(i) {
+            Op::Call(f, args) => {
+                if self.is_derivative_call(*f, args) {
+                    // Reads the other lanes of its quad: no pass that moves pure
+                    // values takes it out of its block.
+                    Effect::Lanes
+                } else if self.is_host_table_read(i) {
                     Effect::Pure
                 } else {
                     effects[*f as usize]
@@ -12358,6 +12371,50 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dxil_derivatives_stay_in_their_loop_and_other_unary_calls_hoist() {
+        use crate::emit::shader::Shader;
+        for opcode in 83..=86 {
+            let mut s = Shader::new(false);
+            let pre = s.entry;
+            let hdr = s.m.new_block();
+            let exit = s.m.new_block();
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let h = s.root_cbv_handle(0);
+            let cb = s.op(pre, "cbufferLoadLegacy.f32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, k0]);
+            let inv = s.m.extract(pre, cb, 0);
+            s.m.terminate(pre, Term::Br(hdr));
+            let i = s.m.phi(hdr, s.t.i32);
+            let deriv = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, opcode, &[inv]);
+            let abs = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[inv]);
+            // The opcodes on either side of the derivatives are no derivatives.
+            let lo = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 82, &[inv]);
+            let hi = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 87, &[inv]);
+            let sum0 = s.m.bin(hdr, Bin::Add, deriv, abs);
+            let sum1 = s.m.bin(hdr, Bin::Add, lo, hi);
+            let sum = s.m.bin(hdr, Bin::Add, sum0, sum1);
+            let next = s.m.bin(hdr, Bin::Add, i, k1);
+            s.m.set_phi(i, vec![(k0, pre), (next, hdr)]);
+            let done = s.m.cmp(hdr, pred::EQ, next, k4);
+            s.m.terminate(hdr, Term::CondBr(done, exit, hdr));
+            let out = s.m.global("out", s.t.f32, 3);
+            s.m.store(exit, out, sum);
+            s.m.terminate(exit, Term::Ret);
+            let id = |v: V| match v {
+                V::Inst(id) => id,
+                _ => unreachable!(),
+            };
+            s.m.hoist_loop_invariant();
+            assert!(s.m.blocks[hdr].body.contains(&id(deriv)), "derivative {opcode} left its loop");
+            assert!(!s.m.blocks[pre].body.contains(&id(deriv)));
+            for other in [abs, lo, hi] {
+                assert!(s.m.blocks[pre].body.contains(&id(other)), "a loop-invariant unary call still hoists");
+            }
+        }
+    }
 
     fn shader_with_calls_dropped_by_dead_code_elimination() -> (crate::emit::shader::Shader, [u32; 2]) {
         use crate::emit::shader::Shader;
