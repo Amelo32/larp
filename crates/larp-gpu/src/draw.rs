@@ -6118,6 +6118,23 @@ impl State {
         ready
     }
 
+    /// The hair resolve: remember the two colour textures its first table
+    /// names (`crate::hairtables`).
+    fn note_hair_tables(&self, p: &HostPipeline) {
+        if !p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            return;
+        }
+        if let Some(&Root::Table(first)) = self.roots_ref(true).first() {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -8525,6 +8542,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        self.note_hair_tables(p);
         let use_bind_plan = bind_plan_enabled();
         let read_only = crate::perf_flags::store_provenance() && p.uber.is_none() && !p.stages.is_empty()
             && p.stages.iter().all(|s| {
@@ -14029,6 +14047,9 @@ impl State {
         {
             why("no host signature");
             return dropped(Reason::NoHostSignature);
+        }
+        if kind == DISPATCH {
+            self.note_hair_tables(p);
         }
         let water = if kind == DISPATCH && max == 1 && count.is_none() {
             let records = water::Records { address: arguments, bytes: len, buffer_start };

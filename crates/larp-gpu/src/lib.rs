@@ -118,6 +118,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod hags;
+mod hairtables;
 pub use hags::scheduling_requested as hags_scheduling_requested;
 mod halves;
 pub mod hdr;
