@@ -5239,7 +5239,11 @@ impl FgCameraMode {
     fn view(self, gpu: Option<View>, cpu: impl FnOnce() -> Option<View>) -> Option<View> {
         match self {
             Self::Projection => None,
-            Self::Synced => gpu,
+            // A frame without the GPU camera (Beer RR's raw pass skipped it) takes the
+            // title's own camera, not the projection-only stand-in: switching to a camera at the
+            // origin and back made the generated frames between them jump (a stutter at a steady
+            // frame rate, about 2-7% of frames).
+            Self::Synced => gpu.or_else(cpu),
             Self::Real => cpu(),
         }
     }
@@ -5481,13 +5485,21 @@ mod camera_math_tests {
         }
         assert!(View::synced(&camera, planes, 1.0, render, true, [0.25, 0.0]).is_none());
 
+        // No GPU camera this frame: the title's own camera, not the projection-only stand-in, so
+        // the generated frames keep reprojecting from the previous frame instead of jumping.
         let missing = select_present_views(Some(previous), None, || Some(projection), FgCameraMode::Synced).unwrap();
-        assert!(!missing.has_real_camera);
-        assert_eq!(missing.fg_view.axes(), projection.axes());
+        assert!(missing.has_real_camera);
+        assert_eq!(missing.fg_view.axes(), previous.axes());
         let earlier = super::eligible_streamline_earlier(Some((current, true)), missing.has_real_camera, false);
+        assert!(earlier.is_some(), "a frame on the title's camera keeps the reprojection");
+        // Neither camera: the stand-in, and the reprojection restarts.
+        let neither = select_present_views(None, None, || Some(projection), FgCameraMode::Synced).unwrap();
+        assert!(!neither.has_real_camera);
+        assert_eq!(neither.fg_view.axes(), projection.axes());
+        let earlier = super::eligible_streamline_earlier(Some((current, true)), neither.has_real_camera, false);
         assert!(earlier.is_none());
-        assert_eq!(fg_reprojection(&missing.fg_view, earlier.as_ref(), true), [FG_IDENTITY; 2]);
-        let steady = super::eligible_streamline_earlier(Some((missing.fg_view, false)), false, false);
+        assert_eq!(fg_reprojection(&neither.fg_view, earlier.as_ref(), true), [FG_IDENTITY; 2]);
+        let steady = super::eligible_streamline_earlier(Some((neither.fg_view, false)), false, false);
         assert!(steady.is_some(), "continuous fallback does not reset again");
     }
 
