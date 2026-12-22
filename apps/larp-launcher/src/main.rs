@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 
 use checks::{Check, Fix, State};
-use config::{Config, Console, Controls};
+use config::{Config, Console, Controls, GameBuild};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -112,8 +112,9 @@ struct App {
     message: Option<(bool, String)>,
     child: Option<std::process::Child>,
     child_log: Option<std::path::PathBuf>,
-    /// larp-more-better started from the Play tab (its own launcher, `--play`): its session is
-    /// its own, so LarpCity's session report and auto-adjust do not follow it.
+    /// A game build's own launcher, opened from the Play tab (LarpSandwich's or
+    /// larp-more-better's): its session is its own, so LarpCity's session report and auto-adjust
+    /// do not follow it.
     mb_child: Option<std::process::Child>,
     tail: advisor::Tail,
     report: Option<advisor::Report>,
@@ -135,9 +136,9 @@ struct App {
     /// The tag the player picked, and that release once its security review is done.
     picked_tag: Option<String>,
     picked: Arc<Mutex<Option<update::Release>>>,
-    /// What the release picker installs: LarpSandwich (into [`update::sandwich_dir`]) or this
-    /// launcher's own update (the release's UPDATE zip, into this folder).
-    pick_sandwich: bool,
+    /// What the release picker installs: a game build (into [`build_dir`]) or this launcher's
+    /// own update (the release's UPDATE zip, into this folder).
+    pick: Pick,
     game_running: bool,
     /// Tuned rows the player keeps out of Apply (their own choice stays).
     skip: std::collections::BTreeSet<&'static str>,
@@ -169,6 +170,7 @@ impl App {
         util::lower_own_priority();
         let paths = paths::Paths::find();
         let cfg = Config::load(&paths.config_file());
+        let cfg_game = cfg.game;
         let hw = hw::detect();
         let (baseline, baseline_source) = load_baseline(&paths);
         let plan = plan_for(&hw, &baseline, &cfg);
@@ -207,8 +209,8 @@ impl App {
             releases: Arc::new(Mutex::new(None)),
             picked_tag: None,
             picked: Arc::new(Mutex::new(None)),
-            // larp-more-better is the build offered first (since 1.6.4).
-            pick_sandwich: true,
+            // The game build the Play tab shows is the one offered first.
+            pick: Pick::Game(cfg_game),
             game_running: false,
             skip: std::collections::BTreeSet::new(),
             skip_seeded: false,
@@ -370,7 +372,7 @@ impl App {
         if let Some(child) = &mut self.mb_child
             && let Ok(Some(status)) = child.try_wait()
         {
-            self.message = Some((status.success(), format!("larp-more-better ended ({status}).")));
+            self.message = Some((status.success(), format!("{}'s launcher closed ({status}).", build_name(self.cfg.game))));
             self.mb_child = None;
         }
         if let Some(child) = &mut self.child
@@ -552,19 +554,27 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.label("Install:");
-            ui.radio_value(&mut self.pick_sandwich, true, "LarpSandwich (the game)");
-            ui.radio_value(&mut self.pick_sandwich, false, "LarpLauncher (this launcher)");
+            ui.radio_value(&mut self.pick, Pick::Game(GameBuild::Sandwich), "LarpSandwich (the game)");
+            ui.radio_value(&mut self.pick, Pick::Game(GameBuild::MoreBetter), "larp-more-better (the game)");
+            ui.radio_value(&mut self.pick, Pick::Launcher, "LarpLauncher (this launcher)");
         });
-        let sandwich = self.pick_sandwich;
-        let sw_dir = update::sandwich_dir(&self.paths.root);
-        if sandwich {
-            ui.label(RichText::new(format!("LarpSandwich is the game build this launcher installs, with its own launcher and settings, in {}. It uses the same game folder; its shader cache is its own, so its first start compiles its pipelines.", sw_dir.display())).weak());
-        }
-        let sw_have = sw_dir.join("VERSION.txt").exists().then(|| update::installed(&sw_dir));
-        let installed = if sandwich { sw_have.as_deref().and_then(update::installed_tag) } else { update::installed_tag(have) };
-        let list: Vec<update::Release> = list.into_iter().filter(|r| !sandwich || r.sandwich.is_some()).collect();
-        if sandwich && list.is_empty() {
-            ui.label("No release of the fork has a LarpSandwich build yet.");
+        let game = match self.pick {
+            Pick::Game(build) => Some(build),
+            Pick::Launcher => None,
+        };
+        let installed = match game {
+            Some(build) => {
+                let dir = build_dir(&self.paths.root, build);
+                ui.label(RichText::new(format!("{} is a game build this launcher installs, with its own launcher and settings, in {}. It uses the same game folder; its shader cache is its own, so its first start compiles its pipelines. Your saves follow you between the builds.", build_name(build), dir.display())).weak());
+                build_tag(&dir)
+            }
+            None => update::installed_tag(have),
+        };
+        let list: Vec<update::Release> = list.into_iter().filter(|r| game.is_none_or(|b| has_build(r, b))).collect();
+        if let Some(build) = game
+            && list.is_empty()
+        {
+            ui.label(format!("No release of the fork has a {} build yet.", build_name(build)));
             return;
         }
         let mut chosen = self.picked_tag.clone().filter(|t| list.iter().any(|r| &r.tag == t));
@@ -594,8 +604,11 @@ impl App {
                 });
             }
         }
-        if sandwich && sw_dir.join(update::SANDWICH_EXE).is_file() && ui.button("Open LarpSandwich").clicked() {
-            let _ = std::process::Command::new(sw_dir.join(update::SANDWICH_EXE)).current_dir(&sw_dir).spawn();
+        if let Some(build) = game {
+            let dir = build_dir(&self.paths.root, build);
+            if dir.join(build_exe(build)).is_file() && ui.button(format!("Open {}", build_name(build))).clicked() {
+                let _ = std::process::Command::new(dir.join(build_exe(build))).current_dir(&dir).spawn();
+            }
         }
         let Some(tag) = chosen else { return };
         if installed.as_deref() == Some(tag.as_str()) {
@@ -603,18 +616,18 @@ impl App {
             return;
         }
         let picked = self.picked.lock().unwrap().clone().filter(|r| r.tag == tag);
-        match picked {
-            None => {
+        match (picked, game) {
+            (None, _) => {
                 ui.label(format!("Checking {tag}…"));
             }
-            Some(rel) if sandwich => self.install_sandwich_offer(ui, ctx, rel),
-            Some(rel) => self.install_offer(ui, ctx, rel),
+            (Some(rel), Some(build)) => self.install_build_offer(ui, ctx, rel, build),
+            (Some(rel), None) => self.install_offer(ui, ctx, rel),
         }
     }
 
-    /// [`Self::install_offer`] for a release's LarpSandwich build: the same signature, security
-    /// review and scan, installed by [`update::install_sandwich`].
-    fn install_sandwich_offer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rel: update::Release) {
+    /// [`Self::install_offer`] for a release's game build: the same signature, security review and
+    /// scan, installed by [`install_build`], then the other build's saves when they are newer.
+    fn install_build_offer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rel: update::Release, build: GameBuild) {
         ui.label(RichText::new(&rel.notes).weak());
         if rel.sig_url.is_none() {
             ui.colored_label(RED, RichText::new("⚠ This release is not signed: install refused.").strong());
@@ -628,15 +641,15 @@ impl App {
         if ui
             .add_enabled(
                 self.job.is_none() && !self.game_running && checked,
-                egui::Button::new("Install LarpSandwich (verified)"),
+                egui::Button::new(format!("Install {} (verified)", build_name(build))),
             )
             .clicked()
         {
             let (root, scan, game, larpcity) =
                 (self.paths.root.clone(), self.cfg.scan_updates, self.paths.game_dir(), self.paths.title_data());
-            self.job = Some(Job::spawn(ctx, "LarpSandwich", move |say| {
-                let done = update::install_sandwich(&root, &rel, scan, game.as_deref(), say)?;
-                Ok(format!("{done} {}", sync_saves_into_sandwich(&root, &larpcity)))
+            self.job = Some(Job::spawn(ctx, build_name(build), move |say| {
+                let done = install_build(build, &root, &rel, scan, game.as_deref(), say)?;
+                Ok(format!("{done} {}", sync_saves_into(&root, &larpcity, build)))
             }));
         }
     }
@@ -680,24 +693,34 @@ impl App {
     }
 
     /// One button for the whole update: `rel`'s LarpSandwich build (where the one beside this folder
-    /// is not this release's) and, when `launcher`, LarpLauncher's own (the UPDATE zip), with every
-    /// check each gets alone: refused unsigned, held for the player's review where it changes the
-    /// updater's security code, verified and scanned. LarpSandwich goes first (and the saves after
-    /// it), then the launcher, which restarts.
+    /// is not this release's), its larp-more-better build (where one of v0.8.1 or later is
+    /// installed and is not this release's) and, when `launcher`, LarpLauncher's own (the UPDATE
+    /// zip), with every check each gets alone: refused unsigned, held for the player's review where
+    /// it changes the updater's security code, verified and scanned. The game builds go first (and
+    /// the saves after each), then the launcher, which restarts.
     fn update_all_offer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rel: update::Release, launcher: bool) {
-        let sw_dir = update::sandwich_dir(&self.paths.root);
-        let sw_have = sw_dir.join("VERSION.txt").exists().then(|| update::installed(&sw_dir));
-        let game = rel.sandwich.is_some() && sw_have.as_deref().and_then(update::installed_tag).as_deref() != Some(rel.tag.as_str());
-        if !game && !launcher {
+        let root = self.paths.root.clone();
+        let sandwich = rel.sandwich.is_some() && build_tag(&update::sandwich_dir(&root)).as_deref() != Some(rel.tag.as_str());
+        let mb_tag = build_tag(&update::more_better_dir(&root));
+        let more_better = rel.more_better.is_some()
+            && mb_tag.as_deref().is_some_and(more_better_current)
+            && mb_tag.as_deref() != Some(rel.tag.as_str());
+        let builds: Vec<GameBuild> = [(sandwich, GameBuild::Sandwich), (more_better, GameBuild::MoreBetter)]
+            .into_iter()
+            .filter_map(|(on, b)| on.then_some(b))
+            .collect();
+        if builds.is_empty() && !launcher {
             ui.label(format!("Everything is up to date ({}).", rel.tag));
             return;
         }
-        let what = match (game, launcher) {
-            (true, true) => format!("LarpSandwich (the game, in {}) and LarpLauncher", sw_dir.display()),
-            (true, false) => format!("LarpSandwich (the game, in {})", sw_dir.display()),
-            _ => "LarpLauncher".to_owned(),
-        };
-        ui.label(RichText::new(format!("{} updates: {what}", rel.tag)).strong());
+        let mut what: Vec<String> = builds
+            .iter()
+            .map(|&b| format!("{} (the game, in {})", build_name(b), build_dir(&root, b).display()))
+            .collect();
+        if launcher {
+            what.push("LarpLauncher".to_owned());
+        }
+        ui.label(RichText::new(format!("{} updates: {}", rel.tag, what.join(" and "))).strong());
         ui.label(RichText::new(&rel.notes).weak());
         if rel.sig_url.is_none() {
             ui.colored_label(RED, RichText::new("⚠ This release is not signed: automatic update refused.").strong());
@@ -716,15 +739,14 @@ impl App {
             .clicked()
         {
             self.installing_flagged = flagged.then(|| rel.tag.clone());
-            let (root, scan, gamedir, larpcity) =
-                (self.paths.root.clone(), self.cfg.scan_updates, self.paths.game_dir(), self.paths.title_data());
+            let (scan, gamedir, larpcity) = (self.cfg.scan_updates, self.paths.game_dir(), self.paths.title_data());
             // "Update" restarts the launcher once done; a game-only update does not.
-            let title = if launcher { "Update" } else { "LarpSandwich" };
+            let title = if launcher { "Update" } else { "Game update" };
             self.job = Some(Job::spawn(ctx, title, move |say| {
                 let mut done = Vec::new();
-                if game {
-                    done.push(update::install_sandwich(&root, &rel, scan, gamedir.as_deref(), say)?);
-                    done.push(sync_saves_into_sandwich(&root, &larpcity));
+                for build in builds {
+                    done.push(install_build(build, &root, &rel, scan, gamedir.as_deref(), say)?);
+                    done.push(sync_saves_into(&root, &larpcity, build));
                 }
                 if launcher {
                     done.push(update::install(&root, &rel, scan, say)?);
@@ -732,7 +754,7 @@ impl App {
                 Ok(done.join(" "))
             }));
         }
-        ui.label(RichText::new("Your LarpSandwich settings, saves and shader cache stay; the replaced files are kept in backups\\.").weak());
+        ui.label(RichText::new("Your game builds' settings, saves and shader caches stay; the replaced files are kept in backups\\.").weak());
     }
 
     fn security_review_box(&mut self, ui: &mut egui::Ui, review: Option<&update::Review>, tag: &str) {
@@ -1185,9 +1207,19 @@ impl App {
     // ------------------------------------------------------------------ tabs
 
     fn tab_play(&mut self, ui: &mut egui::Ui) {
-        let dir = update::sandwich_dir(&self.paths.root);
-        let installed = dir.join(update::SANDWICH_EXE).is_file();
-        self.play_sandwich(ui, &dir, installed);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Game build:").strong());
+            let before = self.cfg.game;
+            ui.radio_value(&mut self.cfg.game, GameBuild::Sandwich, "LarpSandwich");
+            ui.radio_value(&mut self.cfg.game, GameBuild::MoreBetter, "larp-more-better");
+            if before != self.cfg.game {
+                self.cfg.save(&self.paths.config_file());
+                self.pick = Pick::Game(self.cfg.game);
+            }
+        });
+        ui.label(RichText::new("Both play the same game folder and each keeps its own settings and shader cache. Your saves follow you: before a build opens, the other's saves are taken in when they were saved later (the ones they replace are kept in its data\\save-backups).").weak());
+        ui.separator();
+        self.play_build(ui, self.cfg.game);
     }
 
     /// The Play tab of the LarpCity build in this folder, from before LarpSandwich took its place
@@ -1322,19 +1354,31 @@ impl App {
         }
     }
 
-    /// The Play tab: install LarpSandwich (from [`update::latest_sandwich`], checked as
-    /// [`update::install_sandwich`] checks it), or open its own launcher, where its settings are
-    /// and whose Play starts the game.
-    fn play_sandwich(&mut self, ui: &mut egui::Ui, dir: &std::path::Path, installed: bool) {
-        ui.heading("LarpSandwich");
-        ui.label(RichText::new(format!("The game build this launcher installs and keeps up to date, in {}. It uses the same game folder.", dir.display())).weak());
+    /// The Play tab for a game build: install it (from the newest release with that build the
+    /// channel takes, checked as [`install_build`] checks it), or open its own launcher, where its
+    /// settings are and whose Play starts the game, after taking in the other build's newer saves.
+    fn play_build(&mut self, ui: &mut egui::Ui, build: GameBuild) {
+        let dir = build_dir(&self.paths.root, build);
+        let name = build_name(build);
+        // An older larp-more-better (v0.6.3, from 1.6.4 to 1.6.6) is offered the new one instead.
+        let installed = dir.join(build_exe(build)).is_file()
+            && (build == GameBuild::Sandwich || build_tag(&dir).as_deref().is_some_and(more_better_current));
+        ui.heading(name);
+        ui.label(RichText::new(match build {
+            GameBuild::Sandwich => format!("MishuMocha's LarpSandwich with the fork's changes (Beer Ray Reconstruction, its fog guides, RTX 50 tuning), in {}.", dir.display()),
+            GameBuild::MoreBetter => format!("larp-more-better 0.8.1 (its own launcher, presets and F10 menu) with the fork's Ray Reconstruction fog guides and reflection-size fix, in {}.", dir.display()),
+        }).weak());
         ui.label(RichText::new(self.hw.summary()).weak());
         ui.add_space(8.0);
         let ctx = ui.ctx().clone();
         if !installed {
-            ui.label("Not installed yet.");
+            ui.label(if dir.join(build_exe(build)).is_file() {
+                format!("An older {name} is in that folder: installing puts the new one over it (its settings and saves stay).")
+            } else {
+                "Not installed yet.".to_owned()
+            });
             if ui
-                .add_enabled(self.job.is_none(), egui::Button::new(RichText::new("Install LarpSandwich").size(18.0)))
+                .add_enabled(self.job.is_none() && !self.game_running, egui::Button::new(RichText::new(format!("Install {name}")).size(18.0)))
                 .clicked()
             {
                 let (root, scan, channel, game, larpcity) = (
@@ -1344,14 +1388,17 @@ impl App {
                     self.paths.game_dir(),
                     self.paths.title_data(),
                 );
-                self.job = Some(Job::spawn(&ctx, "LarpSandwich", move |say| {
-                    say("Finding the newest release with a LarpSandwich build…".into());
-                    let rel = update::latest_sandwich(channel)?;
-                    let done = update::install_sandwich(&root, &rel, scan, game.as_deref(), say)?;
-                    Ok(format!("{done} {}", sync_saves_into_sandwich(&root, &larpcity)))
+                self.job = Some(Job::spawn(&ctx, name, move |say| {
+                    say(format!("Finding the newest release with a {name} build…"));
+                    let rel = match build {
+                        GameBuild::Sandwich => update::latest_sandwich(channel)?,
+                        GameBuild::MoreBetter => update::latest_more_better(channel)?,
+                    };
+                    let done = install_build(build, &root, &rel, scan, game.as_deref(), say)?;
+                    Ok(format!("{done} {}", sync_saves_into(&root, &larpcity, build)))
                 }));
             }
-            ui.label(RichText::new("Downloads the fork's signed LarpSandwich build and NVIDIA's DLSS and Streamline files it is made with (copied from this install where they match), and gives it the game folder this launcher found.").weak());
+            ui.label(RichText::new(format!("Downloads the fork's signed {name} build and NVIDIA's DLSS and Streamline files it is made with (copied from an install here where they match), gives it the game folder this launcher found, and takes your newest saves along.")).weak());
         } else {
             let running = self.mb_child.is_some() || self.child.is_some() || self.game_running;
             let label = if running { "Running" } else { "\u{25B6}  Play" };
@@ -1359,16 +1406,16 @@ impl App {
                 .add_enabled(!running, egui::Button::new(RichText::new(label).size(22.0)).min_size(egui::vec2(220.0, 48.0)))
                 .clicked()
             {
-                let synced = sync_saves_into_sandwich(&self.paths.root, &self.paths.title_data());
-                match std::process::Command::new(dir.join(update::SANDWICH_EXE)).current_dir(dir).spawn() {
+                let synced = sync_saves_into(&self.paths.root, &self.paths.title_data(), build);
+                match std::process::Command::new(dir.join(build_exe(build))).current_dir(&dir).spawn() {
                     Ok(child) => {
                         self.mb_child = Some(child);
-                        self.message = Some((true, format!("{synced}LarpSandwich opened: check your settings there and press its Play. Its first start compiles its shaders.")));
+                        self.message = Some((true, format!("{synced}{name} opened: check your settings there and press its Play. Its first start compiles its shaders.")));
                     }
-                    Err(e) => self.message = Some((false, format!("LarpSandwich did not open: {e}"))),
+                    Err(e) => self.message = Some((false, format!("{name} did not open: {e}"))),
                 }
             }
-            ui.label(RichText::new("Graphics, upscaler, frame generation and controls are set in LarpSandwich's own launcher, which Play opens. Updates come from this launcher's Updates tab.").weak());
+            ui.label(RichText::new(format!("Graphics, upscaler, frame generation and controls are set in {name}'s own launcher, which Play opens. Updates come from this launcher's Updates tab.")).weak());
         }
         if let Some(job) = &self.job {
             for l in job.lines.lock().unwrap().iter() {
@@ -2166,18 +2213,86 @@ impl eframe::App for App {
 
 /// With VI-Ultrawide on, the resolution is left to it (`default`): larp's own ultrawide output
 /// would take over otherwise.
-/// The saves of the LarpCity folder (`larpcity`, its title data) or of an older larp-more-better
-/// install, taken into LarpSandwich (beside `root`) when they were saved later
-/// ([`saves::sync_newer`]); the ones replaced are kept in LarpSandwich's `data\\save-backups`.
-/// Run after LarpSandwich is installed or updated and before it opens. What was done, as the
-/// start of a message (empty when nothing was).
-fn sync_saves_into_sandwich(root: &std::path::Path, larpcity: &std::path::Path) -> String {
-    let data = update::sandwich_dir(root).join("data");
+/// What the release picker installs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Game(GameBuild),
+    Launcher,
+}
+
+/// Where a game build is installed: beside the launcher's folder (`root`).
+fn build_dir(root: &std::path::Path, build: GameBuild) -> std::path::PathBuf {
+    match build {
+        GameBuild::Sandwich => update::sandwich_dir(root),
+        GameBuild::MoreBetter => update::more_better_dir(root),
+    }
+}
+
+fn build_name(build: GameBuild) -> &'static str {
+    match build {
+        GameBuild::Sandwich => "LarpSandwich",
+        GameBuild::MoreBetter => "larp-more-better",
+    }
+}
+
+/// The build's own launcher, which Play opens.
+fn build_exe(build: GameBuild) -> &'static str {
+    match build {
+        GameBuild::Sandwich => update::SANDWICH_EXE,
+        GameBuild::MoreBetter => update::MORE_BETTER_EXE,
+    }
+}
+
+fn has_build(rel: &update::Release, build: GameBuild) -> bool {
+    match build {
+        GameBuild::Sandwich => rel.sandwich.is_some(),
+        GameBuild::MoreBetter => rel.more_better.is_some(),
+    }
+}
+
+/// The release a build folder was installed from (its `VERSION.txt`), when this launcher
+/// installed it.
+fn build_tag(dir: &std::path::Path) -> Option<String> {
+    dir.join("VERSION.txt").exists().then(|| update::installed(dir)).as_deref().and_then(update::installed_tag)
+}
+
+/// Whether a larp-more-better installed from `tag` is one this launcher offers (v0.8.1 on, since
+/// [`update::MORE_BETTER_SINCE`]), not the v0.6.3 of 1.6.4 to 1.6.6.
+fn more_better_current(tag: &str) -> bool {
+    !update::newer(update::MORE_BETTER_SINCE, tag)
+}
+
+fn install_build(
+    build: GameBuild,
+    root: &std::path::Path,
+    rel: &update::Release,
+    scan: bool,
+    game: Option<&std::path::Path>,
+    say: &dyn Fn(String),
+) -> Result<String, String> {
+    match build {
+        GameBuild::Sandwich => update::install_sandwich(root, rel, scan, game, say),
+        GameBuild::MoreBetter => update::install_more_better(root, rel, scan, game, say),
+    }
+}
+
+/// The saves of the LarpCity folder (`larpcity`, its title data) and of the other game build,
+/// taken into `into`'s install (beside `root`) when they were saved later
+/// ([`saves::sync_newer`]); the ones replaced are kept in that install's `data\\save-backups`.
+/// Run after a build is installed or updated and before it opens, so LarpSandwich and
+/// larp-more-better play on with the last game saved in either. What was done, as the start of
+/// a message (empty when nothing was).
+fn sync_saves_into(root: &std::path::Path, larpcity: &std::path::Path, into: GameBuild) -> String {
+    let data = build_dir(root, into).join("data");
     let (own, backups) = (data.join(paths::TITLE), data.join("save-backups"));
-    let mb = update::more_better_dir(root).join("data").join(paths::TITLE);
+    let other = match into {
+        GameBuild::Sandwich => GameBuild::MoreBetter,
+        GameBuild::MoreBetter => GameBuild::Sandwich,
+    };
+    let other_saves = build_dir(root, other).join("data").join(paths::TITLE);
     let mut said = String::new();
-    for (other, name) in [(larpcity, "LarpCity"), (mb.as_path(), "larp-more-better")] {
-        match saves::sync_newer(&own, other, &backups, &util::stamp()) {
+    for (from, name) in [(larpcity, "LarpCity"), (other_saves.as_path(), build_name(other))] {
+        match saves::sync_newer(&own, from, &backups, &util::stamp()) {
             Ok(Some(done)) => said.push_str(&format!("Saves from {name} (saved later): {done} ")),
             Ok(None) => {}
             Err(e) => said.push_str(&format!("Saves from {name} not taken ({e}). ")),
@@ -2369,4 +2484,78 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
     )
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// A save container under a build's (or LarpCity's) title data folder `title`.
+    fn save(title: &Path, version: &str, text: &str) {
+        let dir = title.join("saves").join(saves::USER).join("cfg").join("Player~1").join(version);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0"), text).unwrap();
+        std::fs::create_dir_all(title.join("storage")).unwrap();
+    }
+
+    fn read(title: &Path, version: &str) -> Option<String> {
+        std::fs::read_to_string(title.join("saves").join(saves::USER).join("cfg/Player~1").join(version).join("0")).ok()
+    }
+
+    fn scratch() -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("larp-builds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Larp");
+        std::fs::create_dir_all(&root).unwrap();
+        (base, root)
+    }
+
+    #[test]
+    fn saves_follow_the_player_between_the_two_builds() {
+        let (base, root) = scratch();
+        let larpcity = root.join("data").join(paths::TITLE);
+        let title = |b| build_dir(&root, b).join("data").join(paths::TITLE);
+        save(&title(GameBuild::Sandwich), "v1", "played in LarpSandwich");
+        // larp-more-better, newly installed with no saves, takes LarpSandwich's.
+        let said = sync_saves_into(&root, &larpcity, GameBuild::MoreBetter);
+        assert!(said.contains("Saves from LarpSandwich"), "{said}");
+        assert_eq!(read(&title(GameBuild::MoreBetter), "v1").as_deref(), Some("played in LarpSandwich"));
+        // Nothing bounces back: LarpSandwich's own are as new.
+        assert_eq!(sync_saves_into(&root, &larpcity, GameBuild::Sandwich), "");
+        // Played on in larp-more-better (saved later): LarpSandwich takes those before it opens,
+        // keeping its own in its save-backups.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        save(&title(GameBuild::MoreBetter), "v2", "played in larp-more-better");
+        let said = sync_saves_into(&root, &larpcity, GameBuild::Sandwich);
+        assert!(said.contains("Saves from larp-more-better"), "{said}");
+        assert_eq!(read(&title(GameBuild::Sandwich), "v2").as_deref(), Some("played in larp-more-better"));
+        assert!(build_dir(&root, GameBuild::Sandwich).join("data/save-backups").is_dir());
+        // larp-more-better already has the newest: nothing taken.
+        assert_eq!(sync_saves_into(&root, &larpcity, GameBuild::MoreBetter), "");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_builds_live_beside_the_launcher_and_open_their_own_launchers() {
+        let root = Path::new("C:/Games/Larp");
+        assert_eq!(build_dir(root, GameBuild::Sandwich), Path::new("C:/Games/LarpSandwich"));
+        assert_eq!(build_dir(root, GameBuild::MoreBetter), Path::new("C:/Games/LarpMoreBetter"));
+        assert_eq!(build_exe(GameBuild::Sandwich), "LarpSandwich.exe");
+        assert_eq!(build_exe(GameBuild::MoreBetter), "larp-launcher.exe");
+    }
+
+    #[test]
+    fn only_a_larp_more_better_since_its_return_counts_as_current() {
+        assert!(more_better_current("fork-v1.7.0-pre.1"));
+        assert!(more_better_current("fork-v1.7.0"));
+        assert!(more_better_current("fork-v1.8.0-pre.2"));
+        // The v0.6.3 installs of 1.6.4 to 1.6.6.
+        assert!(!more_better_current("fork-v1.6.6-pre.4"));
+        assert!(!more_better_current("fork-v1.6.5"));
+        // A folder this launcher did not install has no tag.
+        let (base, root) = scratch();
+        assert_eq!(build_tag(&build_dir(&root, GameBuild::MoreBetter)), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

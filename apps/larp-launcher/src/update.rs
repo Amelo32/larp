@@ -28,6 +28,9 @@ pub struct Release {
     /// The release's LarpSandwich build (`larpsandwich-<tag>.zip`): name and address, in the same
     /// signed checksums.
     pub sandwich: Option<(String, String)>,
+    /// The release's larp-more-better build (`larp-more-better-<version>-<tag>.zip`, since
+    /// [`MORE_BETTER_SINCE`]): name and address, in the same signed checksums.
+    pub more_better: Option<(String, String)>,
     pub notes: String,
     /// Whether this release changes the updater's security code, against the installed release
     /// ([`review`]); set by the check, `None` until then.
@@ -235,7 +238,22 @@ pub fn latest_sandwich(channel: Channel) -> Result<Release, String> {
 }
 
 fn pick_sandwich(newest_first: Vec<Release>, channel: Channel) -> Option<Release> {
-    let with: Vec<Release> = newest_first.into_iter().filter(|r| r.sandwich.is_some()).collect();
+    pick_build(newest_first, channel, |r| r.sandwich.is_some())
+}
+
+/// [`latest_sandwich`] for the larp-more-better build.
+pub fn latest_more_better(channel: Channel) -> Result<Release, String> {
+    pick_more_better(releases()?, channel).ok_or_else(|| "no release of the fork has a larp-more-better build yet".into())
+}
+
+fn pick_more_better(newest_first: Vec<Release>, channel: Channel) -> Option<Release> {
+    pick_build(newest_first, channel, |r| r.more_better.is_some())
+}
+
+/// The newest of `newest_first` that has the build (`has`) and that `channel` takes, else the
+/// newest that has it at all.
+fn pick_build(newest_first: Vec<Release>, channel: Channel, has: impl Fn(&Release) -> bool) -> Option<Release> {
+    let with: Vec<Release> = newest_first.into_iter().filter(|r| has(r)).collect();
     let taken = |r: &&Release| channel == Channel::PreRelease || !is_pre_release(&r.tag);
     with.iter().find(taken).or_else(|| with.first()).cloned()
 }
@@ -291,6 +309,10 @@ fn release_of(v: &serde_json::Value) -> Result<Release, String> {
         find(&|n| n == "SHA256SUMS.txt").ok_or("the release has no SHA256SUMS.txt")?;
     let sig_url = find(&|n| n == "SHA256SUMS.txt.sig").map(|(_, u)| u);
     let sandwich = find(&|n| n.starts_with(SANDWICH_PREFIX) && n.ends_with(".zip"));
+    // Releases 1.6.4 to 1.6.6 carry a larp-more-better v0.6.3 build under the same prefix,
+    // made for the launcher of that time: not offered.
+    let more_better = find(&|n| n.starts_with(MORE_BETTER_PREFIX) && n.ends_with(".zip"))
+        .filter(|_| matches!((version_key(&tag), version_key(MORE_BETTER_SINCE)), (Some(t), Some(s)) if t >= s));
     let notes = v["body"]
         .as_str()
         .unwrap_or("")
@@ -305,6 +327,7 @@ fn release_of(v: &serde_json::Value) -> Result<Release, String> {
         sums_url,
         sig_url,
         sandwich,
+        more_better,
         notes,
         review: None,
     })
@@ -478,10 +501,76 @@ fn fill_latewarp(root: &Path, dest: &Path) -> String {
     "Frame warp's DLL is in place.".into()
 }
 
-/// Where an older larp-more-better build was installed: `LarpMoreBetter` beside the launcher's folder.
-/// No longer offered; its saves are still taken into LarpSandwich when they are newer.
+/// Where the larp-more-better build is installed: `LarpMoreBetter` beside the launcher's folder
+/// (an older v0.6.3 install there is updated in place; its saves are kept).
 pub fn more_better_dir(root: &Path) -> PathBuf {
     root.parent().unwrap_or(root).join("LarpMoreBetter")
+}
+
+/// The file name every larp-more-better build of a release starts with.
+pub const MORE_BETTER_PREFIX: &str = "larp-more-better-";
+
+/// The first release whose larp-more-better build this launcher installs (v0.8.1 and later).
+pub const MORE_BETTER_SINCE: &str = "fork-v1.7.0-pre.1";
+
+/// larp-more-better's own launcher, at the top of its install: Play opens it.
+pub const MORE_BETTER_EXE: &str = "larp-launcher.exe";
+
+/// Files of a larp-more-better install that hold the player's own settings: written only where
+/// the install has none yet (its `data\` with saves is never in the zip).
+const MORE_BETTER_KEPT: &[&str] = &["lmb.toml", "env.ini", "options.ini", "bindings.ini"];
+
+/// The NVIDIA DLLs larp-more-better v0.8.1 ships (a subset of [`NVIDIA_FILES`], the same bytes):
+/// only these are put in, so the install is laid out as its own release is.
+const MORE_BETTER_NVIDIA: &[&str] = &[
+    "bin/dlss/nvngx_dlssd.dll",
+    "bin/streamline/nvngx_dlss.dll",
+    "bin/streamline/nvngx_dlssg.dll",
+    "bin/streamline/sl.common.dll",
+    "bin/streamline/sl.dlss.dll",
+    "bin/streamline/sl.dlss_g.dll",
+    "bin/streamline/sl.interposer.dll",
+    "bin/streamline/sl.pcl.dll",
+    "bin/streamline/sl.reflex.dll",
+];
+
+/// [`install_sandwich`] for the release's larp-more-better build, into [`more_better_dir`]:
+/// the same signed checksums and scan, the NVIDIA DLLs it ships ([`MORE_BETTER_NVIDIA`]), and
+/// the game folder the launcher knows (`game-dir.txt`, which its launcher reads).
+pub fn install_more_better(
+    root: &Path,
+    rel: &Release,
+    scan: bool,
+    game: Option<&Path>,
+    progress: &dyn Fn(String),
+) -> Result<String, String> {
+    let (name, url) = rel.more_better.as_ref().ok_or("this release has no larp-more-better build")?;
+    let zip = verified_download(rel, name, url, progress)?;
+    let dest = more_better_dir(root);
+    if scan && dest.join("bin").join("larp.exe").is_file() {
+        crate::scan::check(&dest, &zip, progress)?;
+    } else if scan {
+        let found = crate::scan::scan_zip(&dest, &zip)?;
+        progress(format!(
+            "Security scan: first install of larp-more-better, so all {} findings are its own files (its launcher writes settings, the registry for the NVIDIA shader cache, and calls Windows); not a reason to stop. Later updates of it are checked against this install.",
+            found.len()
+        ));
+    }
+    progress(format!("Installing larp-more-better into {}…", dest.display()));
+    std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let game_dir = dest.join("game-dir.txt");
+    if !game_dir.exists() {
+        let known = game
+            .map(|g| g.display().to_string().into_bytes())
+            .or_else(|| std::fs::read(root.join("game-dir.txt")).ok());
+        if let Some(have) = known {
+            std::fs::write(&game_dir, have).map_err(|e| format!("{}: {e}", game_dir.display()))?;
+        }
+    }
+    let done = extract_into(&dest, zip, &rel.tag, MORE_BETTER_KEPT)?;
+    let done = done.trim_end_matches(" The launcher restarts.");
+    let nvidia = fill_nvidia_files(root, &dest, progress, |path| MORE_BETTER_NVIDIA.contains(&path))?;
+    Ok(format!("larp-more-better: {done} {nvidia} Press Play to open it."))
 }
 
 /// NVIDIA DLSS 310.9.16 and Streamline 2.14.16: the DLLs LarpSandwich v0.1.6 ships (the same bytes
@@ -516,11 +605,16 @@ const NVIDIA_FILES: &[(&str, &str, NvidiaSource)] = &[
 /// downloads the same versions); else downloaded from NVIDIA's GitHub. Every file is written only
 /// when its SHA-256 is the listed one.
 fn fill_nvidia(root: &Path, dest: &Path, progress: &dyn Fn(String)) -> Result<String, String> {
+    fill_nvidia_files(root, dest, progress, |_| true)
+}
+
+/// [`fill_nvidia`] for the files of [`NVIDIA_FILES`] whose path `wanted` takes.
+fn fill_nvidia_files(root: &Path, dest: &Path, progress: &dyn Fn(String), wanted: impl Fn(&str) -> bool) -> Result<String, String> {
     let digest = |b: &[u8]| crate::util::hex(&Sha256::digest(b));
     let local = |p: &Path, want: &str| std::fs::read(p).ok().filter(|b| digest(b) == want);
     let mut streamline: Option<zip::ZipArchive<std::io::Cursor<Vec<u8>>>> = None;
     let (mut kept, mut copied, mut downloaded) = (0, 0, 0);
-    for (path, want, source) in NVIDIA_FILES {
+    for (path, want, source) in NVIDIA_FILES.iter().filter(|(path, _, _)| wanted(path)) {
         let target = dest.join(path);
         if local(&target, want).is_some() {
             kept += 1;
@@ -530,10 +624,13 @@ fn fill_nvidia(root: &Path, dest: &Path, progress: &dyn Fn(String)) -> Result<St
             NvidiaSource::Dlss(n) | NvidiaSource::Streamline(n) => *n,
         };
         // The LarpCity install keeps the DLSS DLLs in bin\dlss only.
-        let from_larpcity = local(&root.join(path), want).or_else(|| match source {
-            NvidiaSource::Dlss(_) => local(&root.join("bin/dlss").join(name), want),
-            NvidiaSource::Streamline(_) => None,
-        });
+        let from_larpcity = local(&root.join(path), want)
+            .or_else(|| match source {
+                NvidiaSource::Dlss(_) => local(&root.join("bin/dlss").join(name), want),
+                NvidiaSource::Streamline(_) => None,
+            })
+            // A LarpSandwich install beside it has the same bytes (for larp-more-better's).
+            .or_else(|| local(&sandwich_dir(root).join(path), want));
         let bytes = if let Some(b) = from_larpcity {
             copied += 1;
             b
@@ -572,7 +669,7 @@ fn fill_nvidia(root: &Path, dest: &Path, progress: &dyn Fn(String)) -> Result<St
         std::fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display()))?;
     }
     Ok(format!(
-        "NVIDIA DLSS {NVIDIA_DLSS} and Streamline {NVIDIA_STREAMLINE} as LarpSandwich ships them: {kept} already there, {copied} copied from your existing install, {downloaded} downloaded from NVIDIA."
+        "NVIDIA DLSS {NVIDIA_DLSS} and Streamline {NVIDIA_STREAMLINE} as the build ships them: {kept} already there, {copied} copied from your existing install, {downloaded} downloaded from NVIDIA."
     ))
 }
 
@@ -925,6 +1022,7 @@ mod tests {
             sums_url: String::new(),
             sig_url: None,
             sandwich: sandwich.then(|| (format!("{SANDWICH_PREFIX}{tag}.zip"), String::new())),
+            more_better: None,
             notes: String::new(),
             review: None,
         };
@@ -936,6 +1034,104 @@ mod tests {
         let early = vec![rel("fork-v1.6.7-pre.1", true), rel("fork-v1.6.6", false)];
         assert_eq!(tag(pick_sandwich(early, Channel::Stable)).as_deref(), Some("fork-v1.6.7-pre.1"));
         assert_eq!(tag(pick_sandwich(vec![rel("fork-v1.6.6", false)], Channel::Stable)), None);
+    }
+
+    /// A GitHub release object with these asset names, as `release_of` reads it.
+    fn github_release(tag: &str, assets: &[&str]) -> serde_json::Value {
+        let assets: Vec<serde_json::Value> = assets
+            .iter()
+            .map(|n| serde_json::json!({"name": n, "browser_download_url": format!("https://example.test/{tag}/{n}")}))
+            .collect();
+        serde_json::json!({"tag_name": tag, "assets": assets, "body": ""})
+    }
+
+    #[test]
+    fn a_larp_more_better_build_is_taken_only_from_releases_since_its_return() {
+        let base = ["larp-fork-x-windows-nvidia-UPDATE.zip", "SHA256SUMS.txt", "SHA256SUMS.txt.sig"];
+        let with = |tag: &str, name: &str| {
+            let mut names = base.to_vec();
+            names.push(name);
+            release_of(&github_release(tag, &names)).unwrap()
+        };
+        // 1.7.0-pre.1 on: offered, under its own name.
+        let new = with("fork-v1.7.0-pre.1", "larp-more-better-0.8.1-fork-v1.7.0-pre.1.zip");
+        assert_eq!(new.more_better.as_ref().map(|m| m.0.as_str()), Some("larp-more-better-0.8.1-fork-v1.7.0-pre.1.zip"));
+        assert_eq!(new.sandwich, None);
+        assert!(with("fork-v1.7.1", "larp-more-better-0.8.2-fork-v1.7.1.zip").more_better.is_some());
+        // The v0.6.3 builds of 1.6.4 to 1.6.6 (same prefix): not offered.
+        assert_eq!(with("fork-v1.6.6-pre.4", "larp-more-better-fork-v1.6.6-pre.4.zip").more_better, None);
+        assert_eq!(with("fork-v1.6.5", "larp-more-better-fork-v1.6.5.zip").more_better, None);
+        // A LarpSandwich build is not taken for larp-more-better, nor the reverse.
+        let sw = with("fork-v1.7.0", "larpsandwich-fork-v1.7.0.zip");
+        assert!(sw.sandwich.is_some() && sw.more_better.is_none());
+    }
+
+    #[test]
+    fn larp_more_better_installs_from_the_newest_release_the_channel_takes() {
+        let rel = |tag: &str, mb: bool| Release {
+            tag: tag.into(),
+            zip_name: String::new(),
+            zip_url: String::new(),
+            sums_url: String::new(),
+            sig_url: None,
+            sandwich: Some((format!("{SANDWICH_PREFIX}{tag}.zip"), String::new())),
+            more_better: mb.then(|| (format!("{MORE_BETTER_PREFIX}0.8.1-{tag}.zip"), String::new())),
+            notes: String::new(),
+            review: None,
+        };
+        let tag = |r: Option<Release>| r.map(|r| r.tag);
+        // Its first build comes as a pre-release: Stable takes it too, while no stable one has it.
+        let first = || vec![rel("fork-v1.7.0-pre.1", true), rel("fork-v1.6.9", false)];
+        assert_eq!(tag(pick_more_better(first(), Channel::Stable)).as_deref(), Some("fork-v1.7.0-pre.1"));
+        assert_eq!(tag(pick_more_better(first(), Channel::PreRelease)).as_deref(), Some("fork-v1.7.0-pre.1"));
+        // LarpSandwich comes from its own newest release, unaffected.
+        assert_eq!(tag(pick_sandwich(first(), Channel::Stable)).as_deref(), Some("fork-v1.6.9"));
+        let later = vec![rel("fork-v1.7.1-pre.1", true), rel("fork-v1.7.0", true), rel("fork-v1.6.9", false)];
+        assert_eq!(tag(pick_more_better(later.clone(), Channel::Stable)).as_deref(), Some("fork-v1.7.0"));
+        assert_eq!(tag(pick_more_better(later, Channel::PreRelease)).as_deref(), Some("fork-v1.7.1-pre.1"));
+        assert_eq!(tag(pick_more_better(vec![rel("fork-v1.6.9", false)], Channel::Stable)), None);
+    }
+
+    #[test]
+    fn larp_more_better_gets_only_the_nvidia_files_its_release_ships() {
+        // Every one is among the pinned files, so each is checked against its SHA-256.
+        for f in MORE_BETTER_NVIDIA {
+            assert!(NVIDIA_FILES.iter().any(|(p, _, _)| p == f), "{f} is not pinned");
+        }
+        // LarpSandwich's extras (DLSS SR and FG in bin\dlss, RR beside Streamline) are left out.
+        for extra in ["bin/dlss/nvngx_dlss.dll", "bin/dlss/nvngx_dlssg.dll", "bin/streamline/nvngx_dlssd.dll"] {
+            assert!(!MORE_BETTER_NVIDIA.contains(&extra), "{extra}");
+        }
+        assert_eq!(MORE_BETTER_NVIDIA.len(), 9);
+    }
+
+    /// Installs a packed larp-more-better zip as the updater does, without downloading. Run by
+    /// hand: `LARP_TEST_MORE_BETTER_ZIP=<zip> LARP_TEST_NVIDIA_FROM=<an install with bin\\dlss and
+    /// bin\\streamline> cargo test -p larp-launcher a_packed_larp_more_better_installs -- --ignored`.
+    #[test]
+    #[ignore = "needs a packed zip and an install to copy NVIDIA's DLLs from"]
+    fn a_packed_larp_more_better_installs() {
+        let zip = std::fs::read(std::env::var("LARP_TEST_MORE_BETTER_ZIP").unwrap()).unwrap();
+        let from = PathBuf::from(std::env::var("LARP_TEST_NVIDIA_FROM").unwrap());
+        let base = std::env::temp_dir().join(format!("larp-mb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dest = more_better_dir(&base.join("Larp"));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("lmb.toml"), b"[meta]\nmine = true\n").unwrap();
+        let done = extract_into(&dest, zip, MORE_BETTER_SINCE, MORE_BETTER_KEPT).unwrap();
+        let nvidia = fill_nvidia_files(&from, &dest, &|l| println!("{l}"), |p| MORE_BETTER_NVIDIA.contains(&p)).unwrap();
+        println!("{done}\n{nvidia}");
+        assert!(nvidia.contains("9 copied from your existing install"), "{nvidia}");
+        for f in [MORE_BETTER_EXE, "bin/larp.exe", "bin/larp-znver5.exe", "bin/version.json", "bin/D3D12/D3D12Core.dll"]
+            .into_iter()
+            .chain(MORE_BETTER_NVIDIA.iter().copied())
+        {
+            assert!(dest.join(f).is_file(), "{f} missing");
+        }
+        assert!(!dest.join("bin/dlss/nvngx_dlss.dll").exists(), "a DLL its release does not ship");
+        assert_eq!(std::fs::read(dest.join("lmb.toml")).unwrap(), b"[meta]\nmine = true\n");
+        assert_eq!(installed_tag(&installed(&dest)).as_deref(), Some(MORE_BETTER_SINCE));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Installs a packed LarpSandwich zip as the updater does, without downloading: extracts it into

@@ -15,6 +15,16 @@ pub enum Console {
     SeriesS,
 }
 
+/// The game build the Play tab installs and opens. Saves follow the player between them: before
+/// one opens, the other's are taken in when they were saved later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameBuild {
+    /// LarpSandwich, in `LarpSandwich\` beside this folder (the default since 1.6.7).
+    Sandwich,
+    /// larp-more-better (v0.8.1 and later, with the fork's changes), in `LarpMoreBetter\`.
+    MoreBetter,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub controls: Controls,
@@ -60,6 +70,8 @@ pub struct Config {
     /// larp-more-better's render size as a percentage of the output (33 to 100); `None`: its
     /// own upscaler mode setting.
     pub mb_upscale: Option<u32>,
+    /// The game build the Play tab shows (`game_build`).
+    pub game: GameBuild,
 }
 
 impl Default for Config {
@@ -86,6 +98,7 @@ impl Default for Config {
             mb_ultrawide: false,
             mb_ultrawide_size: None,
             mb_upscale: None,
+            game: GameBuild::Sandwich,
         }
     }
 }
@@ -144,6 +157,9 @@ impl Config {
                         _ => None,
                     }
                 }
+                "game_build" => {
+                    c.game = if v == "larp-more-better" { GameBuild::MoreBetter } else { GameBuild::Sandwich }
+                }
                 "ultrawide_size" => c.ultrawide_size = size(v),
                 "tuned_output" => c.tuned_output = size(v),
                 "security_review" => {
@@ -182,7 +198,7 @@ impl Config {
         };
         let yes = |b: bool| if b { "yes" } else { "no" };
         let text = format!(
-            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\ntuned_output = {}\r\nupdate_channel = {}\r\nsecurity_review = {}\r\nplay_build = {}\r\nmb_ultrawide = {}\r\nmb_ultrawide_size = {}\r\nmb_upscale = {}\r\n",
+            "; LarpLauncher's choices\r\ncontrols = {controls}\r\nconsole = {console}\r\nupdates = {}\r\nlast_update_check = {}\r\nnvidia_app_done = {}\r\non_top_while_playing = {}\r\nauto_adjust = {}\r\ntuned_upscale = {}\r\nmods_sdk = {}\r\nultrawide = {}\r\ndiscord_reports = {}\r\nultrawide_size = {}\r\ngithub_reports = {}\r\nscan_updates = {}\r\ntuned_output = {}\r\nupdate_channel = {}\r\nsecurity_review = {}\r\nplay_build = {}\r\nmb_ultrawide = {}\r\nmb_ultrawide_size = {}\r\nmb_upscale = {}\r\ngame_build = {}\r\n",
             if self.updates { "on" } else { "off" },
             self.last_update_check,
             yes(self.nvidia_app_done),
@@ -212,6 +228,10 @@ impl Config {
             yes(self.mb_ultrawide),
             self.mb_ultrawide_size.map_or("desktop".to_owned(), |(w, h)| format!("{w}x{h}")),
             self.mb_upscale.map_or("own".to_owned(), |p| format!("{p}%")),
+            match self.game {
+                GameBuild::Sandwich => "larpsandwich",
+                GameBuild::MoreBetter => "larp-more-better",
+            },
         );
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -270,6 +290,14 @@ mod play_build_tests {
         let c = Config { mb_upscale: None, ..Config::default() };
         c.save(&path);
         assert_eq!(Config::load(&path).mb_upscale, None);
+        // The game build: kept; a file from before it, or the old LarpCity choice, is LarpSandwich.
+        for game in [super::GameBuild::MoreBetter, super::GameBuild::Sandwich] {
+            Config { game, ..Config::default() }.save(&path);
+            assert_eq!(Config::load(&path).game, game);
+        }
+        std::fs::write(&path, "play_build = larp-more-better\r\n").unwrap();
+        let old = Config::load(&path);
+        assert_eq!((old.game, old.play_more_better), (super::GameBuild::Sandwich, Some(true)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
