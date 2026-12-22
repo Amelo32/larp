@@ -554,8 +554,8 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.label("Install:");
-            ui.radio_value(&mut self.pick, Pick::Game(GameBuild::Sandwich), "LarpSandwich (the game)");
             ui.radio_value(&mut self.pick, Pick::Game(GameBuild::MoreBetter), "larp-more-better (the game)");
+            ui.radio_value(&mut self.pick, Pick::Game(GameBuild::Sandwich), "LarpSandwich (the game)");
             ui.radio_value(&mut self.pick, Pick::Launcher, "LarpLauncher (this launcher)");
         });
         let game = match self.pick {
@@ -1210,8 +1210,8 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Game build:").strong());
             let before = self.cfg.game;
-            ui.radio_value(&mut self.cfg.game, GameBuild::Sandwich, "LarpSandwich");
             ui.radio_value(&mut self.cfg.game, GameBuild::MoreBetter, "larp-more-better");
+            ui.radio_value(&mut self.cfg.game, GameBuild::Sandwich, "LarpSandwich");
             if before != self.cfg.game {
                 self.cfg.save(&self.paths.config_file());
                 self.pick = Pick::Game(self.cfg.game);
@@ -1365,8 +1365,8 @@ impl App {
             && (build == GameBuild::Sandwich || build_tag(&dir).as_deref().is_some_and(more_better_current));
         ui.heading(name);
         ui.label(RichText::new(match build {
-            GameBuild::Sandwich => format!("MishuMocha's LarpSandwich with the fork's changes (Beer Ray Reconstruction, its fog guides, RTX 50 tuning), in {}.", dir.display()),
-            GameBuild::MoreBetter => format!("larp-more-better 0.8.1 (its own launcher, presets and F10 menu) with the fork's Ray Reconstruction fog guides and reflection-size fix, in {}.", dir.display()),
+            GameBuild::Sandwich => format!("MishuMocha's LarpSandwich with the fork's changes (Beer Ray Reconstruction, RTX 50 tuning), in {}.", dir.display()),
+            GameBuild::MoreBetter => format!("larp-more-better 0.8.1 (its own launcher, presets and F10 menu) with the fork's fixes (smoother Streamline frame generation, RT local shadows, night glass and distant window flicker, mouse after overlays), in {}.", dir.display()),
         }).weak());
         ui.label(RichText::new(self.hw.summary()).weak());
         ui.add_space(8.0);
@@ -2503,8 +2503,9 @@ mod build_tests {
         std::fs::read_to_string(title.join("saves").join(saves::USER).join("cfg/Player~1").join(version).join("0")).ok()
     }
 
-    fn scratch() -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!("larp-builds-{}", std::process::id()));
+    /// A folder of the test's own (`name`): the tests run in parallel.
+    fn scratch(name: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("larp-builds-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("Larp");
         std::fs::create_dir_all(&root).unwrap();
@@ -2513,7 +2514,7 @@ mod build_tests {
 
     #[test]
     fn saves_follow_the_player_between_the_two_builds() {
-        let (base, root) = scratch();
+        let (base, root) = scratch("saves");
         let larpcity = root.join("data").join(paths::TITLE);
         let title = |b| build_dir(&root, b).join("data").join(paths::TITLE);
         save(&title(GameBuild::Sandwich), "v1", "played in LarpSandwich");
@@ -2554,7 +2555,7 @@ mod build_tests {
         assert!(!more_better_current("fork-v1.6.6-pre.4"));
         assert!(!more_better_current("fork-v1.6.5"));
         // A folder this launcher did not install has no tag.
-        let (base, root) = scratch();
+        let (base, root) = scratch("tag");
         assert_eq!(build_tag(&build_dir(&root, GameBuild::MoreBetter)), None);
         let _ = std::fs::remove_dir_all(&base);
     }

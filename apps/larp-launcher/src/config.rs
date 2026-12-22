@@ -19,9 +19,10 @@ pub enum Console {
 /// one opens, the other's are taken in when they were saved later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GameBuild {
-    /// LarpSandwich, in `LarpSandwich\` beside this folder (the default since 1.6.7).
+    /// LarpSandwich, in `LarpSandwich\` beside this folder (the default from 1.6.7 to 1.7.0).
     Sandwich,
-    /// larp-more-better (v0.8.1 and later, with the fork's changes), in `LarpMoreBetter\`.
+    /// larp-more-better (v0.8.1 and later, with the fork's changes), in `LarpMoreBetter\`: the
+    /// default since 1.7.1 (a choice saved before stays).
     MoreBetter,
 }
 
@@ -98,7 +99,7 @@ impl Default for Config {
             mb_ultrawide: false,
             mb_ultrawide_size: None,
             mb_upscale: None,
-            game: GameBuild::Sandwich,
+            game: GameBuild::MoreBetter,
         }
     }
 }
@@ -158,7 +159,7 @@ impl Config {
                     }
                 }
                 "game_build" => {
-                    c.game = if v == "larp-more-better" { GameBuild::MoreBetter } else { GameBuild::Sandwich }
+                    c.game = if v == "larpsandwich" { GameBuild::Sandwich } else { GameBuild::MoreBetter }
                 }
                 "ultrawide_size" => c.ultrawide_size = size(v),
                 "tuned_output" => c.tuned_output = size(v),
@@ -290,14 +291,15 @@ mod play_build_tests {
         let c = Config { mb_upscale: None, ..Config::default() };
         c.save(&path);
         assert_eq!(Config::load(&path).mb_upscale, None);
-        // The game build: kept; a file from before it, or the old LarpCity choice, is LarpSandwich.
+        // The game build: kept; a file from before it, or the old LarpCity choice, is larp-more-better.
         for game in [super::GameBuild::MoreBetter, super::GameBuild::Sandwich] {
             Config { game, ..Config::default() }.save(&path);
             assert_eq!(Config::load(&path).game, game);
         }
         std::fs::write(&path, "play_build = larp-more-better\r\n").unwrap();
         let old = Config::load(&path);
-        assert_eq!((old.game, old.play_more_better), (super::GameBuild::Sandwich, Some(true)));
+        assert_eq!((old.game, old.play_more_better), (super::GameBuild::MoreBetter, Some(true)));
+        assert_eq!(Config::default().game, super::GameBuild::MoreBetter);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
