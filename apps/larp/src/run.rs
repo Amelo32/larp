@@ -172,11 +172,22 @@ fn sga_step4b_bridge() -> larp_recomp::sga_step4b::Step4bBridge {
     }
 }
 
+/// Whether `res` takes the native output profile (`hooks::ultrawide_output`):
+/// the listed 16:10 and ultrawide modes, and any other size wider than 16:9
+/// (a DSR / DLDSR desktop such as 4587x1920 on a 3440x1440 monitor). The title
+/// renders only its own 16:9 modes otherwise, so a wider size on the plain UI
+/// pool patch left the pool larger than the title used and failed its
+/// `+0x247AF2D` check at start.
 fn is_native_ultrawide(res: (u32, u32)) -> bool {
-    matches!(
+    /// D3D12's largest 2D texture side.
+    const MAX_SIDE: u32 = 16_384;
+    let listed = matches!(
         res,
         (1920, 1200) | (2560, 1080) | (2560, 1600) | (3440, 1440) | (3840, 1600) | (5120, 1440) | (5120, 2160)
-    )
+    );
+    let (w, h) = res;
+    let wider = u64::from(w) * 9 > u64::from(h) * 16 && w <= MAX_SIDE && h >= 720;
+    listed || wider
 }
 
 fn should_auto_enable_virtual_hud(res: (u32, u32), series_s: bool, hash: &str) -> bool {
@@ -1446,6 +1457,14 @@ mod output_tests {
             assert!(is_native_ultrawide(size), "{size:?}");
         }
         for size in [(3840, 2160), (2560, 1440), (1920, 1080)] {
+            assert!(!is_native_ultrawide(size), "{size:?}");
+        }
+        // DSR / DLDSR desktops on ultrawide monitors take the native profile too.
+        for size in [(4587, 1920), (5160, 2160), (6880, 2880), (7680, 2160)] {
+            assert!(is_native_ultrawide(size), "{size:?}");
+        }
+        // Not past the texture limit, nor tiny, nor taller than 16:9 off the list.
+        for size in [(16_385, 4320), (1200, 500), (2880, 1800)] {
             assert!(!is_native_ultrawide(size), "{size:?}");
         }
     }
