@@ -545,3 +545,14 @@ busy 28.2 ms (union of their intervals).
   1.7 ms together.
 - Per-event warps activity is low (1–5% geometry), so the foliage cost is the work's amount and its
   many small indirect draws, not occupancy.
+
+### VODKA v0.9.0's hand-written replacements against larp-more-better (2026-12-23)
+
+VODKA ships replacements for 110 programs; larp-more-better 1.7.3-pre.1 ships none (`bin\shader-replace`
+holds only `MANIFEST.json`). Eight cover programs heavy in the grass frame (final pass `7c649c422f6208e4`,
+foliage pixel `43fc2af1f70920f1` / `6539386abadf88c7` / `64ea0f3428db6a24`, lighting compute
+`940c2635`, `34fb51b8`, `f0c91b4d`, `2dc364df`). The four pixel ones compile with our build's dxc flags
+(8–18 KB, smaller than our translations), but `larp translate` refuses them: they bind the table-slot
+lists at raw SRV `t252 space1`, while our translator gives these programs flat-table CBVs in `space3`.
+`7c649c42` is left to the native HDR join. Porting means rewriting each against our interface; the
+foliage pixel stages are not register-limited in the grass capture, so they are not worth it.
