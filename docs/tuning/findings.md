@@ -171,3 +171,21 @@ Lowering the three shadow/tessellation settings and RR Balanced → Performance 
 
 Foliage draws are about 7 ms a frame. The shadow and render-scale settings tried do not touch the
 grass mesh programs; next: `grass_lod` (grass detail distance) below the game's value.
+
+### Where the grass gaps come from (2026-12-22, same spot and settings)
+
+- **Reflex sleep off** (`LARP_REFLEX_SLEEP=0`): 26.8–28.1 fps (no change); card idle between lists
+  8.4 → 5.2–6.4 ms. The title's submit thread then blocked 28.6 ms in the present and 5.4 ms in
+  ExecuteCommandLists instead of in Reflex's sleep. Not worth the input lag.
+- **Settle tallies** (test build, info-level relay lines with `LARP_CARD_TIMES`, Reflex on): 10
+  submissions a frame sent ahead, **0 settles, 0.0 ms waiting for the card**; ExecuteCommandLists
+  1.6 ms a frame inside the layer. larp's submission path does not hold the card back.
+- With Reflex on the title records nothing for 25 ms after a present, then all draws in ms 25–38 and
+  its submissions in ms 33–37; the card runs dry between them ("not yet sent" 3.3 ms, "sent and not
+  begun" just in time 3.4 ms).
+- The graphics queue's "idle" also covers time the card spends on the present queue: DLSS frame
+  generation (3x, 4587x1920) runs there and is not in the graphics queue's times (2.4 ms after the
+  present's copy). Earlier: without frame generation the same kind of scene held 30 fps.
+- Next, settings not code: frame generation 2x against 3x, and output at the monitor's 3440x1440
+  against DLDSR 4587x1920 (Ray Reconstruction 4.3 ms, frame generation, the final pass and NIS all run
+  at output size).
