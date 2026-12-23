@@ -509,3 +509,21 @@ The first 2047 launch re-translated everything (about 16 min).
 - Per program, the largest moves are ±0.05 ms and go both ways (e.g. 818a9a0e −0.028, 6697dff1 +0.018).
 - Takeaway: the driver already does what the extra passes do. Instruction/select counts are not what limits
   the card here; the spot is limited by the title's CPU (see docs/tuning/findings.md).
+
+## Terrain and foliage programs: console against translation (2026-12-23)
+
+- `larp shader-info` on `shaders.rpf`: 26,503 containers, **0 with LLVM bitcode**: the title ships only
+  GFX10 code, so translating it is the only route (no high-level DXIL to recompile).
+- The heaviest "grass" draws in the grass card times are the **terrain**: mesh `df4b2c7798c14c90` and
+  `a6a6702e5c2a8ba9` are `MS_VS_TransformTerrainNormalTint`; their pixel programs (`d9fcb8a4425fc59b`,
+  `43fc2af1f70920f1`, `PS_DeferredTexturedStdNC`) are small. Foliage meshes `adc5c689b0552cc2` /
+  `89a622617919c92a` are `MS_VS_PropFoliage(Skin)Deferred`.
+- Console registers (native record): terrain meshes wave64, **111** and 82 VGPRs; foliage meshes wave64,
+  136 and 138; their pixel programs 31–35. All mesh programs and 91% of pixel programs are wave64; median
+  VGPRs Ps 36, Ms 45 (p90 112–114).
+- Translated for a 32-wide host (`LARP_HOST_MAX_WAVE=32`, `larp translate`, dxc `-dumpbin`): no
+  groupshared, no barriers, 3–4 wave ops each; terrain mesh 2,205 DXIL ops (console 22 KB code), 128
+  threads, at most 128 vertices and 128 triangles, 7 attribute rows. The translation adds no cross-lane
+  emulation here: the cost is the title's own per-vertex work (306 buffer loads, 38 texture reads).
+- Still unknown: NVIDIA's register count and occupancy for these programs (needs a PIX capture in the
+  grass), and whether the 128/128 mesh output limits cost occupancy on the host.
