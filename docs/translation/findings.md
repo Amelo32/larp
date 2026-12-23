@@ -527,3 +527,21 @@ The first 2047 launch re-translated everything (about 16 min).
   emulation here: the cost is the title's own per-vertex work (306 buffer loads, 38 texture reads).
 - Still unknown: NVIDIA's register count and occupancy for these programs (needs a PIX capture in the
   grass), and whether the 128/128 mesh output limits cost occupancy on the host.
+
+### PIX capture in the grass (`captures/grass.wpix`, 2026-12-23)
+
+Taken with frame generation off, `LARP_PIX=1`, and `LARP_RT_NVAPI_NATIVE=0` + `LARP_REBAR_FED_HEAP=0`:
+with NVAPI shader extensions and the GPU_UPLOAD fed heap on, PIX 2612.15 and 2612.02 both threw inside
+the title's `ExecuteCommandLists` (`host.rs` `execute_lists`) at capture and the game aborted. Exported
+with pixtool (admin) from "Graphics Queue 0": 52,115 events, frame span 38.5 ms, draws and dispatches
+busy 28.2 ms (union of their intervals).
+
+- The terrain, foliage and grass mesh programs run as ExecuteIndirect (3,563 DispatchMesh are small).
+  Their groups: about 60–64 registers per thread in the geometry stages and 9–15 in the pixel stage
+  (`tpc__average_registers_per_thread_*`; units as PIX reports them), pixel warp launch stalled on
+  register allocation 0–10%. **Register allocation does not limit the foliage passes**: the
+  "too many registers" reading of the city capture does not hold here.
+- The draws that do stall on register allocation (87–95%) are a few full-screen pixel passes, about
+  1.7 ms together.
+- Per-event warps activity is low (1–5% geometry), so the foliage cost is the work's amount and its
+  many small indirect draws, not occupancy.
