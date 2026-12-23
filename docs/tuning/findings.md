@@ -151,3 +151,23 @@ prio, defer; 5 s windows with the card ≥50% busy.
 - **Record priority:** no gain on this 8-core X3D (−1 fps, +0.8 ms p99, inside noise). The doc's −3.6 ms was a
   Ryzen 7 3700X; this CPU has the headroom already.
 - Neither is worth turning on by default for this machine from this data.
+
+## Grass and trees cost (larp-more-better 1.7.3-pre.1, 2026-12-22)
+
+DLDSR 4587x1920, Ray Reconstruction (raw) Performance, Streamline 3x, 30 fps cap; see-through shadows,
+grass shadows and tessellation already lowered to medium. Standing in a grass and tree area,
+`LARP_CARD_TIMES=1`, 5 s windows: **26–28 fps, 36 ms a frame**, graphics queue 27.4–30.7 ms a frame;
+`nvidia-smi` 94% busy (77–99), 240 W; no game thread above 31% of a core (the card is the limit).
+Lowering the three shadow/tessellation settings and RR Balanced → Performance did not move fps.
+
+| What ran | ms a frame |
+|---|---|
+| Grass: mesh df4b2c7798c14c90 + pixel d9fcb8a4425fc59b | **3.52** (0.75 in the city) |
+| Grass: mesh a6a6702e5c2a8ba9 + pixel 43fc2af1f70920f1 | 1.41 (0.55 in the city) |
+| Trees: mesh 89a622617919c92a + pixel 6539386abadf88c7 / mesh adc5c689b0552cc2 + pixel 64ea0f3428db6a24 | 1.00 / 0.48 |
+| mesh c89489afd89ee7f0 + pixel 59b1ba494f18c894 | 0.64 |
+| DLSS Ray Reconstruction (output size) | 4.40 |
+| Card between lists (idle) | 8.42: title had not sent the next submission 3.92; sent and not begun 3.71; behind the present's copy (frame generation) 2.18 |
+
+Foliage draws are about 7 ms a frame. The shadow and render-scale settings tried do not touch the
+grass mesh programs; next: `grass_lod` (grass detail distance) below the game's value.
