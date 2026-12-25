@@ -158,7 +158,7 @@ fn link(id: SettingId) -> Link {
         SettingId::Vignette => Link::Kept { key: "vignette", var: Some("LARP_VIGNETTE"), values: &["0", "1"], takes: Takes::Start },
         SettingId::Resolution => Link::Opt {
             key: "resolution",
-            picks: &["", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720"],
+            picks: &["", "5120x2880", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720"],
         },
         SettingId::Vsync => Link::Kept { key: "vsync", var: Some("LARP_VSYNC"), values: &["0", "1"], takes: Takes::Now },
         SettingId::RtGiUltra => Link::Kept { key: "rt_gi_ultra", var: Some("LARP_RT_GI_ULTRA"), values: &["0", "1"], takes: Takes::Start },

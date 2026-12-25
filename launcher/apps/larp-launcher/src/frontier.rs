@@ -36,6 +36,7 @@ pub const RESOLUTION_WHITELIST: &[&str] = &[
     "3840x2160",
     "5120x1440",
     "5120x2160",
+    "5120x2880",
 ];
 
 pub const HEATWAVE_PIPELINES: [&str; 3] =
@@ -2388,6 +2389,7 @@ mod tests {
         assert_eq!(clamp_match_monitor("2880x1800", false), "2560x1440");
         assert_eq!(clamp_match_monitor("3840x2400", false), "3840x2160");
         assert_eq!(clamp_match_monitor("2560x1080", false), "2560x1080");
+        assert_eq!(clamp_match_monitor("5120x2880", false), "5120x2880");
         // Ultrawide must NEVER leak onto Series S!
         assert_eq!(clamp_match_monitor("3440x1440", true), "2560x1440");
         assert_eq!(clamp_match_monitor("2560x1080", true), "1920x1080");
