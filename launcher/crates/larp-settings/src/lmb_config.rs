@@ -52,6 +52,7 @@ pub const SUPPORTED_RESOLUTIONS: &[&str] = &[
     "3840x2160",
     "5120x1440",
     "5120x2160",
+    "5120x2880",
 ];
 
 pub fn normalize_upscaler_mode(raw: &str) -> String {
@@ -3234,7 +3235,7 @@ future_ui_flag = \"keep\"\n";
 
     #[test]
     fn resolutions_16_10_and_ultra_quality_round_trip_without_downgrade() {
-        for res in ["1920x1200", "2560x1600"] {
+        for res in ["1920x1200", "2560x1600", "5120x2880"] {
             assert!(SUPPORTED_RESOLUTIONS.contains(&res), "{res}");
             let mut cfg = LmbConfig::default();
             cfg.set_resolution(res);
