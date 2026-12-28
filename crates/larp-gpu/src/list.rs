@@ -3962,6 +3962,10 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
+    // Like CopyTextureRegion, this is an ordering boundary. A native item
+    // can be recorded through a thin front, so seal jobs on its back list.
+    let this = thin::for_external(this);
+    note_rect_wave_hazard(this);
     let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
     };
@@ -3996,6 +4000,23 @@ pub(crate) fn copy_into_block(
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     list.mark_work();
     list.bump_indirect_epoch();
+    // Observed on the phone capture path before the gallery JPEG is written.
+    // Order this snapshot against writes through other views and reuse of
+    // the target, even when a layout transition only covers one resource.
+    let fp = footprint.Footprint;
+    let snapshot = subresource == 0
+        && (fp.Width, fp.Height, fp.Depth) == (960, 536, 1)
+        && fp.RowPitch == 3840;
+    if snapshot {
+        tracing::info!(
+            format = fp.Format.0,
+            pitch = fp.RowPitch,
+            compute = list.is_compute(),
+            transition = bracket.is_some(),
+            "copyback: ordered 960x536 snapshot"
+        );
+        crate::barriers::sync_wait(list);
+    }
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::flush(list);
         crate::barriers::record_textures_q(list.list(), &[to_barrier], list.is_compute());
@@ -4023,6 +4044,9 @@ pub(crate) fn copy_into_block(
         crate::barriers::record_textures_q(list.list(), &[from_barrier], list.is_compute());
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
+    if snapshot {
+        crate::barriers::sync_wait(list);
     }
     list.keep(buffer);
     true
@@ -5751,6 +5775,80 @@ impl TestDirectList {
 #[cfg(test)]
 pub(crate) fn test_direct_list() -> TestDirectList {
     TestDirectList(boxed(0, std::ptr::null(), Made::Title))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+fn photo_item_keeps_all_rows_across_target_reuse() {
+    use crate::copyback::buffers;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    let host = crate::host::host().expect("D3D12 host");
+    let mut memory = vec![0u8; 4 << 20];
+    let address = (memory.as_mut_ptr() as usize).next_multiple_of(65536);
+    let resource = crate::resource::texture_at_address_for_test(
+        address as u64,
+        DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32,
+        [960, 536],
+    );
+    let copy = crate::resource::host_copy(resource).expect("host texture");
+    let rtv = copy.ensure_clear_rtvs().unwrap().handle(0, 0).unwrap();
+    let wrapper = test_direct_list();
+    let list = wrapper.host();
+    assert!(buffers::card_written(resource as usize));
+    let block = buffers::item_block(resource as usize, 0, 0, 3840, 3840 * 536).unwrap();
+    crate::barriers::title_transition(list, resource as usize, 0, 0, 4);
+    crate::barriers::flush(list);
+    let top = RECT {
+        left: 0,
+        top: 0,
+        right: 960,
+        bottom: 179,
+    };
+    // SAFETY: live RTV in render-target layout, both rectangles within bounds.
+    unsafe {
+        list.list()
+            .ClearRenderTargetView(rtv, &[0., 1., 0., 1.], None);
+        list.list()
+            .ClearRenderTargetView(rtv, &[1., 0., 0., 1.], Some(&[top]));
+    }
+    assert!(buffers::item_copy(wrapper.as_this() as usize, block));
+    // Reuse the same target immediately. Its clear must not reach the photo.
+    // SAFETY: the copy restored the live texture to its render-target layout.
+    unsafe { list.list().ClearRenderTargetView(rtv, &[0.; 4], None) };
+    list.close();
+    host.execute(&[list]);
+    // SAFETY: synchronous submission completed, block is mapped until item_free.
+    let data = unsafe { std::slice::from_raw_parts(block as *const u8, 3840 * 536) };
+    for (y, row) in data.chunks_exact(3840).enumerate() {
+        let expected = if y < 179 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 255, 0, 255]
+        };
+        assert!(
+            row.chunks_exact(4).all(|pixel| pixel == expected),
+            "row {y}"
+        );
+    }
+    assert!(buffers::item_free(block));
+    assert!(
+        wrapper.0.rect_wave_dirty,
+        "readback must separate indirect rect waves"
+    );
+    crate::resource::release_paging_test_texture(resource);
+    if host.debug_layer() {
+        assert_eq!(
+            host.log_messages(),
+            None,
+            "D3D12 readback validation failed"
+        );
+        eprintln!("photo readback: D3D12 debug layer clean");
+    }
 }
 
 #[cfg(test)]
