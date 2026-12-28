@@ -1841,7 +1841,7 @@ mod tests {
 
         for (seq, requested, raw, effective) in [
             (1, "f", dlss::RR_PRESET_F, "f"),
-            (2, "default", dlss::RR_PRESET_DEFAULT, "e"),
+            (2, "default", dlss::RR_PRESET_DEFAULT, "f"),
             (3, "e", dlss::RR_PRESET_E, "e"),
         ] {
             std::fs::write(

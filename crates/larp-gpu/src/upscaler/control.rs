@@ -1033,9 +1033,11 @@ pub(crate) fn rr_render_preset(preset: u32) -> u32 {
 /// Driver-gates RR2 `Preset_F` (`6`): requires NVIDIA driver `>= 580.00` (`58000`).
 #[doc(hidden)]
 pub fn rr_render_preset_for_driver(preset: u32, driver_version: Option<u32>) -> (u32, bool) {
-    let wanted = rr_render_preset(preset);
+    let wanted = match preset {
+        RR_PRESET_DEFAULT => RR_PRESET_F,
+        explicit => explicit,
+    };
     match wanted {
-        RR_PRESET_DEFAULT => (RR_PRESET_E, false),
         RR_PRESET_F if driver_version.is_some_and(|v| v > 0 && v < RR_PRESET_F_MIN_DRIVER) => {
             (RR_PRESET_E, true)
         }
@@ -2514,12 +2516,17 @@ mod tests {
     }
 
     #[test]
-    fn the_default_rr_preset_is_e_on_every_driver_and_an_asked_one_is_kept() {
+    fn the_default_rr_preset_uses_f_with_the_same_driver_fallback_as_explicit_f() {
         use super::{RR_PRESET_D, RR_PRESET_E, RR_PRESET_F, parse_rr_preset, rr_render_preset_for_driver};
-        for driver in [None, Some(0), Some(566_36), Some(579_99), Some(580_00), Some(621_47)] {
+        for (driver, expected) in [
+            (None, (RR_PRESET_F, false)),
+            (Some(0), (RR_PRESET_F, false)),
+            (Some(579_99), (RR_PRESET_E, true)),
+            (Some(580_00), (RR_PRESET_F, false)),
+        ] {
             for unset in ["", "default", "auto", "0"] {
                 let asked = parse_rr_preset(unset).unwrap();
-                assert_eq!(rr_render_preset_for_driver(asked, driver), (RR_PRESET_E, false), "{unset:?} on {driver:?}");
+                assert_eq!(rr_render_preset_for_driver(asked, driver), expected, "{unset:?} on {driver:?}");
             }
         }
         for (name, preset) in [("d", RR_PRESET_D), ("e", RR_PRESET_E), ("f", RR_PRESET_F)] {
