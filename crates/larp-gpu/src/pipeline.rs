@@ -1508,6 +1508,8 @@ struct Pipeline {
     skipped: bool,
     /// Preclassified at creation: one of its shaders is a menu-toggleable heatwave pass.
     heatwave: bool,
+    /// The [`HAZE_FOG`] pair whose heat haze form this is: its plain twin runs with the haze off.
+    haze_fog: Option<u8>,
     /// Runtime Depth of Field toggle action (`crate::dof`, #108). Purely runtime;
     /// never affects shader cache keys, PSO blob keys, or `LARP_SKIP_PIPELINES`.
     dof_action: crate::dof::Action,
@@ -1583,6 +1585,13 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         if let Some(sub) = DOF_SKIP_COMPOSITE.get().and_then(|pending| make::ready(pending)) {
             return Some(sub);
         }
+    }
+    // Until the plain form is made, the haze form runs: it has the fog's light too.
+    if let Some(pair) = p.haze_fog
+        && !heatwave_enabled()
+        && let Some(plain) = PLAIN_FOG[usize::from(pair)].get().and_then(|pending| make::ready(pending))
+    {
+        return Some(plain);
     }
     if let Some(index) = p.distant
         && wants_distant_current()
@@ -1834,11 +1843,8 @@ fn dof_should_skip(action: crate::dof::Action, dof_enabled: bool, skip_composite
     }
 }
 
-const HEATWAVE_HASHES: [&str; 3] = [
-    "0ae87df57872cddb",
-    "a9f81cb27f8acf70",
-    "731a39171b568298",
-];
+/// The passes that only make the haze (`PS_HeatHaze`, `PS_HeatHazeDilate`): left out with it off.
+const HEATWAVE_HASHES: [&str; 2] = ["0ae87df57872cddb", "a9f81cb27f8acf70"];
 
 static HEATWAVE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -1852,6 +1858,23 @@ pub fn heatwave_pinned_off() -> bool {
 
 pub fn heatwave_enabled() -> bool {
     HEATWAVE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The fog composites (`CS_IndirectApplyDiffusionInScattering_HeatHaze` and
+/// `CS_ApplyDiffusionInScattering_HeatHaze`) with the title's own plain form of each. They add
+/// the fog's light to the scene and only bend it where the haze is, so with the haze off they
+/// must not be left out: the light in the fog went with them. A pair has one source, table
+/// layout and tile list, and the haze form's extra output is written only where there is haze.
+pub(crate) const HAZE_FOG: [[&str; 2]; 2] = [
+    ["731a39171b568298", "1a90e86251be0059"],
+    ["2c2075d881142585", "738d38d6515d3176"],
+];
+static PLAIN_FOG: [OnceLock<Arc<make::Pending>>; 2] = [const { OnceLock::new() }; 2];
+
+/// The [`HAZE_FOG`] pair whose haze (`form` 0) or plain (1) program is the only one of `shaders`.
+fn haze_fog_pair(shaders: &[Arc<Shader>], form: usize) -> Option<u8> {
+    let [shader] = shaders else { return None };
+    HAZE_FOG.iter().position(|pair| pair[form] == shader.hash).map(|pair| pair as u8)
 }
 
 fn is_heatwave_pipeline(shaders: &[Arc<Shader>]) -> bool {
@@ -1973,6 +1996,9 @@ fn hand_out(
     if shaders.len() == 1 && shaders[0].hash == crate::dof::SKIP_COMPOSITE_HASH {
         let _ = DOF_SKIP_COMPOSITE.set(host.clone());
     }
+    if let Some(pair) = haze_fog_pair(&shaders, 1) {
+        let _ = PLAIN_FOG[usize::from(pair)].set(host.clone());
+    }
     let distant = match shaders.as_slice() {
         [shader] if shader.stage == "compute" => u64::from_str_radix(&shader.hash, 16).ok().and_then(|program| {
             DISTANT_CURRENT_PROGRAMS.iter().position(|&hash| hash == program).map(|index| index as u8)
@@ -1981,6 +2007,7 @@ fn hand_out(
     };
     let quad = OnceLock::new();
     let heatwave = is_heatwave_pipeline(&shaders);
+    let haze_fog = haze_fog_pair(&shaders, 0);
     let skipped = skipped_shader(&shaders).is_some();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
@@ -1992,6 +2019,7 @@ fn hand_out(
         builder,
         skipped,
         heatwave,
+        haze_fog,
         dof_action,
         distant,
         shaders,
@@ -2438,6 +2466,7 @@ pub(crate) fn test_pipeline_with(
         builder: false,
         skipped: false,
         heatwave: false,
+        haze_fog: None,
         dof_action: crate::dof::Action::Keep,
         distant: None,
     }))
