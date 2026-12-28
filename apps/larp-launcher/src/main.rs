@@ -722,6 +722,9 @@ impl App {
         }
         ui.label(RichText::new(format!("{} updates: {}", rel.tag, what.join(" and "))).strong());
         ui.label(RichText::new(&rel.notes).weak());
+        if more_better && !more_better_native(&update::more_better_dir(&root)) {
+            ui.colored_label(ORANGE, MORE_BETTER_SETUP);
+        }
         if rel.sig_url.is_none() {
             ui.colored_label(RED, RichText::new("⚠ This release is not signed: automatic update refused.").strong());
             return;
@@ -1366,9 +1369,12 @@ impl App {
         ui.heading(name);
         ui.label(RichText::new(match build {
             GameBuild::Sandwich => format!("MishuMocha's LarpSandwich with the fork's changes (Beer Ray Reconstruction, RTX 50 tuning), in {}.", dir.display()),
-            GameBuild::MoreBetter => format!("larp-more-better 0.8.1 (its own launcher, presets and F10 menu) with the fork's fixes (smoother Streamline frame generation, RT local shadows, night glass and distant window flicker, mouse after overlays), in {}.", dir.display()),
+            GameBuild::MoreBetter => format!("larp-more-better 0.9.1 (its own launcher, presets and F10 menu) with the fork's smoother Streamline frame generation, in {}.", dir.display()),
         }).weak());
         ui.label(RichText::new(self.hw.summary()).weak());
+        if build == GameBuild::MoreBetter && !more_better_native(&dir) {
+            ui.colored_label(ORANGE, MORE_BETTER_SETUP);
+        }
         ui.add_space(8.0);
         let ctx = ui.ctx().clone();
         if !installed {
@@ -2262,6 +2268,14 @@ fn more_better_current(tag: &str) -> bool {
     !update::newer(update::MORE_BETTER_SINCE, tag)
 }
 
+/// Whether the larp-more-better in `dir` is v0.9 or later, which its Native Setup prepares.
+fn more_better_native(dir: &std::path::Path) -> bool {
+    dir.join(update::MORE_BETTER_MANIFEST).is_file()
+}
+
+/// Said before v0.9 is installed the first time (its texture packs alone are 62 GB).
+const MORE_BETTER_SETUP: &str = "larp-more-better 0.9.1 prepares the game once before it plays (Native Setup, in its own launcher): this takes a while and about 65 GB of free space on its drive. A 0.8.1 install stays playable until that is done.";
+
 fn install_build(
     build: GameBuild,
     root: &std::path::Path,
@@ -2554,6 +2568,7 @@ mod build_tests {
         // The v0.6.3 installs of 1.6.4 to 1.6.6.
         assert!(!more_better_current("fork-v1.6.6-pre.4"));
         assert!(!more_better_current("fork-v1.6.5"));
+        assert!(more_better_current("fork-v1.7.3"), "a v0.8.1 install is offered v0.9.1");
         // A folder this launcher did not install has no tag.
         let (base, root) = scratch("tag");
         assert_eq!(build_tag(&build_dir(&root, GameBuild::MoreBetter)), None);
