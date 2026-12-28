@@ -2137,8 +2137,6 @@ impl Boot {
             unsafe { super::pt_lights::install(base)? };
         }
         unsafe { super::list_slices::install(base)? };
-        // SAFETY: before the title runs; it checks every site and installs nothing on a difference.
-        unsafe { larp_hle::rt_local_shadows::install(base) };
         unsafe { super::rt_scene::install(base)? };
         unsafe { super::rt_distant::install(base)? };
         let size = info.size_of_image as usize;

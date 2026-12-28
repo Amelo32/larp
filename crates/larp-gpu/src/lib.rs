@@ -86,7 +86,6 @@ mod local_shadow;
 pub mod rrdecode;
 pub mod pt;
 pub mod diag_counters;
-pub mod rtshadow;
 pub mod rrhit;
 mod rt_telemetry_dump;
 mod rr_sun;

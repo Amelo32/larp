@@ -4507,8 +4507,6 @@ pub fn rt_ultra(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
         return Ok(());
     }
     larp_hle::rtultra::install(base);
-    // SAFETY: the retail image (checked above), before the title runs; every site is checked first.
-    unsafe { larp_hle::rt_local_shadows::install(base) };
     if larp_hle::settings::live() {
         return Ok(());
     }

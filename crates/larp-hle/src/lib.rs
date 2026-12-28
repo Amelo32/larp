@@ -33,7 +33,6 @@ pub mod crashguard;
 pub mod firstperson;
 pub mod rt_distant;
 pub mod rtultra;
-pub mod rt_local_shadows;
 mod host;
 pub mod joinwake;
 pub mod mousehook;

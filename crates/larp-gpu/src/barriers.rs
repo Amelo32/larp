@@ -1102,8 +1102,7 @@ fn s3_prior_layout_sync_access(layout: u32) -> Option<(u32, u32)> {
 
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
-/// [`ACCESS_COPY_DEST`], [`ACCESS_SHADER_RESOURCE`] or
-/// [`ACCESS_UNORDERED_ACCESS`], a compute pass's) and back.
+/// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     // These layouts previously entered a bracket with ALL. The caller may
     // be in a title list with a wider preceding barrier (including an H2
@@ -1157,31 +1156,15 @@ pub(crate) fn around_on_queue(
     is_compute: bool,
     min_sync_before: u32,
 ) -> [Texture; 2] {
-    let to = bracket_layout(access, is_compute);
-    there_and_back(texture, sub, [layout, to], access, is_compute, min_sync_before)
-}
-
-/// The layout [`around`] takes a texture to for `access`.
-fn bracket_layout(access: u32, is_compute: bool) -> u32 {
-    match (access, is_compute) {
+    let to = match (access, is_compute) {
         (ACCESS_COPY_DEST, false) => LAYOUT_COPY_DEST,
         (ACCESS_COPY_DEST, true) => LAYOUT_COMPUTE_COPY_DEST,
         (ACCESS_SHADER_RESOURCE, false) => LAYOUT_SHADER_RESOURCE,
         (ACCESS_SHADER_RESOURCE, true) => LAYOUT_COMPUTE_SHADER_RESOURCE,
-        (ACCESS_UNORDERED_ACCESS, false) => LAYOUT_UNORDERED_ACCESS,
-        (ACCESS_UNORDERED_ACCESS, true) => LAYOUT_COMPUTE_UNORDERED_ACCESS,
         (_, false) => LAYOUT_COPY_SOURCE,
         (_, true) => LAYOUT_COMPUTE_COPY_SOURCE,
-    }
-}
-
-/// The work that uses a texture between the two barriers of [`around`].
-fn bracket_sync(access: u32) -> u32 {
-    match access {
-        ACCESS_SHADER_RESOURCE => SYNC_ALL_SHADING,
-        ACCESS_UNORDERED_ACCESS => SYNC_COMPUTE_SHADING,
-        _ => SYNC_COPY,
-    }
+    };
+    there_and_back(texture, sub, [layout, to], access, is_compute, min_sync_before)
 }
 
 fn there_and_back(
@@ -1193,7 +1176,7 @@ fn there_and_back(
     min_sync_before: u32,
 ) -> [Texture; 2] {
     let resource = texture.as_raw();
-    let used = queue_sync(bracket_sync(access), is_compute);
+    let used = queue_sync(if access == ACCESS_SHADER_RESOURCE { SYNC_ALL_SHADING } else { SYNC_COPY }, is_compute);
     let (sync, held) = layout_sync_access(layout);
     let before = queue_sync(joined_sync(sync, min_sync_before), is_compute);
     let after = queue_sync(sync, is_compute);
@@ -5770,18 +5753,6 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod window_mask_tests {
     use super::*;
-
-    #[test]
-    fn a_bracket_takes_each_access_to_its_layout() {
-        assert_eq!(bracket_layout(ACCESS_COPY_DEST, false), LAYOUT_COPY_DEST);
-        assert_eq!(bracket_layout(ACCESS_SHADER_RESOURCE, false), LAYOUT_SHADER_RESOURCE);
-        assert_eq!(bracket_layout(ACCESS_UNORDERED_ACCESS, false), LAYOUT_UNORDERED_ACCESS);
-        assert_eq!(bracket_layout(ACCESS_UNORDERED_ACCESS, true), LAYOUT_COMPUTE_UNORDERED_ACCESS);
-        assert_eq!(bracket_layout(ACCESS_COPY_SOURCE, false), LAYOUT_COPY_SOURCE);
-        assert_eq!(bracket_sync(ACCESS_UNORDERED_ACCESS), SYNC_COMPUTE_SHADING);
-        assert_eq!(bracket_sync(ACCESS_SHADER_RESOURCE), SYNC_ALL_SHADING);
-        assert_eq!(bracket_sync(ACCESS_COPY_DEST), SYNC_COPY);
-    }
 
     #[test]
     fn window_mask_wait_covers_the_argument_fetch_and_shader_reads() {
