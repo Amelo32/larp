@@ -245,7 +245,7 @@ fn record(
     }
     let [src_to, src_back] = barriers::around(&src.texture, barriers::WHOLE, src_layout, barriers::ACCESS_SHADER_RESOURCE);
     let [dst_to, dst_back] = barriers::around(&dst.texture, barriers::WHOLE, dst_layout, barriers::ACCESS_UNORDERED_ACCESS);
-    let l = &list.list;
+    let l = list.list();
     // SAFETY: an open list; views of live textures in a heap no frame in flight still reads
     // (taken in turn); the title sees both textures in their own layouts at both ends.
     unsafe {
