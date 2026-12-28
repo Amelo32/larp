@@ -94,7 +94,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::RrScale => Some("as Upscaler mode"),
-            Target::RrPreset => Some("E"),
+            Target::RrPreset => Some("F"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
@@ -306,6 +306,7 @@ pub const SETTINGS: &[Setting] = &[
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x2880", size(5120, 2880)),
             c("5120x2160", size(5120, 2160)),
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
@@ -389,7 +390,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "rr_preset",
         page: Page::Picture,
         label: "Ray Reconstruction preset",
-        about: "DLSS Ray Reconstruction transformer model preset (D, E, F or the NVIDIA default).",
+        about: "DLSS Ray Reconstruction model. Auto selects F on NVIDIA drivers 580.00 or newer and E on older drivers.",
         target: Target::RrPreset,
         choices: &[c("auto", 0.0), c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Reset,

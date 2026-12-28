@@ -29,6 +29,17 @@ pub const DEFAULT_RELEASES_PAGE: &str =
     "https://github.com/larp-more-better/larp-more-better/releases";
 
 pub const EXTERNAL_UPDATER_VAR: &str = "RECOMPLAUNCHER";
+pub const FORK_UPDATE_GUIDANCE: &str = "Use LarpLauncher → Updates for this fork";
+
+/// Fork packages ship a marker and are updated by the separate fork launcher.
+pub fn upstream_updates_disabled(root: &Path) -> bool {
+    root.join("FORK.txt").is_file()
+}
+
+fn ensure_upstream_updates_enabled(root: &Path) -> Result<()> {
+    ensure!(!upstream_updates_disabled(root), "{FORK_UPDATE_GUIDANCE}");
+    Ok(())
+}
 const MAX_API_BYTES: usize = 4 << 20;
 const MAX_SUMS_BYTES: usize = 2 << 20;
 const MAX_DOWNLOAD_BYTES: usize = 2 << 30;
@@ -1024,13 +1035,17 @@ pub fn run_cli_check(
         skipped_version: None,
         ignore_skipped: true,
     };
-    let status = check_for_updates_with_options(
-        &installed,
-        DEFAULT_RELEASE_API,
-        DEFAULT_FALLBACK_RELEASE_API,
-        &opts,
-        client,
-    )?;
+    let status = if upstream_updates_disabled(root) {
+        UpdateStatus::Skipped(FORK_UPDATE_GUIDANCE.into())
+    } else {
+        check_for_updates_with_options(
+            &installed,
+            DEFAULT_RELEASE_API,
+            DEFAULT_FALLBACK_RELEASE_API,
+            &opts,
+            client,
+        )?
+    };
     Ok(match status {
         UpdateStatus::UpToDate(ver) => CliUpdateCheckOutput {
             status: "up_to_date".into(),
@@ -1473,6 +1488,7 @@ pub fn download_and_verify_release(
     progress: Option<&Arc<Mutex<UpdateProgress>>>,
     cancel: &CancelToken,
 ) -> Result<(PartialDownload, String)> {
+    ensure_upstream_updates_enabled(root)?;
     ensure_idle_for_update(root)?;
     ensure!(
         info.has_download(),
@@ -2056,6 +2072,7 @@ where
     F: Fn(&Path, &Path) -> std::io::Result<()>,
     G: Fn(&Path, &Path) -> std::io::Result<()>,
 {
+    ensure_upstream_updates_enabled(root)?;
     if let Some(expected) = expected_sha256 {
         set_progress(
             progress,
@@ -2491,6 +2508,9 @@ fn preserve_rollback_point(root: &Path, pending: &Path) -> Result<()> {
 /// Returns metadata about the retained rollback snapshot from the previous completed update,
 /// if intact and safe to apply.
 pub fn available_rollback(root: &Path) -> Option<RollbackInfo> {
+    if upstream_updates_disabled(root) {
+        return None;
+    }
     let dir = inside(root, Path::new(ROLLBACK_DIR)).ok()?;
     if !dir.join("committed").is_file() || !dir.join("rollback.json").is_file() {
         return None;
@@ -2508,6 +2528,7 @@ pub fn available_rollback(root: &Path) -> Option<RollbackInfo> {
 /// binaries via `.old` self-replace when needed, removing files added by the update, and
 /// optionally restoring the pre-update `lmb.toml` snapshot).
 pub fn rollback_previous_update(root: &Path, restore_lmb: bool) -> Result<UpdateApplyReport> {
+    ensure_upstream_updates_enabled(root)?;
     let running = std::env::current_exe().ok();
     rollback_previous_update_with(root, restore_lmb, running.as_deref(), replace_staged_file)
 }
@@ -2828,6 +2849,7 @@ fn install_files(
 }
 
 fn finish_pending(root: &Path) -> Result<()> {
+    ensure_upstream_updates_enabled(root)?;
     let pending = inside(root, Path::new(PENDING))?;
     if !pending.try_exists()? {
         return Ok(());
@@ -2881,6 +2903,7 @@ fn start_update_helper(root: &Path) -> Result<()> {
 #[cfg(windows)]
 pub fn finish_after_exit(root: &Path, parent: u32) -> Result<()> {
     use windows::Win32::{Foundation::*, System::Threading::*};
+    ensure_upstream_updates_enabled(root)?;
     ensure!(
         std::env::current_exe()?
             .file_name()
@@ -2911,6 +2934,9 @@ pub fn finish_after_exit(root: &Path, parent: u32) -> Result<()> {
 
 /// Complete or recover any interrupted update journal and clean up `.old` launcher backups.
 pub fn resume_update(root: &Path) -> Result<bool> {
+    if upstream_updates_disabled(root) {
+        return Ok(false);
+    }
     if !inside(root, Path::new(PENDING))?.try_exists()? {
         cleanup_old_binaries(root);
         return Ok(false);
@@ -2930,6 +2956,34 @@ mod download_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_marker_blocks_upstream_updates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let archive = update_archive(&["runtime.dll"])?;
+        let runtime = root.join("runtime.dll");
+        std::fs::write(&runtime, b"fork")?;
+        let client = MockHttp {
+            responses: Map::from([(DEFAULT_RELEASE_API.into(), Ok(b"[]".to_vec()))]),
+        };
+        assert_ne!(run_cli_check(root, None, &client)?.status, "skipped");
+
+        std::fs::write(root.join("FORK.txt"), "Fork distribution")?;
+        let check = run_cli_check(root, None, &client)?;
+        assert_eq!(check.status, "skipped");
+        assert_eq!(check.detail.as_deref(), Some(FORK_UPDATE_GUIDANCE));
+        assert!(apply_staged_update(root, &archive, None)
+            .unwrap_err().to_string().contains(FORK_UPDATE_GUIDANCE));
+        assert!(available_rollback(root).is_none());
+        assert!(rollback_previous_update(root, false)
+            .unwrap_err().to_string().contains(FORK_UPDATE_GUIDANCE));
+        std::fs::create_dir(root.join(PENDING))?;
+        assert!(!resume_update(root)?);
+        assert!(finish_pending(root).unwrap_err().to_string().contains(FORK_UPDATE_GUIDANCE));
+        assert_eq!(std::fs::read(runtime)?, b"fork");
+        Ok(())
+    }
 
     #[test]
     fn native_update_and_rollback_preserve_user_generated_files() -> Result<()> {

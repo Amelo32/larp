@@ -1632,6 +1632,12 @@ enum OverKind {
     /// FinalGather: 8 groups per 16x16 screen tile (`ceil(W/16) * ceil(H/16) * 8`):
     /// 65,280 at 1080p (1 part), 115,200 at 1440p (2 parts), 259,200 at 2160p (4 parts).
     FinalGather16x16x8,
+    /// Eight 8x4 groups per 16x16 tile, as the final gather: the rays traced from the shader
+    /// bins and the resolves of traced hits. Traced at full size they pass [`PART`] from
+    /// 2288x960 on (DLSS Quality at 3440x1440: 68,640).
+    Tile16x16x8,
+    /// The transmission volumetrics: 256 groups per 128x128 screen tile.
+    Tile128x128x256,
     /// Depends on scene content rather than screen tiles: always keep full [`SPLIT`].
     ByContent,
     ScreenProbes,
@@ -1757,30 +1763,82 @@ pub(crate) fn take_smart_split_stats() -> [u64; 2] {
 
 /// The programs whose indirect dispatches can pass [`PART`] groups in x
 /// ([`bound_split`]), paired with how their bound scales with resolution.
-/// By hash, in order.
+/// The reflection, ray and upscale passes without another source named are from
+/// Darner (TrustNo1, commits 299129fc and 8a09eb4d, GPL-3.0-or-later), which read
+/// the writers of their tile lists: past the limit the tiles at the bottom of the
+/// picture stayed black or kept what they showed before. By hash, in order.
 const OVER: &[(&str, OverKind)] = &[
+    ("03e3e26783a5799b", OverKind::Tile16x16x4), // The ray budget cull (binned)
+    ("049459e0c78e0d50", OverKind::Tile16x16x4), // The water ray pre-pass without screen-space tracing
+    ("068786c4b7e04851", OverKind::Tile16x16x4), // The alpha temporal resolve (another form)
     ("0873f80dd84a3c5c", OverKind::TraceRayBins { traced_view: 56 }), // CS_RaytraceShadows_Mixed: 116,177 at 2160p (Legend 1fcedc3)
+    ("08e50a381bf0a55d", OverKind::ByContent), // The visibility-buffer rays (binned, shared)
     ("09a73f5bcb3ee2e8", OverKind::TraceTiles { groups_per_16x16: 4, traced_view: 16 }), // CS_RayBudgeting_Fill: 80,172 at 2160p (Legend 1fcedc3)
     ("0ea6fac38d096770", OverKind::ByContent),          // DenoiseShadowMaskLDSPacked: by content
     ("0f303afc7d91c03a", OverKind::ByContent),
+    ("0fa0a1fcb90a8d21", OverKind::Tile16x16x8), // The visibility-buffer rays (shader binning)
+    ("0ffd3b911e35e7d0", OverKind::Tile16x16x4), // The first opaque temporal resolve with frame statistics
+    ("1069ceb574bc92ca", OverKind::Tile16x16x4), // The plain alpha resolve
+    ("11276d0c8bbe180a", OverKind::Tile16x16x4), // The water ray pre-pass
     ("1a90e86251be0059", OverKind::ByContent),
     ("1f1fbd86759b3da2", OverKind::Tile8x8),            // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    ("2d16a9b30ad8b6bb", OverKind::Tile8x8), // The reflection blur and history update
     ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
     ("306e8053bb5c7b83", OverKind::ScreenProbes),
+    ("3257f01e42c55983", OverKind::Tile16x16x8), // The voxel resolve of traced hits
     ("34992f2b65a789a5", OverKind::Tile16x16x4),        // TemporalResolve1_Alpha: 4 * ceil(W/16) * ceil(H/16)
+    ("381b0f5373ee35d4", OverKind::Tile16x16x8), // The resolve of traced hits from the visibility buffer
+    ("381ef16494cc782d", OverKind::Tile16x16x8), // The visibility-buffer rays (shader binning, far field)
     ("3adb6fc86da11a5b", OverKind::ScreenProbes),
+    ("3b91b8b7fbd36f87", OverKind::Tile16x16x8), // The water resolve of traced hits from the G-buffer
+    ("3c9d23fa83d63d43", OverKind::Tile16x16x4), // The opaque temporal resolve (second form)
     ("4031c6c05fa7ec48", OverKind::Tile16x16x4),        // CS_TemporalResolveOpaque_FrameStatistics: 80,172 at 2160p (Legend 1fcedc3)
+    ("41d9434155880e8a", OverKind::ByContent), // The visibility-buffer rays (binned, mixed)
+    ("441c0b3940ddfa2d", OverKind::Tile16x16x4), // The plain water resolve
+    ("51ada146938b49a2", OverKind::ByContent), // The shadow rays (shared)
+    ("526c84818961beb6", OverKind::Tile16x16x8), // The voxel rays
     ("559d9f0184e15fe3", OverKind::ByContent),          // TraceShadowRays_Checkerboard: by content
+    ("5bd8c98d531f1ffb", OverKind::Tile16x16x4), // The opaque upscale
+    ("5dc3b25986622949", OverKind::Tile128x128x256), // The transmission volumetrics
+    ("6547aeeef562cc81", OverKind::Tile16x16x4), // The first opaque temporal resolve
+    ("697f2629f7dc5be0", OverKind::ByContent), // The voxel rays (binned)
+    ("6d7fe7745ab9c6d8", OverKind::ByContent), // The visibility-buffer rays (binned, mixed, far field)
+    ("6f225b641c5b0708", OverKind::Tile128x128x256), // The transmission volumetrics (local lights)
+    ("6fad2980c2774c90", OverKind::Tile8x8), // The reflection history update
+    ("70b205a9bd63b9f0", OverKind::Tile16x16x4), // The alpha upscale
+    ("7168dd781ca7efb9", OverKind::Tile16x16x4), // The opaque ray pre-pass
     ("71883e40620a567a", OverKind::Tile16x16x4),        // TemporalResolve2_Opaque_FrameStatistics: 4 * ceil(W/16) * ceil(H/16)
     ("731a39171b568298", OverKind::ByContent),
+    ("780546beec578f2c", OverKind::Tile16x16x4), // The water temporal resolve (another form)
+    ("81c535cf85fd9fd5", OverKind::Tile16x16x4), // The plain opaque resolve without frame statistics
+    ("8673201660135e58", OverKind::Tile16x16x4), // The water sky fallback
+    ("88def822f75bd744", OverKind::Tile16x16x4), // The ray budget cull
+    ("89ed0b981f99573c", OverKind::Tile16x16x4), // The volumetrics resolve
+    ("8e5d070d8d4793ea", OverKind::ByContent), // The visibility-buffer rays (binned, shared, far field)
     ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
+    ("9a33a94e28209a2f", OverKind::Tile16x16x4), // The second water temporal resolve
     ("9ac4b1d124bf5473", OverKind::ScreenProbes),
+    ("a1e398046e064c21", OverKind::Tile16x16x4), // The water upscale with blur
+    ("a6478bc7f3711c07", OverKind::Tile16x16x8), // The opaque resolve of traced hits from the G-buffer
+    ("b1ef93ea4cf24e66", OverKind::Tile16x16x4), // The opaque upscale (another form)
+    ("b7953a05b189dfc1", OverKind::Tile16x16x4), // The alpha sky fallback
     ("b96880482a17f632", OverKind::Tile8x8),            // ProjDecalReduceClassification_Vectorized
+    ("bb85ae39b74872a7", OverKind::Tile16x16x8), // The alpha resolve of traced hits from the G-buffer
+    ("c2e79432ea3aa5fe", OverKind::Tile16x16x4), // The opaque upscale (another form)
     ("c4183d3cbee28e8e", OverKind::Tile8x8),            // ProjDecalResolve_Vectorized
+    ("c6e25bcbf786246b", OverKind::Tile16x16x4), // The opaque upscale (another form)
+    ("c7fd991b910dc7fe", OverKind::Tile16x16x4), // The transmission volumetrics' temporal pass
     ("cad2edef5ecea3ba", OverKind::Tile8x8),            // Transmission: 129,600 at 2160p
+    ("cdaa46da629ca631", OverKind::Tile16x16x4), // The first water temporal resolve
+    ("d2b169b82f67ec5b", OverKind::Tile16x16x4), // The alpha ray pre-pass
+    ("dce085c07b9414b6", OverKind::Tile8x8), // The reflection blur
+    ("dd411d22d78b3625", OverKind::Tile16x16x4), // The ray bin builder
     ("e4a9f58e3acfcf7b", OverKind::Tile8x8),            // ProjDecalResolve_Scalarized
+    ("edb8e66237fc38e6", OverKind::Tile16x16x4), // The alpha ray pre-pass with screen-space tracing
+    ("efa08e9c39dd660b", OverKind::Tile16x16x4), // The water upscale
     ("f22a76fcb967ee59", OverKind::ScreenProbes),
     ("f41afb810c1e29c6", OverKind::TraceTiles { groups_per_16x16: 8, traced_view: 24 }), // CS_GenerateShaderBins_Tiled: 160,344 at 2160p, 66,360 at 1440p (Legend 1fcedc3)
+    ("fd8393c7f4e0e3da", OverKind::Tile16x16x4), // The plain opaque ray pre-pass
 ];
 
 /// Number of [`PART`]-group parts required for `kind` at output `width x height`
@@ -1797,7 +1855,8 @@ fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
         OverKind::ScreenProbes => unreachable!(),
         OverKind::Tile8x8 => tiles(width, height, 8),
         OverKind::Tile16x16x4 => tiles(width, height, 16) * 4,
-        OverKind::FinalGather16x16x8 => tiles(width, height, 16) * 8,
+        OverKind::FinalGather16x16x8 | OverKind::Tile16x16x8 => tiles(width, height, 16) * 8,
+        OverKind::Tile128x128x256 => tiles(width, height, 128) * 256,
         OverKind::TraceTiles { groups_per_16x16, .. } => tiles(width, height, 16) * u128::from(groups_per_16x16),
         OverKind::TraceRayBins { .. } => most_ray_bin_groups(width, height),
     };
@@ -2141,6 +2200,27 @@ mod tests {
             assert_eq!(bounded(hash), None, "{hash}");
             assert_eq!(split_parts(hash, |_| panic!("{hash} has no traced view")), Some(SPLIT), "{hash}");
         }
+    }
+
+    /// The reflection passes traced at full size, at the render sizes of 3440x1440 and of
+    /// 5120x2880: in as many parts as their tile lists can need, and whole where they fit.
+    #[test]
+    fn full_size_reflection_passes_split_only_where_they_pass_the_limit() {
+        let kind = |hash: &str| OVER[OVER.binary_search_by_key(&hash, |&(h, _)| h).unwrap()].1;
+        for hash in ["a6478bc7f3711c07", "3b91b8b7fbd36f87", "0fa0a1fcb90a8d21", "bb85ae39b74872a7"] {
+            assert_eq!(bounded(hash), None, "{hash}");
+            // DLSS Balanced at 3440x1440 (52,000), then Quality (68,640) and 5120x2880's.
+            assert_eq!(split_parts_for(kind(hash), 2000, 832), 1, "{hash}");
+            assert_eq!(split_parts_for(kind(hash), 2288, 960), 2, "{hash}");
+            assert_eq!(split_parts_for(kind(hash), 3413, 1920), 4, "{hash}");
+        }
+        for hash in ["fd8393c7f4e0e3da", "11276d0c8bbe180a", "7168dd781ca7efb9", "dd411d22d78b3625"] {
+            assert_eq!(bounded(hash), None, "{hash}");
+            assert_eq!(split_parts_for(kind(hash), 2288, 960), 1, "{hash}");
+            assert_eq!(split_parts_for(kind(hash), 3413, 1920), 2, "{hash}");
+        }
+        assert_eq!(split_parts_for(OverKind::Tile128x128x256, 1920, 1080), 1);
+        assert_eq!(split_parts_for(OverKind::Tile128x128x256, 3840, 2160), 2);
     }
 
     const RAY_TRACE: &str = "0873f80dd84a3c5c";

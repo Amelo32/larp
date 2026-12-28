@@ -45,6 +45,8 @@ mod shader_cert;
 mod bench_route;
 mod spawn_spot;
 mod subrender;
+#[path = "native/csm_tuning.rs"]
+mod csm_tuning;
 mod sunshadow;
 mod thread_policy;
 mod title_opt;

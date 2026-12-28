@@ -222,11 +222,30 @@ fn name_direct_main_thread() {
 #[cfg(not(windows))]
 fn name_direct_main_thread() {}
 
-fn is_native_ultrawide(res: (u32, u32)) -> bool {
-    matches!(
-        res,
-        (1920, 1200) | (2560, 1080) | (2560, 1600) | (3440, 1440) | (3840, 1600) | (5120, 1440) | (5120, 2160)
-    )
+/// The title's own list of output modes, all 16:9. It takes any other size
+/// for one of these when it makes its window and back buffers.
+const TITLE_MODES: [(u32, u32); 5] = [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
+
+/// Whether `res` is 16:9 to within 1%: a scaled desktop's rounded side
+/// (DLDSR 1.78x of 2560x1440 is 3413x1920) is not a shape of its own.
+fn is_about_16_9((w, h): (u32, u32)) -> bool {
+    let (across, down) = (u64::from(w) * 9, u64::from(h) * 16);
+    across.abs_diff(down) * 100 <= down
+}
+
+/// Whether `res` takes the native output profile (`hooks::ultrawide_output`):
+/// the listed 16:10 modes, and any size of 16:9 or wider the title has no mode
+/// of its own for (an ultrawide monitor, or a DSR / DLDSR desktop such as
+/// 5120x2880 or 4587x1920). On the plain UI pool patch such a size gets a pool
+/// made for it while the title stays in one of its own modes, and the title's
+/// `+0x247AF2D` check of the pool fails at start.
+fn is_native_output(res: (u32, u32)) -> bool {
+    /// D3D12's largest 2D texture side.
+    const MAX_SIDE: u32 = 16_384;
+    let (w, h) = res;
+    let listed = matches!(res, (1920, 1200) | (2560, 1600));
+    let wide = u64::from(w) * 9 > u64::from(h) * 16 || is_about_16_9(res);
+    listed || (wide && !TITLE_MODES.contains(&res) && w <= MAX_SIDE && h >= 720)
 }
 
 fn resolve_match_monitor(w: u32, h: u32, series_s: bool) -> (u32, u32) {
@@ -472,7 +491,7 @@ pub fn run(
         Some(clamped)
     });
     if let Some(res) = resolved_res {
-        if is_native_ultrawide(res) {
+        if is_native_output(res) {
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         }
@@ -527,6 +546,7 @@ pub fn run(
     crate::phone_exposure::install(&rva_hash_hex, image.base());
     crate::frustum::install(&rva_hash_hex, image.base());
     crate::loading_guard::install(image.base());
+    crate::csm_tuning::install(&rva_hash_hex, image.base());
     observe_frames(trace_jobs);
     larp_hle::modules::lifecycle::log_at_exit(larp_hle::hal_bridge::log_exit_summary);
     larp_hle::modules::lifecycle::log_at_exit(crate::subrender::log_a2_first_exit_summary);
@@ -1261,7 +1281,7 @@ include!("../startup_settings.rs");
 
 #[cfg(test)]
 mod output_tests {
-    use super::{is_native_ultrawide, resolve_match_monitor};
+    use super::{is_native_output, resolve_match_monitor};
 
     #[test]
     fn match_monitor_keeps_series_s_capped_at_1440p_on_4k_and_1440p_monitors() {
@@ -1277,15 +1297,30 @@ mod output_tests {
         assert_eq!(resolve_match_monitor(2560, 1600, false), (2560, 1600));
         assert_eq!(resolve_match_monitor(1920, 1200, false), (1920, 1200));
         assert_eq!(resolve_match_monitor(2880, 1800, false), (2560, 1440));
+        assert_eq!(resolve_match_monitor(5120, 2880, false), (5120, 2880));
+        assert_eq!(resolve_match_monitor(5120, 2880, true), (2560, 1440));
     }
 
     #[test]
-    fn native_ultrawide_output_routing() {
+    fn native_output_routing() {
         for size in [(1920, 1200), (2560, 1080), (2560, 1600), (3440, 1440), (3840, 1600), (5120, 1440), (5120, 2160)] {
-            assert!(is_native_ultrawide(size), "{size:?}");
+            assert!(is_native_output(size), "{size:?}");
         }
-        for size in [(3840, 2160), (2560, 1440), (1920, 1080)] {
-            assert!(!is_native_ultrawide(size), "{size:?}");
+        for size in super::TITLE_MODES {
+            assert!(!is_native_output(size), "{size:?}");
+        }
+        // 16:9 sizes the title has no mode for: DSR / DLDSR desktops on 16:9 monitors,
+        // with a rounded side too (3413x1920 is 1.78x of 2560x1440).
+        for size in [(5120, 2880), (5760, 3240), (7680, 4320), (3200, 1800), (2880, 1620), (3413, 1920), (1600, 900)] {
+            assert!(is_native_output(size), "{size:?}");
+        }
+        // DSR / DLDSR desktops on ultrawide monitors take the native profile too.
+        for size in [(4587, 1920), (5160, 2160), (6880, 2880), (7680, 2160)] {
+            assert!(is_native_output(size), "{size:?}");
+        }
+        // Not past the texture limit, nor tiny, nor taller than 16:9 off the list.
+        for size in [(16_385, 4320), (1200, 500), (2880, 1800)] {
+            assert!(!is_native_output(size), "{size:?}");
         }
     }
 }
@@ -1344,13 +1379,13 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
 
 #[cfg(test)]
 mod v070_ux_tests {
-    use super::{SHEET_VARS, is_native_ultrawide};
+    use super::{SHEET_VARS, is_native_output};
 
     #[test]
     fn ultrawide_and_dlss_preset_m_are_supported() {
-        assert!(is_native_ultrawide((2560, 1080)));
-        assert!(is_native_ultrawide((3440, 1440)));
-        assert!(!is_native_ultrawide((2560, 1440)));
+        assert!(is_native_output((2560, 1080)));
+        assert!(is_native_output((3440, 1440)));
+        assert!(!is_native_output((2560, 1440)));
 
         let (_, _, normalize) = SHEET_VARS
             .iter()

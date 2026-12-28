@@ -141,8 +141,8 @@ fn contract_sr_and_rr_preset_defaults_and_explicit_overrides() {
     assert_eq!(dlss::RR_PRESET_DEFAULT, 0);
     assert!(rr_default.iter().all(|&(_, p)| p == 0), "{rr_default:?}");
 
-    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(580_00)), (dlss::RR_PRESET_E, false));
-    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(566_36)), (dlss::RR_PRESET_E, false));
+    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(580_00)), (dlss::RR_PRESET_F, false));
+    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(566_36)), (dlss::RR_PRESET_E, true));
     assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_F, Some(580_00)), (dlss::RR_PRESET_F, false));
     assert!(dlss::rr_preset_hints(dlss::RR_PRESET_F).iter().all(|&(_, p)| p == dlss::RR_PRESET_F));
 

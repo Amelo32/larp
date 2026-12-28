@@ -4803,6 +4803,7 @@ mod tests {
     fn test_pipeline(pending: Arc<Pending>, dof_action: crate::dof::Action) -> super::super::TestPipeline {
         use super::super::{FUNCTIONS, Pipeline, TestPipeline};
         let heatwave = super::super::is_heatwave_pipeline(&pending.shaders);
+        let haze_fog = super::super::haze_fog_pair(&pending.shaders, 0);
         TestPipeline(Box::new(Pipeline {
             object: crate::object::Object::new(&FUNCTIONS),
             packet: [0; 8],
@@ -4815,6 +4816,7 @@ mod tests {
             builder: false,
             skipped: false,
             heatwave,
+            haze_fog,
             dof_action,
             distant: None,
         }))
@@ -4833,12 +4835,52 @@ mod tests {
                 let haze = super::super::HEATWAVE_HASHES.map(|hash| test_pipeline(pending("pixel", hash), keep));
                 let other = test_pipeline(pending("pixel", "0123456789abcdef"), keep);
                 set_heatwave_enabled(false);
-                assert_eq!(haze.each_ref().map(|p| is_skipped(p.as_this())), [true; 3]);
+                assert_eq!(haze.each_ref().map(|p| is_skipped(p.as_this())), [true; 2]);
                 assert!(!is_skipped(other.as_this()));
                 set_heatwave_enabled(true);
-                assert_eq!(haze.each_ref().map(|p| is_skipped(p.as_this())), [false; 3]);
+                assert_eq!(haze.each_ref().map(|p| is_skipped(p.as_this())), [false; 2]);
                 set_heatwave_enabled(false);
-                assert_eq!(haze.each_ref().map(|p| is_skipped(p.as_this())), [true; 3]);
+                assert_eq!(haze.each_ref().map(|p| is_skipped(p.as_this())), [true; 2]);
+            },
+        );
+    }
+
+    /// The fog composites carry the fog's light: with the haze off none is skipped, and the
+    /// title's plain form runs in their place as soon as it is made.
+    #[test]
+    fn heat_haze_off_keeps_the_fogs_light() {
+        use super::super::{HAZE_FOG, PLAIN_FOG, host_pipeline, is_skipped, set_heatwave_enabled};
+
+        crate::cardmem::isolated_gpu_test_env(
+            concat!(module_path!(), "::heat_haze_off_keeps_the_fogs_light"),
+            None,
+            &[("LARP_SKIP_PIPELINES", None), ("LARP_QUAD_VARIANT_WAIT", Some("0"))],
+            || {
+                let keep = crate::dof::Action::Keep;
+                for (pair, [haze, plain]) in HAZE_FOG.into_iter().enumerate() {
+                    let made = |hash| {
+                        let p = pending("compute", hash);
+                        p.finish_with(Some(fake_host(&p)));
+                        p
+                    };
+                    let (own, twin) = (made(haze), made(plain));
+                    let [own_host, twin_host] = [&own, &twin].map(|p| std::ptr::from_ref(p.made.get().unwrap().as_ref().unwrap()));
+                    let [hazy, plain] = [own.clone(), twin.clone()].map(|p| test_pipeline(p, keep));
+                    let runs = |p: &super::super::TestPipeline| {
+                        assert!(!is_skipped(p.as_this()), "pair {pair}");
+                        std::ptr::from_ref(host_pipeline(p.as_this()).unwrap())
+                    };
+                    set_heatwave_enabled(false);
+                    assert_eq!(runs(&hazy), own_host, "no plain form yet: its own");
+                    assert!(PLAIN_FOG[pair].set(twin.clone()).is_ok());
+                    assert_eq!(runs(&hazy), twin_host);
+                    assert_eq!(runs(&plain), twin_host);
+                    set_heatwave_enabled(true);
+                    assert_eq!(runs(&hazy), own_host);
+                    assert_eq!(runs(&plain), twin_host);
+                    set_heatwave_enabled(false);
+                    assert_eq!(runs(&hazy), twin_host, "live, after its own was settled");
+                }
             },
         );
     }

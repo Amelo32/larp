@@ -1142,6 +1142,9 @@ impl AppState {
     }
 
     fn start_update_check(&mut self, manual: bool) {
+        if updater::upstream_updates_disabled(&self.root) {
+            return;
+        }
         if self.update_job.is_some() {
             if manual {
                 self.update_check_manual = true;
@@ -1947,7 +1950,9 @@ impl AppState {
                         || (self.native_setup.ready_to_play && !self.native_setup.scanning))
             }
             NEXT => self.page != Page::Setup(1) || self.game.is_some(),
-            UPDATE_CHECK => self.update_job.is_none(),
+            UPDATE_CHECK => {
+                !updater::upstream_updates_disabled(&self.root) && self.update_job.is_none()
+            }
             STEAM if self.page == Page::Setup(3) => true,
             STEAM => self.writable() && idle && !self.steam.is_empty(),
             HOME_MODS_PILL => {

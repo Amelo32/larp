@@ -245,8 +245,18 @@ fn add_engine_keys(base: &LmbDoc, view: &mut LmbDocument) {
         let Some((section, canonical)) = game_source(key) else {
             continue;
         };
-        let Some(value) = base.get(section, canonical) else {
-            continue;
+        let derived;
+        let value = match base.get(section, canonical) {
+            Some(value) => value,
+            None if section == "raw_block" => {
+                // Vehicle detail / Texture distance stand in for the raw values left out.
+                let Some(text) = larp_settings_core::distance::raw_value(base, canonical) else {
+                    continue;
+                };
+                derived = core::LmbValue::Str(text);
+                &derived
+            }
+            None => continue,
         };
         if let Some(value) = engine_game_value(key, value) {
             view.set(GAME, key, value);
