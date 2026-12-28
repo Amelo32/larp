@@ -9,7 +9,7 @@
 #   tools\larp_runtime_znver5.dll  release-znver5 profile, RUSTFLAGS=-C target-cpu=znver5
 # Its Native Setup puts the one for the player's CPU beside the game. release-manifest.json gets
 # their SHA-256 and size and the fork's commit (its launcher and updater read it), and FORK.txt says
-# what the fork changed and where its source is. Every other file stays byte for byte.
+# what the fork changed and where its source is. Optional portable presets go into presets/.
 #
 # NVIDIA's DLLs (bin\streamline\*.dll) are left out, as the LarpCity and LarpSandwich zips leave
 # them: the updater puts the same pinned bytes in (apps/larp-launcher/src/update.rs,
@@ -28,6 +28,7 @@ param(
     [Parameter(Mandatory)] [string]$Commit,
     [Parameter(Mandatory)] [string]$Branch,
     [string]$Out = 'dist-more-better',
+    [string[]]$Preset = @(),
     # One line per change, for FORK.txt.
     [string[]]$Changes = @(
         'Streamline frame generation presents on a GPU queue of its own (LARP_SL_PRESENT_QUEUE=0 for the graphics queue).'
@@ -97,7 +98,18 @@ $fork = @(
     "An update taken in larp-more-better's own launcher is upstream's, without the fork's changes."
     ''
 ) -join "`r`n"
-$files['FORK.txt'] = [Text.Encoding]::UTF8.GetBytes($fork)
+$added = [ordered]@{ 'FORK.txt' = [Text.Encoding]::UTF8.GetBytes($fork) }
+foreach ($path in $Preset) {
+    $name = Split-Path -Leaf $path
+    if ($name -notmatch '^[a-z0-9][a-z0-9_-]*\.toml$') { throw "invalid portable preset filename: $name" }
+    $rel = "presets/$name"
+    if ($added.Contains($rel)) { throw "preset filename supplied twice: $name" }
+    $added[$rel] = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $path))
+}
+foreach ($rel in $added.Keys) {
+    if ($files.Contains($rel)) { throw "the original zip already has $rel" }
+    $files[$rel] = $added[$rel]
+}
 
 # release-manifest.json is edited as text, so everything else in it stays as upstream wrote it.
 function Edit([string]$pattern, [string]$with) {
@@ -108,7 +120,10 @@ foreach ($rel in $replaced.Keys) {
     Edit ('("' + [regex]::Escape($rel) + '":\s*\{\s*"sha256":\s*")[0-9a-f]{64}(",\s*"size":\s*)\d+') ('${1}' + (Hex $files[$rel]) + '${2}' + $files[$rel].Length)
 }
 Edit '("runtime":\s*\{\s*"commit":\s*")[0-9a-f]{40}' ('${1}' + $Commit)
-Edit '("files":\s*\{)' ('${1}' + "`n    `"FORK.txt`": {`n      `"sha256`": `"$(Hex $files['FORK.txt'])`",`n      `"size`": $($files['FORK.txt'].Length)`n    },")
+$newEntries = foreach ($rel in $added.Keys) {
+    "`n    `"$rel`": {`n      `"sha256`": `"$(Hex $files[$rel])`",`n      `"size`": $($files[$rel].Length)`n    },"
+}
+Edit '("files":\s*\{)' ('${1}' + ($newEntries -join ''))
 $files[$manifestName] = [Text.Encoding]::UTF8.GetBytes($text)
 foreach ($f in ($text | ConvertFrom-Json).files.PSObject.Properties) {
     if ((Hex $files[$f.Name]) -ne $f.Value.sha256 -or $files[$f.Name].Length -ne $f.Value.size) { throw "$($f.Name): the new manifest is wrong" }

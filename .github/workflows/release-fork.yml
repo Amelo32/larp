@@ -68,7 +68,8 @@ jobs:
           # What does not go into larp.exe: the launcher, documents, workflows, this packing and .gitignore.
           $changed = @(git diff --name-only "$prev" HEAD | Where-Object {
             $_ -notmatch '^apps/larp-launcher/' -and $_ -notmatch '^docs/' -and $_ -notmatch '\.md$' -and
-            $_ -notmatch '^\.github/' -and $_ -ne 'tools/package-fork.ps1' -and $_ -ne '.gitignore'
+            $_ -notmatch '^\.github/' -and $_ -ne 'tools/package-fork.ps1' -and $_ -ne '.gitignore' -and
+            $_ -ne 'tools/pack-more-better.ps1' -and $_ -notmatch '^tools/more-better-presets/'
           })
           if ($changed.Count -gt 0) {
             Write-Host "larp.exe sources changed since ${prev}: it is built. $($changed[0..([Math]::Min(9, $changed.Count - 1))] -join ', ')"
