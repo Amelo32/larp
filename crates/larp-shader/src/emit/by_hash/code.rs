@@ -2015,26 +2015,5 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xBF82_FB4D,
         ],
     },
-    // RT local shadows' denoiser, CS_DenoiseShadowMaskPoissonDisc_e4fc30f2_Wrapped (and its
-    // Packed twin below), run only with RT local shadows on. After the Poisson disc, lanes of
-    // tiles that pass a gate (`s_cbranch_execz` at +0x2244, landing at +0x241c) sum a 3x3
-    // neighbourhood of linear shadow: the centre and eight `v_readlane` reads, eight `v_add_f32`,
-    // the last `v_add_f32 v5, v11, v0` at +0x2418. The sum is never divided by 9. Every lane then
-    // stores `(penumbra << 6) | u32(sqrt(v5) * 63 + 0.5)` into the 8-bit atlas: a lit sum gives
-    // sqrt(9) * 63 = 189, which runs out of the six shadow bits into the two penumbra bits, and
-    // every reader decodes `& 63`: banded local light shadows. The last add moves to a tail in
-    // the `s_code_end` padding behind the program's data (the Poisson table at +0x2474 and an
-    // `s_endpgm` at +0x24b8): the add, `v_mul_f32 v5, 1/9, v5`, and `s_branch` back to +0x241c.
-    // Only the gate's lanes run it; scaling the shared `* 63` instead would divide the lanes
-    // outside the gate (their plain mean) too. The method is PengVIn's (after Hufflez's Linux
-    // build, `patch_rt_local_shadow_denoise_div9_spirv`); the offsets are this build's.
-    Code { len: 9536, fnv: 0xb4e6f7a4f66fa67a, from: 0x2418, to: 0x241c, every_host: true, words: &[0xbf820028] },
-    Code { len: 9536, fnv: 0xb4e6f7a4f66fa67a, from: 0x24bc, to: 0x24cc, every_host: true, words: &[0x060a010b, 0x100a0aff, 0x3de38e39, 0xbf82ffd4] },
-    // CS_DenoiseShadowMaskPoissonDiscPacked_e4fc30f2_Wrapped: the same, the last add at +0x23e0,
-    // the gate landing at +0x23e4, the padding from +0x2484 (Poisson table at +0x243c,
-    // `s_endpgm` at +0x2480).
-    Code { len: 9536, fnv: 0xc06829c071375be2, from: 0x23e0, to: 0x23e4, every_host: true, words: &[0xbf820028] },
-    Code { len: 9536, fnv: 0xc06829c071375be2, from: 0x2484, to: 0x2494, every_host: true, words: &[0x060a010b, 0x100a0aff, 0x3de38e39, 0xbf82ffd4] },
-
 ]
 }
