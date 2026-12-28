@@ -33,11 +33,11 @@ const PINNED_F10_SAVES: &[&str] = &[];
 // In the launcher only so far. F10 keeps the raw values the distance rows cover
 // (`larp_settings_core::distance`).
 const PINNED_UNOFFERED: &[&str] = &[
+    "graphics.vehicle_detail",
+    "graphics.texture_distance",
     "graphics.steady_indirect_light",
     "graphics.sharp_shadows",
     "graphics.pt_sun_rays",
-    "graphics.vehicle_detail",
-    "graphics.texture_distance",
 ];
 
 fn isolated(name: &str, shards: usize, body: impl FnOnce(&Path, &dyn Fn(usize) -> bool)) {

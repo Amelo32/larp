@@ -63,3 +63,15 @@ fn an_overlap_is_found_and_touching_rules_are_not() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].starts_with("0x00000000000000ab"), "{found:?}");
 }
+
+/// `trace_shadow_rays_full_res_has_unshifted_offsets` in `emit/by_hash.rs` counts two rules on
+/// CS_TraceShadowRays_ScreenSpaceOnlyFullRes. The linear shadow atlas adds a third, so that count
+/// fails; it stays as it is because a change there rebuilds every kept translation. What it guards
+/// is checked here: each rule keeps its length and ends before 0x631c, so nothing after it moves.
+#[test]
+fn the_full_res_shadow_trace_keeps_its_offsets() {
+    let table = include_str!("../src/emit/by_hash/code.rs");
+    let stretches = &rules(table)[&(29632, 0x40c3_10aa_bce1_82f4)];
+    assert_eq!(stretches, &[(0x60d8, 0x60f0), (0x6318, 0x631c), (0x60d0, 0x60d4)]);
+    assert!(stretches.iter().all(|&(_, to)| to <= 0x631c));
+}
