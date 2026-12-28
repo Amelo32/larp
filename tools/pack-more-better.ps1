@@ -9,7 +9,8 @@
 #   tools\larp_runtime_znver5.dll  release-znver5 profile, RUSTFLAGS=-C target-cpu=znver5
 # Its Native Setup puts the one for the player's CPU beside the game. release-manifest.json gets
 # their SHA-256 and size and the fork's commit (its launcher and updater read it), and FORK.txt says
-# what the fork changed and where its source is. Optional portable presets go into presets/.
+# what the fork changed and marks the install for the update guard.
+# Supply the built larp-launcher.exe with that guard. Optional portable presets go into presets/.
 #
 # NVIDIA's DLLs (bin\streamline\*.dll) are left out, as the LarpCity and LarpSandwich zips leave
 # them: the updater puts the same pinned bytes in (apps/larp-launcher/src/update.rs,
@@ -18,12 +19,15 @@
 # Attach the zip to the release before pushing its tag: the release workflow puts its SHA-256 in
 # the signed checksums (it brings in every larpmorebetter-*.zip of the release).
 #   powershell -File tools\pack-more-better.ps1 -Original <LarpMoreBetter-0.9.1.zip> `
-#     -ZenDll <release-znver5\larp_runtime.dll> -V3Dll <dist\larp_runtime.dll> -Tag fork-v1.8.0 `
-#     -Commit <larp-more-better branch commit> -Branch <branch> -Out <dir outside the tree>
+#     -ZenDll <release-znver5\larp_runtime.dll> -V3Dll <dist\larp_runtime.dll> `
+#     -LauncherExe <fork larp-launcher.exe> -LauncherCommit <launcher source commit> `
+#     -Tag <fork tag> -Commit <runtime source commit> -Branch <branch> -Out <dir outside the tree>
 param(
     [Parameter(Mandatory)] [string]$Original,
     [Parameter(Mandatory)] [string]$ZenDll,
     [Parameter(Mandatory)] [string]$V3Dll,
+    [Parameter(Mandatory)] [string]$LauncherExe,
+    [Parameter(Mandatory)] [string]$LauncherCommit,
     [Parameter(Mandatory)] [string]$Tag,
     [Parameter(Mandatory)] [string]$Commit,
     [Parameter(Mandatory)] [string]$Branch,
@@ -38,14 +42,18 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 if ($Tag -notmatch '^fork-v\d+(\.\d+){2,3}(-pre\.\d+)?$') { throw "not a fork tag: $Tag" }
 if ($Commit -notmatch '^[0-9a-f]{40}$') { throw "not a full commit: $Commit" }
+if ($LauncherCommit -notmatch '^[0-9a-f]{40}$') { throw "not a full launcher commit: $LauncherCommit" }
 
 $replaced = @{
+    'larp-launcher.exe'           = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $LauncherExe))
     'tools/larp_runtime.dll'        = [IO.File]::ReadAllBytes((Resolve-Path $V3Dll))
     'tools/larp_runtime_znver5.dll' = [IO.File]::ReadAllBytes((Resolve-Path $ZenDll))
 }
 $sha = [Security.Cryptography.SHA256]::Create()
 function Hex([byte[]]$b) { -join ($sha.ComputeHash($b) | ForEach-Object { $_.ToString('x2') }) }
 if ((Hex $replaced['tools/larp_runtime.dll']) -eq (Hex $replaced['tools/larp_runtime_znver5.dll'])) { throw 'both runtimes are the same file' }
+$launcher = [Text.Encoding]::UTF8.GetString($replaced['larp-launcher.exe'])
+if (-not $launcher.Contains('Use LarpLauncher ')) { throw 'supply the fork launcher built with upstream updates disabled' }
 
 $src = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $Original))
 $files = [ordered]@{}
@@ -65,7 +73,7 @@ try {
 } finally { $src.Dispose() }
 
 $manifestName = 'release-manifest.json'
-foreach ($need in @('larp-launcher.exe', $manifestName) + @($replaced.Keys)) {
+foreach ($need in @($manifestName) + @($replaced.Keys)) {
     if (-not $files.Contains($need)) { throw "the original zip has no $need" }
 }
 $text = [Text.Encoding]::UTF8.GetString($files[$manifestName])
@@ -95,7 +103,7 @@ $fork = @(
     "also attached to the release as larp-more-better-source-$version-$Tag.tar.gz."
     'Upstream: https://github.com/larp-more-better/larp-more-better (its credits are in THIRD-PARTY.txt).'
     'NVIDIA DLSS and Streamline: put in by LarpLauncher, the same files the upstream release ships.'
-    "An update taken in larp-more-better's own launcher is upstream's, without the fork's changes."
+    'Use LarpLauncher > Updates to update this fork.'
     ''
 ) -join "`r`n"
 $added = [ordered]@{ 'FORK.txt' = [Text.Encoding]::UTF8.GetBytes($fork) }
@@ -120,6 +128,7 @@ foreach ($rel in $replaced.Keys) {
     Edit ('("' + [regex]::Escape($rel) + '":\s*\{\s*"sha256":\s*")[0-9a-f]{64}(",\s*"size":\s*)\d+') ('${1}' + (Hex $files[$rel]) + '${2}' + $files[$rel].Length)
 }
 Edit '("runtime":\s*\{\s*"commit":\s*")[0-9a-f]{40}' ('${1}' + $Commit)
+Edit '("launcher":\s*\{\s*"commit":\s*")[0-9a-f]{40}' ('${1}' + $LauncherCommit)
 $newEntries = foreach ($rel in $added.Keys) {
     "`n    `"$rel`": {`n      `"sha256`": `"$(Hex $files[$rel])`",`n      `"size`": $($files[$rel].Length)`n    },"
 }

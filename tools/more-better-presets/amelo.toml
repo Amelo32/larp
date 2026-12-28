@@ -1,6 +1,6 @@
 [meta]
 console = "series-x"
-name = "Amelo (full path tracing)"
+name = "Amelo"
 
 [graphics]
 aim_vignette = false
@@ -27,7 +27,7 @@ low_memory = "auto"
 mfg_unlocker = "auto"
 motion_blur = false
 motion_blur_limit = 16.0
-path_tracing = "full"
+path_tracing = "off"
 rain_fix = true
 ray_reconstruction = true
 reflection_quality = "high"
