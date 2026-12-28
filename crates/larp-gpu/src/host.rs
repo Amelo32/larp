@@ -20670,6 +20670,12 @@ impl HostList {
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
     }
 
+    /// Reads an upload whose source the title may reuse before the
+    /// submission now, on the recording thread (`crate::hairtables`).
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        fill_at_recording(dst, src, len);
+    }
+
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     /// (Or at the list's close, on the recording thread, for a table's
@@ -22322,6 +22328,16 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// A deferred footprint fill, made now: the same piece redirect and mapped
+/// read as at submission. The list owns the upload memory, so no title
+/// write is announced.
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+    let read = crate::safecopy::step();
+    copy_mapped(dst, src, len, false);
+    drop(read);
 }
 
 /// Copies title memory at submission. The ranges were checked against their

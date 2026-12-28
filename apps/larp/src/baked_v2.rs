@@ -268,7 +268,7 @@ impl Hal {
 fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -> Result<[u64; 35]> {
     let stock = if series_s { (1920, 1080) } else { (3840, 2160) };
     let output = res.unwrap_or(stock);
-    let display = is_native_ultrawide(output);
+    let display = is_native_output(output);
     let hud = larp_hle::settings::legacy_ui_size(None);
     ensure!(
         (1..=16384).contains(&output.0) && (1..=16384).contains(&output.1),
@@ -2472,6 +2472,20 @@ mod tests {
             assert!(cells(false, None, n, false).is_err());
         }
         assert!(cells(false, Some((0, 100)), 5, false).is_err());
+    }
+
+    /// A DSR / DLDSR desktop the title has no mode for: the display override on, no
+    /// temporal downscale, and the UI pool made for it, a multiple of the 2 MiB the
+    /// HAL asks for (`tools/larp-hal/src/boot.rs` `valid`).
+    #[test]
+    fn sizes_without_a_title_mode_take_the_display_override() {
+        for (size, pool) in [((5120u32, 2880u32), 180u64 << 20), ((4587, 1920), u64::from(h::ui_pool_bytes_for_layout((3840, 2160), (4587, 1920))))] {
+            let v = cells(false, Some(size), 5, false).unwrap();
+            assert_eq!(v[1..4], [u64::from(size.0) | (u64::from(size.1) << 32), 1, 0x3f800000], "{size:?}");
+            assert_eq!(v[5], pool, "{size:?}");
+            assert!(v[5].is_multiple_of(0x200000) && v[5] <= 0xffff_ffff, "{size:?}");
+        }
+        assert_eq!(cells(false, Some((2560, 1440)), 5, false).unwrap()[2], 0);
     }
 
     #[test]

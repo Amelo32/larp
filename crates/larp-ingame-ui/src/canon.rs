@@ -32,7 +32,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::HeatHaze => Some(&Canon { section: "graphics", key: "heatwave", tokens: &["off", "on"] }),
         SettingId::DepthOfField => Some(&Canon { section: "graphics", key: "depth_of_field", tokens: &["off", "on"] }),
         SettingId::Vignette => Some(&Canon { section: "graphics", key: "vignette", tokens: &["off", "on"] }),
-        SettingId::Resolution => Some(&Canon { section: "display", key: "resolution", tokens: &["match_monitor", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720"] }),
+        SettingId::Resolution => Some(&Canon { section: "display", key: "resolution", tokens: &["match_monitor", "5120x2880", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720"] }),
         SettingId::Vsync => Some(&Canon { section: "display", key: "vsync", tokens: &["off", "on"] }),
         SettingId::RtGiUltra => Some(&Canon { section: "graphics", key: "rt_gi_ultra", tokens: &["off", "on"] }),
         SettingId::ControlPreset => Some(&Canon { section: "controls", key: "preset", tokens: &["default", "vodka", "classic", "custom"] }),
@@ -190,7 +190,15 @@ mod tests {
     use crate::host::SAVED_PRESET_SLOTS;
     use crate::settings::{PRESET_CHOICES, Rows, SettingId, Tab, When};
 
-    const NOT_A_ROW_OF_ITS_OWN: [(&str, &str); 0] = [];
+    /// Launcher rows. For Vehicle detail and Texture distance F10 has the raw values they set
+    /// (`larp_settings_core::distance`).
+    const NOT_A_ROW_OF_ITS_OWN: [(&str, &str); 5] = [
+        ("graphics", "vehicle_detail"),
+        ("graphics", "texture_distance"),
+        ("graphics", "steady_indirect_light"),
+        ("graphics", "sharp_shadows"),
+        ("graphics", "pt_sun_rays"),
+    ];
     const ROWS_OUTSIDE_LMB_CANON: [SettingId; 5] = [
         SettingId::LookSensitivity,
         SettingId::InvertY,

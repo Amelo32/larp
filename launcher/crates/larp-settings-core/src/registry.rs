@@ -228,6 +228,8 @@ registry! {
         AimVignette, "graphics", "aim_vignette", "Aim vignette", Restart, UserPersonal, Kind::Bool, "on", Engine("LARP_AIM_VIGNETTE");
         Heatwave, "graphics", "heatwave", "Heatwave", Live, Quality, Kind::Bool, "on", Engine("LARP_SKIP_PIPELINES");
         ViewDistance, "graphics", "view_distance", "View distance", Live, Quality, floats(&[0.75, 1.0, 1.25, 1.5]), "1", Engine("LARP_LOD_SCALE_DEFAULT");
+        VehicleDetail, "graphics", "vehicle_detail", "Vehicle detail", Restart, Quality, choices!("default", "low", "high", "ultra"), "default", Backend::LauncherOnly;
+        TextureDistance, "graphics", "texture_distance", "Texture distance", Restart, Quality, choices!("default", "1.5", "2", "4"), "default", Backend::LauncherOnly;
         SoftShadows, "graphics", "soft_shadows", "Soft shadows", FrameReset, Quality, INHERITED_QUALITY, "default", block(0x5AC, I32);
         LodScale, "graphics", "lod_scale", "Object detail distance", Live, Quality, LOD_SCALE, "default", block(0x524, F32);
         Aniso16, "graphics", "aniso_16", "16x anisotropic filtering", Restart, Quality, Kind::Bool, "on", Engine("LARP_ANISO_16");
@@ -248,7 +250,7 @@ registry! {
         MotionBlurLimit, "graphics", "motion_blur_limit", "Motion blur limit", Live, Quality, floats(&[4.0, 8.0, 12.0, 16.0, 24.0, 32.0]), "16", block(0x570, F32);
     }
     DisplayHdr / Standard / Both {
-        Resolution, "display", "resolution", "Resolution", Restart, UserPersonal, Kind::Enum(&[c("match_monitor", -1.0), output_size("5120x2160", 5120, 2160), output_size("3840x2160", 3840, 2160), output_size("5120x1440", 5120, 1440), output_size("3840x1600", 3840, 1600), output_size("3440x1440", 3440, 1440), output_size("2560x1600", 2560, 1600), output_size("2560x1440", 2560, 1440), output_size("2560x1080", 2560, 1080), output_size("1920x1200", 1920, 1200), output_size("1920x1080", 1920, 1080), output_size("1664x936", 1664, 936), output_size("1280x720", 1280, 720)]), "match_monitor", block(0x654, BlockKind::Resolution);
+        Resolution, "display", "resolution", "Resolution", Restart, UserPersonal, Kind::Enum(&[c("match_monitor", -1.0), output_size("5120x2880", 5120, 2880), output_size("5120x2160", 5120, 2160), output_size("3840x2160", 3840, 2160), output_size("5120x1440", 5120, 1440), output_size("3840x1600", 3840, 1600), output_size("3440x1440", 3440, 1440), output_size("2560x1600", 2560, 1600), output_size("2560x1440", 2560, 1440), output_size("2560x1080", 2560, 1080), output_size("1920x1200", 1920, 1200), output_size("1920x1080", 1920, 1080), output_size("1664x936", 1664, 936), output_size("1280x720", 1280, 720)]), "match_monitor", block(0x654, BlockKind::Resolution);
         WindowMode, "display", "window_mode", "Window mode", Live, UserPersonal, choices!("borderless", "fullscreen", "windowed"), "borderless", Engine("LARP_DISPLAY_MODE");
         FramePacing, "display", "frame_pacing", "Frame pacing", Live, UserPersonal, choices!("manual", "auto_vrr"), "manual", Engine("LARP_FRAME_PACING");
         FrameRate, "display", "frame_rate", "Frame rate cap", Live, UserPersonal, int(0, 1000, 1, "fps"), "0", block(0x660, U32);
