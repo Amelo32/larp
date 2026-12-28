@@ -1901,6 +1901,11 @@ impl AppState {
     fn paint_updates_card(&mut self, p: &mut Painter, r: Rect) {
         boxy(p, r, PANEL.with_alpha(235));
         label(p, "Launcher Updates", r.x + 20., r.y + 34., font::HEADING, WHITE);
+        if updater::upstream_updates_disabled(&self.root) {
+            let status = fit(p, updater::FORK_UPDATE_GUIDANCE, r.w - 40., font::LABEL);
+            label(p, &status, r.x + 20., r.y + 62., font::LABEL, WHITE);
+            return;
+        }
         let ver_line = format!(
             "Installed {} · Channel: {}",
             updater::format_display_version(&self.version),

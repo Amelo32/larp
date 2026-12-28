@@ -1145,6 +1145,9 @@ impl AppState {
         top: f32,
     ) {
         let update = match &self.update {
+            _ if updater::upstream_updates_disabled(&self.root) => {
+                (UPDATE_CHECK, "Updates via LarpLauncher")
+            }
             Some(update) if update.has_download() => (UPDATE_APPLY, "Update & Restart"),
             Some(_) => (UPDATE_OPEN, "Release Notes"),
             None if self.update_job.is_some() => (UPDATE_CHECK, "Checking for Updates…"),
