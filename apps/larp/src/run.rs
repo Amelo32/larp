@@ -577,6 +577,7 @@ pub fn run(
         unsafe { larp_hle::recguard::install(image.base(), size, known) };
         crate::hair::install(image.base(), size);
         crate::sunshadow::install(image.base(), size);
+        crate::csm_tuning::install(&hash, image.base());
         if known {
             // SAFETY: mapped known image, before any title thread runs.
             unsafe { install_spin_and_recomp(&hash, image.base(), size) };

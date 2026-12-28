@@ -30,7 +30,8 @@ const TITLE_OWNS_AN_UNSET_GAMMA: &[&str] = &[
 const PINNED_LAW2: &[&str] = &[];
 const PINNED_F10_DISPLAY: &[&str] = &[];
 const PINNED_F10_SAVES: &[&str] = &[];
-const PINNED_UNOFFERED: &[&str] = &[];
+// In the launcher only so far.
+const PINNED_UNOFFERED: &[&str] = &["graphics.steady_indirect_light", "graphics.sharp_shadows", "graphics.pt_sun_rays"];
 
 fn isolated(name: &str, shards: usize, body: impl FnOnce(&Path, &dyn Fn(usize) -> bool)) {
     if std::env::var_os(CHILD).is_none() {

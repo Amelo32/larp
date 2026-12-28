@@ -40,6 +40,8 @@ mod mods;
 pub mod nvprofile;
 mod pc_binds;
 mod phone_exposure;
+#[path = "native/csm_tuning.rs"]
+mod csm_tuning;
 #[path = "native/pieces.rs"]
 mod pieces;
 #[path = "native/poolfix.rs"]
