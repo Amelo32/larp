@@ -171,6 +171,15 @@ fn about(key: &str) -> &'static str {
         "sun_shadow_sharpness" => {
             "Sharpness of sun shadow edges in percent (100 = stock; higher keeps palm/far shadows crisp; best with Sun shadow quality on Ultra)."
         }
+        "steady_indirect_light" => {
+            "Calms flickering bounce light in shade, interiors and around cars, and clears old light and shadow from behind moving cars sooner. Costs a little GPU time. Takes effect on the next launch."
+        }
+        "sharp_shadows" => {
+            "Sharper sun shadows over a longer distance and crisper lamp shadows at night. Best with Sun and Local shadow quality on High. Uses more video memory and GPU time. Takes effect on the next launch."
+        }
+        "pt_sun_rays" => {
+            "Rays per pixel for the sun's shadows while Path Tracing is on Full. More rays give smoother shadow edges and cost more GPU time. Takes effect on the next launch."
+        }
         "rt_gi_ultra" => {
             "Higher-quality ray-traced indirect light, the bounce lighting in shade and interiors. Costs GPU time and video memory, so it suits high-end cards."
         }

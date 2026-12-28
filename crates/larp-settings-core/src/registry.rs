@@ -303,6 +303,9 @@ registry! {
         DlssNrSkin, "graphics", "dlss_nr_skin", "DLSS 5 NR skin", Live, Quality, int(0, 100, 1, "%"), "50", Engine("LARP_DLSS_NR_SKIN");
         DlssNrBuild, "graphics", "dlss_nr_build", "DLSS 5 model build", Restart, Quality, choices!("auto", "fp8", "fp16"), "auto", Engine("LARP_DLSS_NR_BUILD");
         RtGiUltra, "graphics", "rt_gi_ultra", "Ultra ray-traced GI", FrameReset, Quality, Kind::Bool, "off", Engine("LARP_RT_GI_ULTRA");
+        SteadyIndirectLight, "graphics", "steady_indirect_light", "Steady indirect light", Restart, Quality, Kind::Bool, "off", Engine("LARP_GI_STEADY");
+        SharpShadows, "graphics", "sharp_shadows", "Sharp sun and night shadows", Restart, Quality, Kind::Bool, "off", Engine("LARP_SHADOW_FIX");
+        PtSunRays, "graphics", "pt_sun_rays", "Path traced sun rays", Restart, Quality, choices!("2", "4", "8"), "2", Engine("LARP_PT_SUN_SPP");
         PathTracing, "graphics", "path_tracing", "Path Tracing", FrameReset, Quality, choices!("off", "lite", "full"), "off", Engine("LARP_PT_LITE");
         StandaloneRtao, "graphics", "standalone_rtao", "Standalone RTAO", FrameReset, Quality, Kind::Bool, "off", Engine("LARP_STANDALONE_RTAO");
         RtDistantFull, "graphics", "rt_distant_full", "Full-rate distant RT shadows", Live, Quality, Kind::Bool, "off", Engine("LARP_RT_DISTANT_FULL");

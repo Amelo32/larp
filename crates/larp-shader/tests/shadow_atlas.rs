@@ -11,6 +11,10 @@ fn rule_words(fnv: &str) -> Vec<u32> {
         if !rule.contains(&format!("fnv: {fnv},")) {
             continue;
         }
+        // The one-word rules of the linear value have a test of their own.
+        if ["// read: v_mov_b32", "// write: v_mov_b32"].iter().any(|kind| rule.contains(kind)) {
+            continue;
+        }
         let list = rule.split("words: &[").nth(1).unwrap();
         for line in list.lines().map(|l| l.split("//").next().unwrap().trim()) {
             let (line, end) = match line.split_once(']') {
@@ -166,4 +170,40 @@ fn local_shadow_denoisers_average_the_nine_samples() {
             "{fnv}: must average the 9-tap sum by 1/9 before the join"
         );
     }
+}
+
+/// The programs of the path (their code's FNV), and how many atlas reads and writes each has.
+const LINEAR: [(&str, usize, usize); 9] = [
+    ("0x5690_0878_bb3a_ee8d", 2, 2),
+    ("0x9505_05c0_774f_7e5b", 1, 1),
+    ("0x45c8_7111_6503_c504", 4, 4),
+    ("0x7d4f_6a98_8048_f8a5", 8, 4),
+    ("0xb9d2_35c2_9630_452e", 2, 2),
+    ("0xb4e6_f7a4_f66f_a67a", 9, 2),
+    ("0xc068_29c0_7137_5be2", 9, 2),
+    ("0x40c3_10aa_bce1_82f4", 0, 1),
+    ("0x342a_9848_c7dc_1377", 0, 2),
+];
+
+#[test]
+fn every_atlas_pass_stores_and_reads_the_visibility_without_its_root() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit/by_hash/code.rs");
+    let table = std::fs::read_to_string(path).unwrap();
+    let mut left = 0;
+    for (fnv, reads, writes) in LINEAR {
+        let moves = |kind: &str| {
+            let of = format!("}}, // {kind}: v_mov_b32 ");
+            table.lines().filter(|l| l.contains(&format!("fnv: {fnv},")) && l.contains(&of)).collect::<Vec<_>>()
+        };
+        let (read, write) = (moves("read"), moves("write"));
+        assert_eq!((read.len(), write.len()), (reads, writes), "{fnv}");
+        for line in read.iter().chain(&write) {
+            let word = line.split("&[").nth(1).unwrap().split(']').next().unwrap();
+            let word = u32::from_str_radix(word.trim_start_matches("0x"), 16).unwrap();
+            let says = line.split(": v_mov_b32 ").nth(1).unwrap().split(" (").next().unwrap();
+            assert_eq!(text(&[word]), [format!("v_mov_b32 {says}")], "{line}");
+        }
+        left += read.len() + write.len();
+    }
+    assert_eq!(left, 55, "all nine programs, or none");
 }

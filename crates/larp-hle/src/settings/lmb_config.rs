@@ -2310,6 +2310,17 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     if doc.get_bool("graphics", "rt_distant_full").unwrap_or(false) {
         push("LARP_RT_DISTANT_FULL", "1".to_owned());
     }
+    if doc.get_bool("graphics", "steady_indirect_light").unwrap_or(false) {
+        push("LARP_GI_STEADY", "1".to_owned());
+    }
+    if doc.get_bool("graphics", "sharp_shadows").unwrap_or(false) {
+        push("LARP_SHADOW_FIX", "1".to_owned());
+    }
+    if let Some(rays) = doc.get_str("graphics", "pt_sun_rays")
+        && matches!(rays.trim(), "4" | "8")
+    {
+        push("LARP_PT_SUN_SPP", rays.trim().to_owned());
+    }
     if let Some(dof) = doc.get_bool("graphics", "depth_of_field") {
         push("LARP_DOF", if dof { "1" } else { "0" }.to_owned());
     }
@@ -2918,6 +2929,27 @@ vignette = true
         }
         let plan = build_startup_plan(&LmbDocument::parse(""), false);
         assert!(plan.menu_vars.iter().all(|(k, _)| *k != "LARP_WATER_DISTURBER_ORDER"));
+    }
+
+    #[test]
+    fn startup_plan_asks_for_the_shadow_and_light_options_only_when_saved_on() {
+        let asked = |text: &str| -> Vec<(String, String)> {
+            build_startup_plan(&LmbDocument::parse(text), false)
+                .menu_vars
+                .iter()
+                .filter(|(key, _)| matches!(key.to_string().as_str(), "LARP_GI_STEADY" | "LARP_SHADOW_FIX" | "LARP_PT_SUN_SPP"))
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect()
+        };
+        let pair = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        assert_eq!(
+            asked("[graphics]\nsteady_indirect_light = true\nsharp_shadows = true\npt_sun_rays = \"4\"\n"),
+            [pair("LARP_GI_STEADY", "1"), pair("LARP_SHADOW_FIX", "1"), pair("LARP_PT_SUN_SPP", "4")]
+        );
+        assert_eq!(asked("[graphics]\npt_sun_rays = 8\n"), [pair("LARP_PT_SUN_SPP", "8")]);
+        for text in ["", "[graphics]\nsteady_indirect_light = false\nsharp_shadows = false\npt_sun_rays = \"2\"\n", "[graphics]\npt_sun_rays = \"99\"\n"] {
+            assert!(asked(text).is_empty(), "{text}");
+        }
     }
 
     #[test]

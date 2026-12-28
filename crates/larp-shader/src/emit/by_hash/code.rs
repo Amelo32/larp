@@ -2015,5 +2015,76 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xBF82_FB4D,
         ],
     },
+    // The shadow-mask atlas of the ray-traced local shadows: its passes store round(63 sqrt(v)) and square what they read
+    // back, but the tiled lighting reads the byte as a plain visibility (byte / 255), so a dark penumbra was lit up to four
+    // times too much and its grain stood out. Every pass of the path now stores round(63 v): the root before each store and
+    // the square after each read are moves, in all nine programs or in none (tests/shadow_atlas.rs). A root and its operand
+    // leave 0..1 at the same values, so the six bits hold what they held. The value stays above the class (`value << 2 |
+    // class`, `by_hash::SHADOW_ATLAS_LAYOUT`); a settled pixel's class still adds 3 / 255.
+    // The linear value: larpcity/larp #715 (DanteP) and Fidelity (808squigg), GPL-3.0-or-later; these words are our own.
+    // 002e93a6cc2aa355
+    Code { len: 41664, fnv: 0x5690_0878_bb3a_ee8d, from: 0x89ec, to: 0x89f0, every_host: true, words: &[0x7e5a0325] }, // read: v_mov_b32 v45, v37 (v_mul_legacy_f32 v45, v37, v37)
+    Code { len: 41664, fnv: 0x5690_0878_bb3a_ee8d, from: 0x9194, to: 0x9198, every_host: true, words: &[0x7e460325] }, // read: v_mov_b32 v35, v37 (v_mul_legacy_f32 v35, v37, v37)
+    Code { len: 41664, fnv: 0x5690_0878_bb3a_ee8d, from: 0x9fc4, to: 0x9fc8, every_host: true, words: &[0x7e0e0307] }, // write: v_mov_b32 v7, v7 (v_sqrt_f32 v7, v7)
+    Code { len: 41664, fnv: 0x5690_0878_bb3a_ee8d, from: 0xa0f4, to: 0xa0f8, every_host: true, words: &[0x7e0c0306] }, // write: v_mov_b32 v6, v6 (v_sqrt_f32 v6, v6)
+    // 07c93bfb77fecebb
+    Code { len: 36608, fnv: 0x9505_05c0_774f_7e5b, from: 0x81f8, to: 0x81fc, every_host: true, words: &[0x7e500320] }, // read: v_mov_b32 v40, v32 (v_mul_legacy_f32 v40, v32, v32)
+    Code { len: 36608, fnv: 0x9505_05c0_774f_7e5b, from: 0x8d34, to: 0x8d38, every_host: true, words: &[0x7e0c0306] }, // write: v_mov_b32 v6, v6 (v_sqrt_f32 v6, v6)
+    // 0e64f14fae060d04
+    Code { len: 46144, fnv: 0x45c8_7111_6503_c504, from: 0x8a80, to: 0x8a84, every_host: true, words: &[0x7e46032e] }, // read: v_mov_b32 v35, v46 (v_mul_legacy_f32 v35, v46, v46)
+    Code { len: 46144, fnv: 0x45c8_7111_6503_c504, from: 0x9204, to: 0x9208, every_host: true, words: &[0x7e460332] }, // read: v_mov_b32 v35, v50 (v_mul_legacy_f32 v35, v50, v50)
+    Code { len: 46144, fnv: 0x45c8_7111_6503_c504, from: 0x9968, to: 0x996c, every_host: true, words: &[0x7e7e0333] }, // read: v_mov_b32 v63, v51 (v_mul_legacy_f32 v63, v51, v51)
+    Code { len: 46144, fnv: 0x45c8_7111_6503_c504, from: 0xa0c8, to: 0xa0cc, every_host: true, words: &[0x7e62032e] }, // read: v_mov_b32 v49, v46 (v_mul_legacy_f32 v49, v46, v46)
+    Code { len: 46144, fnv: 0x45c8_7111_6503_c504, from: 0xaee0, to: 0xaee4, every_host: true, words: &[0x7e0a0305] }, // write: v_mov_b32 v5, v5 (v_sqrt_f32 v5, v5)
+    Code { len: 46144, fnv: 0x45c8_7111_6503_c504, from: 0xaffc, to: 0xb000, every_host: true, words: &[0x7e0a0305] }, // write: v_mov_b32 v5, v5 (v_sqrt_f32 v5, v5)
+    Code { len: 46144, fnv: 0x45c8_7111_6503_c504, from: 0xb0fc, to: 0xb100, every_host: true, words: &[0x7e0a0305] }, // write: v_mov_b32 v5, v5 (v_sqrt_f32 v5, v5)
+    Code { len: 46144, fnv: 0x45c8_7111_6503_c504, from: 0xb1fc, to: 0xb200, every_host: true, words: &[0x7e0a0305] }, // write: v_mov_b32 v5, v5 (v_sqrt_f32 v5, v5)
+    // 96ccb14ef981fd85
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0x8ad8, to: 0x8adc, every_host: true, words: &[0x7e52032e] }, // read: v_mov_b32 v41, v46 (v_mul_legacy_f32 v41, v46, v46)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0x925c, to: 0x9260, every_host: true, words: &[0x7e660336] }, // read: v_mov_b32 v51, v54 (v_mul_legacy_f32 v51, v54, v54)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0x99d8, to: 0x99dc, every_host: true, words: &[0x7e72033b] }, // read: v_mov_b32 v57, v59 (v_mul_legacy_f32 v57, v59, v59)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0xa154, to: 0xa158, every_host: true, words: &[0x7e76033d] }, // read: v_mov_b32 v59, v61 (v_mul_legacy_f32 v59, v61, v61)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0xa8d4, to: 0xa8d8, every_host: true, words: &[0x7e78033e] }, // read: v_mov_b32 v60, v62 (v_mul_legacy_f32 v60, v62, v62)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0xb040, to: 0xb044, every_host: true, words: &[0x7e76033d] }, // read: v_mov_b32 v59, v61 (v_mul_legacy_f32 v59, v61, v61)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0xb7ac, to: 0xb7b0, every_host: true, words: &[0x7e74033c] }, // read: v_mov_b32 v58, v60 (v_mul_legacy_f32 v58, v60, v60)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0xbf10, to: 0xbf14, every_host: true, words: &[0x7e7e0337] }, // read: v_mov_b32 v63, v55 (v_mul_legacy_f32 v63, v55, v55)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0xcf20, to: 0xcf24, every_host: true, words: &[0x7e0c0306] }, // write: v_mov_b32 v6, v6 (v_sqrt_f32 v6, v6)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0xd0b8, to: 0xd0bc, every_host: true, words: &[0x7e0c0306] }, // write: v_mov_b32 v6, v6 (v_sqrt_f32 v6, v6)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0xd244, to: 0xd248, every_host: true, words: &[0x7e0c0306] }, // write: v_mov_b32 v6, v6 (v_sqrt_f32 v6, v6)
+    Code { len: 54848, fnv: 0x7d4f_6a98_8048_f8a5, from: 0xd3cc, to: 0xd3d0, every_host: true, words: &[0x7e0c0306] }, // write: v_mov_b32 v6, v6 (v_sqrt_f32 v6, v6)
+    // dbdbf36298727135
+    Code { len: 72512, fnv: 0xb9d2_35c2_9630_452e, from: 0x101f0, to: 0x101f4, every_host: true, words: &[0x7e480324] }, // read: v_mov_b32 v36, v36 (v_mul_legacy_f32 v36, v36, v36)
+    Code { len: 72512, fnv: 0xb9d2_35c2_9630_452e, from: 0x109b8, to: 0x109bc, every_host: true, words: &[0x7e5c0323] }, // read: v_mov_b32 v46, v35 (v_mul_legacy_f32 v46, v35, v35)
+    Code { len: 72512, fnv: 0xb9d2_35c2_9630_452e, from: 0x11828, to: 0x1182c, every_host: true, words: &[0x7e0c0306] }, // write: v_mov_b32 v6, v6 (v_sqrt_f32 v6, v6)
+    Code { len: 72512, fnv: 0xb9d2_35c2_9630_452e, from: 0x11964, to: 0x11968, every_host: true, words: &[0x7e0c0306] }, // write: v_mov_b32 v6, v6 (v_sqrt_f32 v6, v6)
+    // b1eb5db361c10621
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x280, to: 0x284, every_host: true, words: &[0x7e0a030c] }, // read: v_mov_b32 v5, v12 (v_mul_legacy_f32 v5, v12, v12)
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x634, to: 0x638, every_host: true, words: &[0x7e0c0305] }, // write: v_mov_b32 v6, v5 (v_sqrt_f32 v6, v5)
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x930, to: 0x934, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0xc94, to: 0xc98, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0xff8, to: 0xffc, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x135c, to: 0x1360, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x16c4, to: 0x16c8, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x1a30, to: 0x1a34, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x1d98, to: 0x1d9c, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x20fc, to: 0x2100, every_host: true, words: &[0x7e340318] }, // read: v_mov_b32 v26, v24 (v_mul_legacy_f32 v26, v24, v24)
+    Code { len: 9536, fnv: 0xb4e6_f7a4_f66f_a67a, from: 0x2420, to: 0x2424, every_host: true, words: &[0x7e000305] }, // write: v_mov_b32 v0, v5 (v_sqrt_f32 v0, v5)
+    // c07823591d4c66c0
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x264, to: 0x268, every_host: true, words: &[0x7e0e030c] }, // read: v_mov_b32 v7, v12 (v_mul_legacy_f32 v7, v12, v12)
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x614, to: 0x618, every_host: true, words: &[0x7e0a0307] }, // write: v_mov_b32 v5, v7 (v_sqrt_f32 v5, v7)
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x910, to: 0x914, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0xc74, to: 0xc78, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0xfd8, to: 0xfdc, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x133c, to: 0x1340, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x16a4, to: 0x16a8, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x1a10, to: 0x1a14, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x1d78, to: 0x1d7c, every_host: true, words: &[0x7e40031c] }, // read: v_mov_b32 v32, v28 (v_mul_legacy_f32 v32, v28, v28)
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x20d4, to: 0x20d8, every_host: true, words: &[0x7e340318] }, // read: v_mov_b32 v26, v24 (v_mul_legacy_f32 v26, v24, v24)
+    Code { len: 9536, fnv: 0xc068_29c0_7137_5be2, from: 0x23e8, to: 0x23ec, every_host: true, words: &[0x7e000305] }, // write: v_mov_b32 v0, v5 (v_sqrt_f32 v0, v5)
+    // eb9a057a81d18c42
+    Code { len: 29632, fnv: 0x40c3_10aa_bce1_82f4, from: 0x60d0, to: 0x60d4, every_host: true, words: &[0x7e0a0305] }, // write: v_mov_b32 v5, v5 (v_sqrt_f32 v5, v5)
+    // e6ac855a4cddb16d
+    Code { len: 32896, fnv: 0x342a_9848_c7dc_1377, from: 0x6ccc, to: 0x6cd0, every_host: true, words: &[0x7e120309] }, // write: v_mov_b32 v9, v9 (v_sqrt_f32 v9, v9)
+    Code { len: 32896, fnv: 0x342a_9848_c7dc_1377, from: 0x6f50, to: 0x6f54, every_host: true, words: &[0x7e0c0307] }, // write: v_mov_b32 v6, v7 (v_sqrt_f32 v6, v7)
 ]
 }
