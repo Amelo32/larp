@@ -190,7 +190,9 @@ mod tests {
     use crate::host::SAVED_PRESET_SLOTS;
     use crate::settings::{PRESET_CHOICES, Rows, SettingId, Tab, When};
 
-    const NOT_A_ROW_OF_ITS_OWN: [(&str, &str); 0] = [];
+    /// Vehicle detail and Texture distance are launcher rows: F10 has the raw values they set
+    /// (`larp_settings_core::distance`).
+    const NOT_A_ROW_OF_ITS_OWN: [(&str, &str); 2] = [("graphics", "vehicle_detail"), ("graphics", "texture_distance")];
     const ROWS_OUTSIDE_LMB_CANON: [SettingId; 5] = [
         SettingId::LookSensitivity,
         SettingId::InvertY,
