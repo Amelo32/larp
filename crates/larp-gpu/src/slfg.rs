@@ -1449,12 +1449,16 @@ pub(crate) fn device_made(device: &ID3D12Device) {
 /// chain was made with and holds it while the generated frames go out; on the graphics queue
 /// the next frame's lists wait behind that, and the generated frames' spacing follows the next
 /// frame's load (a stutter at a steady frame rate). On a queue of its own, each present waits on
-/// the GPU only for the lists sent before it (the pre-present copy with Streamline's tags among
-/// them, `ONLY_VALID_NOW`), and the graphics queue goes on. Ported from the Amelo32/larp
+/// the GPU only for what was sent before it (the pre-present list with Streamline's tags among
+/// it), and the graphics queue goes on. The tagged inputs outlive the present in [`LEASES`],
+/// until the fence Streamline signals behind its reads, whatever queue those run on. Ported from the Amelo32/larp
 /// LarpSandwich build, which made the queue through Streamline's device proxy; here the device
 /// and queues stay native (factory-only proxy) and the queue is a plain native one.
 pub(crate) struct SlPresentQueue {
     queue: ID3D12CommandQueue,
+    /// Signalled on the graphics queue before each present, waited for on `queue`.
+    behind: ID3D12Fence,
+    next_behind: AtomicU64,
     /// Signalled on `queue` after each present, for [`resizing`]'s drain.
     fence: ID3D12Fence,
     next_value: AtomicU64,
@@ -1490,16 +1494,25 @@ pub(crate) fn swap_chain_queue(device: &ID3D12Device, like: &ID3D12CommandQueue)
         let desc = like.GetDesc();
         device
             .CreateCommandQueue::<ID3D12CommandQueue>(&desc)
-            .and_then(|queue| Ok((queue, device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)?)))
+            .and_then(|queue| {
+                let fence = || device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE);
+                Ok((queue, fence()?, fence()?))
+            })
     };
     match made {
-        Ok((queue, fence)) => {
+        Ok((queue, behind, fence)) => {
             // SAFETY: naming our own queue for captures and debuggers.
             let _ = unsafe { queue.SetName(windows::core::w!("larp Streamline present queue")) };
             tracing::info!(
                 "Streamline: the swap chain presents on a queue of its own (LARP_SL_PRESENT_QUEUE=0 presents on the graphics queue)"
             );
-            *slot = Some(std::sync::Arc::new(SlPresentQueue { queue: queue.clone(), fence, next_value: AtomicU64::new(0) }));
+            *slot = Some(std::sync::Arc::new(SlPresentQueue {
+                queue: queue.clone(),
+                behind,
+                next_behind: AtomicU64::new(0),
+                fence,
+                next_value: AtomicU64::new(0),
+            }));
             Some(queue)
         }
         Err(e) => {
@@ -1518,11 +1531,14 @@ pub(crate) fn present_queue() -> Option<std::sync::Arc<SlPresentQueue>> {
 }
 
 impl SlPresentQueue {
-    /// Puts a GPU wait for `fence` reaching `value` on the present queue: the next present runs
-    /// after everything sent to the graphics queue up to that value.
-    pub(crate) fn wait_for(&self, fence: &ID3D12Fence, value: u64) {
-        // SAFETY: live queue and fence.
-        if let Err(e) = unsafe { self.queue.Wait(fence, value) } {
+    /// Puts the next present behind everything sent to `graphics` so far. A signal of our own:
+    /// the host's fence value misses work sent since its last signal (`Host::unsignalled`).
+    /// Call under the graphics queue's lock.
+    pub(crate) fn behind(&self, graphics: &ID3D12CommandQueue) {
+        let value = self.next_behind.fetch_add(1, AcqRel).saturating_add(1);
+        // SAFETY: live queues and our live fence; the wait is only put on for a signal that is
+        // on the graphics queue.
+        if let Err(e) = unsafe { graphics.Signal(&self.behind, value).and_then(|()| self.queue.Wait(&self.behind, value)) } {
             once!(warn, error = %e, "Streamline: the present queue could not wait for the frame's lists; presenting anyway");
         }
     }
@@ -4324,6 +4340,42 @@ mod present_queue_tests {
         }
         for off in ["0", " off ", "FALSE", "no"] {
             assert!(!parse_own_present_queue(Some(off)), "{off}");
+        }
+    }
+
+    /// A present on the queue runs only once the graphics queue has run what was sent before it,
+    /// and work sent to the graphics queue afterwards does not hold it.
+    #[test]
+    fn a_present_waits_for_earlier_graphics_work_and_not_for_later() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a device on the default adapter for this test alone.
+        if unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("skipping: no D3D12 device");
+            return;
+        }
+        let device = device.unwrap();
+        // SAFETY: plain objects on the live device; every fence is released before the drain.
+        unsafe {
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+            let graphics: ID3D12CommandQueue = device.CreateCommandQueue(&desc).unwrap();
+            let fence = || device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let pq = SlPresentQueue {
+                queue: device.CreateCommandQueue(&desc).unwrap(),
+                behind: fence(),
+                next_behind: AtomicU64::new(0),
+                fence: fence(),
+                next_value: AtomicU64::new(0),
+            };
+            let (frame, next) = (fence(), fence());
+            graphics.Wait(&frame, 1).unwrap(); // this frame's lists
+            pq.behind(&graphics);
+            pq.presented();
+            graphics.Wait(&next, 1).unwrap(); // the next frame's
+            assert_eq!(pq.drain(50), crate::present_queue::DrainOutcome::TimedOut, "the frame is not done");
+            frame.Signal(1).unwrap();
+            let shown = pq.drain(5_000);
+            next.Signal(1).unwrap();
+            assert_eq!(shown, crate::present_queue::DrainOutcome::Drained, "the next frame must not hold the present");
         }
     }
 

@@ -26394,11 +26394,10 @@ impl Host {
                 } else if streamline
                     && let Some(pq) = crate::slfg::present_queue()
                 {
-                    // Everything sent to the graphics queue so far (the pre-present copy with
+                    // Everything sent to the graphics queue so far (the pre-present list with
                     // Streamline's tags among it) runs before this present; then the graphics
                     // queue goes on while Streamline generates and presents on its own queue.
-                    let value = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
-                    pq.wait_for(&self.fences[crate::queues::GRAPHICS], value);
+                    self.with_graphics_queue(|| pq.behind(&self.queues[crate::queues::GRAPHICS]));
                     larp_core::flight::note_present_call();
                     let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
                     presented(hr);
